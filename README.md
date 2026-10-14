@@ -27,7 +27,7 @@ vanilla-JS frontend — no build-time dependencies beyond a C++17 compiler.
   | `MY_HIT` | Your personal hit path (added to the evaluated hand) |
   | `TABLE_HIT` | Other players' draws (depletes the shoe only) |
 - **Live telemetry** — running count, true count, decks remaining, cards left,
-  per-action EV, optimal move, side bets (21+3, Any Pair, Hot 3, Bust It),
+  per-action EV, optimal move, pre-round side bets (Any Pair, Bust It),
   Kelly bet sizing, deck-composition bar chart, recent-card log, and the last
   10 table/other hits.
 - **Undo & reset** — `Backspace` undoes the last card of the *active* mode;
@@ -108,7 +108,9 @@ Or, step by step:
   with the EV of each option; the best row is highlighted.
 - **Expected Value** — EV per unit bet for each action (green = +EV, red = −EV).
 - **Remaining Deck Composition** — bar chart of how many of each rank are left.
-- **Side Bets** — EV and a green/red light for 21+3, Any Pair, Hot 3, Bust It.
+- **Side Bets** — pre-round EV and a green/red light for Any Pair and Bust It
+  (dealer 3+ card bust). 21+3 and Hot 3 were removed because they depend on
+  the player's own dealt cards and cannot be predicted before the round starts.
 - **Kelly Bet Sizing** — your edge and the recommended bet size for the chosen
   Kelly fraction (slider: No bet → Full Kelly).
 - **Recent Cards** — the last 20 cards recorded.

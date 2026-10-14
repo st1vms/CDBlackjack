@@ -159,18 +159,22 @@ struct EvResult {
 
 // ---------------------------------------------------------------------------
 // Side-bet EV results
+//
+// All side bets are evaluated PRE-ROUND, i.e. before any card of the round is
+// dealt, using only the current shoe composition (and, for Bust It, the
+// dealer up-card once it is known). 21+3 and Hot 3 were removed: they depend
+// on the player's own dealt cards and therefore cannot be predicted before the
+// round starts.
 // ---------------------------------------------------------------------------
 struct SideBetResults {
-    // 21+3: EV per unit of the side bet (player's first 2 + dealer up).
-    double twentyPlus3 = 0.0;
-    // Any Pair: EV per unit (perfect / colored / mixed pair of the 3 cards).
-    double anyPair = 0.0;
-    // Hot 3: EV per unit (7-7-7, or 3-card total of 19/20/21).
-    double hot3 = 0.0;
-    // Bust It: probability the dealer busts (with 3+ cards) given the up-card.
+    // Bust It: probability the dealer busts with 3+ cards given the up-card.
     double bustItProb = 0.0;
-    // Bust It: EV per unit (1:1 payout on a dealer bust).
+    // Bust It: EV per unit (1:1 payout on a 3+ card dealer bust).
     double bustIt = 0.0;
+    // Any Pair: EV per unit for the player's next two cards (perfect /
+    // colored / mixed pair). Pre-round: the player's cards are not yet dealt,
+    // so this is the expected EV of placing the bet on a fresh two-card hand.
+    double anyPair = 0.0;
 };
 
 // ---------------------------------------------------------------------------
@@ -223,10 +227,14 @@ public:
     // `fraction` scales full Kelly (0.25 = Quarter-Kelly, 0.5 = Half-Kelly).
     static double kellyFraction(double edge, double variance, double fraction);
 
-    // Side-bet EVs for the current deck + dealer up-card + player's first two cards.
-    SideBetResults sideBets(const Hand& playerFirstTwo, Rank dealerUp) const;
+    // Pre-round side-bet EVs for the current deck. `dealerUp` is the dealer's
+    // up-card (R_NONE before it is dealt). Bust It is computed from the
+    // dealer's 3+ card bust probability; Any Pair is the expected EV of the
+    // player's next two cards. Both are valid before the round's cards are
+    // dealt, so they can be shown pre-round.
+    SideBetResults sideBets(Rank dealerUp) const;
 
-    // Dealer bust probability given up-card (for the Buster side bet).
+    // Probability the dealer busts with 3+ cards given the up-card (Bust It).
     double dealerBustProb(Rank dealerUp) const;
 
     // Hi-Lo running count from the deck state (vs. a fresh shoe).

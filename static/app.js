@@ -47,15 +47,11 @@
     const kellyFracLabel = $('kellyFracLabel');
     const kellySlider = $('kellySlider');
 
-    // Side bets
-    const ev213 = $('ev213');
+    // Side bets (pre-round: Any Pair + Bust It)
     const evAnyPair = $('evAnyPair');
-    const evHot3 = $('evHot3');
     const evBustIt = $('evBustIt');
     const probBustIt = $('probBustIt');
-    const light213 = $('light213');
     const lightAnyPair = $('lightAnyPair');
-    const lightHot3 = $('lightHot3');
     const lightBustIt = $('lightBustIt');
     const charlieBanner = $('charlieBanner');
 
@@ -238,13 +234,9 @@
             ).join('');
         }
 
-        // Side bets
-        setEv(ev213, t.sideBets.twentyPlus3);
-        setLight(light213, t.sideBets.twentyPlus3);
+        // Side bets (pre-round)
         setEv(evAnyPair, t.sideBets.anyPair);
         setLight(lightAnyPair, t.sideBets.anyPair);
-        setEv(evHot3, t.sideBets.hot3);
-        setLight(lightHot3, t.sideBets.hot3);
         setEv(evBustIt, t.sideBets.bustIt);
         setLight(lightBustIt, t.sideBets.bustIt);
         probBustIt.textContent = (t.sideBets.bustItProb * 100).toFixed(1) + '%';

@@ -506,99 +506,90 @@ double CdEngine::kellyFraction(double edge, double variance, double fraction) {
 }
 
 // ---------------------------------------------------------------------------
-// Side bets
+// Side bets (pre-round)
+//
+// Both remaining side bets are evaluated from the current shoe composition
+// before the round's cards are dealt:
+//   * Bust It  — probability the dealer busts with 3+ cards (needs the
+//                dealer up-card; 0 until it is dealt).
+//   * Any Pair — expected EV of the player's next two cards forming a pair.
+// 21+3 and Hot 3 were removed because they depend on the player's own dealt
+// cards and cannot be predicted pre-round.
 // ---------------------------------------------------------------------------
-SideBetResults CdEngine::sideBets(const Hand& playerFirstTwo, Rank dealerUp) const {
+SideBetResults CdEngine::sideBets(Rank dealerUp) const {
     SideBetResults sb{};
 
-    // All three side bets (21+3, Any Pair, Hot 3) are evaluated from the
-    // player's first two cards + the dealer up-card. These three cards are
-    // known at bet time, so each outcome is deterministic: EV per unit =
-    // payout - 1 (subtract the 1-unit bet).
-    // NOTE: DeckState tracks ranks only (no suits), so suit-based categories
-    // (21+3 straight-flush/flush, Any Pair perfect/colored) are approximated
-    // by rank patterns, matching the engine's rank-only design.
-    if (playerFirstTwo.size() >= 2) {
-        Rank a = playerFirstTwo[0];
-        Rank b = playerFirstTwo[1];
-        Rank d = dealerUp;
-        Hand three = {a, b, d};
-        std::sort(three.begin(), three.end());
-
-        // --- 21+3 ---
-        // 21 (A+A+10-value) -> 100:1, trips -> 30:1, straight -> 10:1,
-        // pair -> 2:1. (Straight-flush 40:1 and flush 5:1 need suits -> skipped.)
-        // NOTE: 21+3 uses blackjack-style totals (A=11, 10-value=10), NOT
-        // the raw rank enum values.
-        {
-            int t = handTotal(three).total;
-            bool isTrips = (three[0] == three[1] && three[1] == three[2]);
-            bool isPair = (three[0] == three[1] || three[1] == three[2] || three[0] == three[2]);
-            bool isStraight = false;
-            // Rank-based straight detection (A low or high, 10/J/Q/K consecutive).
-            if (!isTrips && !isPair) {
-                int lo = three[0], hi = three[2];
-                bool consecutive = (three[1] == lo + 1 && three[2] == lo + 2);
-                bool aceHigh = (three[0] == R_ACE && three[1] == R_2 && three[2] == R_3);
-                bool aceLow  = (three[0] == R_Q && three[1] == R_K && three[2] == R_ACE);
-                isStraight = consecutive || aceHigh || aceLow;
-                (void)hi;
-            }
-            double payout = 0.0;
-            if (t == 21) payout = 100.0;
-            else if (isTrips) payout = 30.0;
-            else if (isStraight) payout = 10.0;
-            else if (isPair) payout = 2.0;
-            sb.twentyPlus3 = payout - 1.0;
-        }
-
-        // --- Any Pair ---
-        // Perfect (3 same rank+suit) -> 30:1, colored (3 same rank) -> 10:1,
-        // mixed (any two match) -> 2:1. Suits not tracked -> perfect/colored
-        // both collapse to the same-rank case; we use the higher (perfect) pay
-        // for three-of-a-kind as the rank-based approximation.
-        {
-            bool trips = (a == b && b == d);
-            bool anyPair = (a == b || b == d || a == d);
-            double payout = 0.0;
-            if (trips) payout = 30.0;
-            else if (anyPair) payout = 2.0;
-            sb.anyPair = payout - 1.0;
-        }
-
-        // --- Hot 3 ---
-        // 7-7-7 -> 300:1, total 21 -> 40:1, total 20 -> 40:1, total 19 -> 30:1.
-        {
-            int t = handTotal(three).total;
-            bool sevenSevenSeven = (a == R_7 && b == R_7 && d == R_7);
-            double payout = 0.0;
-            if (sevenSevenSeven) payout = 300.0;
-            else if (t == 21) payout = 40.0;
-            else if (t == 20) payout = 40.0;
-            else if (t == 19) payout = 30.0;
-            sb.hot3 = payout - 1.0;
-        }
+    // --- Bust It (dealer busts with 3+ cards) ---
+    // Bust It pays only when the dealer busts using three or more cards, so a
+    // two-card bust (A+10) does NOT count. We compute this directly from the
+    // dealer's final-total distribution: a bust with 3+ cards is exactly a
+    // final total > 21 that is not a two-card A+10.
+    if (dealerUp != R_NONE) {
+        sb.bustItProb = dealerBustProb(dealerUp);
+        sb.bustIt = sb.bustItProb - 1.0;  // 1:1 payout, subtract the 1-unit bet
     }
 
-    // --- Bust It (dealer busts with 3+ cards) ---
-    // Reuses the dealer-outcome model: probBust already reflects the dealer
-    // drawing to 17+, so multi-card busts are inherent. Pays 1:1 on a bust.
-    sb.bustItProb = dealerBustProb(dealerUp);
-    sb.bustIt = sb.bustItProb - 1.0;
+    // --- Any Pair (player's next two cards) ---
+    // Pre-round the player's cards are not yet dealt, so we compute the
+    // expected EV of placing the bet on a fresh two-card hand drawn from the
+    // current shoe. Payouts (standard Any Pair): perfect 25:1, colored 10:1,
+    // mixed 5:1. DeckState tracks ranks only (no suits), so perfect and
+    // colored are approximated by rank patterns:
+    //   * same rank  -> use the perfect (25:1) pay as the rank-based proxy
+    //   * different  -> mixed (5:1)
+    // EV per unit = sum over ordered (a,b) draws of P(a,b) * payout(a,b) - 1.
+    {
+        int total = deck_.totalRemaining();
+        if (total >= 2) {
+            double ev = 0.0;
+            for (int ra = R_ACE; ra < R_COUNT; ++ra) {
+                int na = deck_.remaining[ra];
+                if (na <= 0) continue;
+                for (int rb = R_ACE; rb < R_COUNT; ++rb) {
+                    int nb = deck_.remaining[rb];
+                    if (nb <= 0) continue;
+                    // Ordered draws: a then b. If same rank, the second draw
+                    // has one fewer of that rank.
+                    int nbGivenA = (ra == rb) ? nb - 1 : nb;
+                    if (nbGivenA <= 0) continue;
+                    double p = (static_cast<double>(na) / total) *
+                              (static_cast<double>(nbGivenA) / (total - 1));
+                    double payout = (ra == rb) ? 25.0 : 5.0;
+                    ev += p * payout;
+                }
+            }
+            sb.anyPair = ev - 1.0;  // subtract the 1-unit bet
+        }
+    }
 
     return sb;
 }
 
 double CdEngine::dealerBustProb(Rank dealerUp) const {
+    // Bust It: probability the dealer busts with 3+ cards given the up-card.
+    // A two-card bust (A+10) is excluded. We average over all possible hole
+    // cards, and for each, count only the bust outcomes that are not the
+    // two-card A+10 natural.
     DeckState deck = deck_;
     int totalCards = deck.totalRemaining();
     if (totalCards <= 0) return 0.0;
+
     double prob = 0.0;
     for (int r = R_ACE; r < R_COUNT; ++r) {
         Rank hole = static_cast<Rank>(r);
         int n = deck.remaining[hole];
         if (n <= 0) continue;
         double p = static_cast<double>(n) / totalCards;
+
+        // Two-card A+10 bust: dealer already busts with just up+hole.
+        bool twoCardBust =
+            (dealerUp == R_ACE && hole == R_10) ||
+            (hole == R_ACE && dealerUp == R_10);
+        if (twoCardBust) {
+            // This hole card busts in 2 cards -> does NOT count for Bust It.
+            continue;
+        }
+
         deck.remove(hole);
         DealerOutcome do_ = dealerOutcome(dealerUp, hole, deck);
         deck.restore(hole);
@@ -620,7 +611,7 @@ Telemetry CdEngine::telemetry(const Hand& playerHand, Rank dealerUp) const {
     t.kellyFraction = 0.25;  // default Quarter-Kelly; UI can override
 
     t.ev = evaluate(playerHand, dealerUp);
-    t.sideBets = sideBets(playerHand, dealerUp);
+    t.sideBets = sideBets(dealerUp);
 
     // Six-Card Charlie indicator for the UI.
     t.charlie = rules_.sixCardCharlie && playerHand.size() == 6 &&

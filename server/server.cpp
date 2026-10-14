@@ -85,9 +85,7 @@ std::string telemetryToJson(const bj::Telemetry& t) {
     std::string kelly = jsonNum(t.kellyBetUnits);
     std::string tc = jsonNum(t.trueCount);
     std::string dr = jsonNum(t.decksRemaining);
-    std::string sf21 = jsonNum(t.sideBets.twentyPlus3);
     std::string sap = jsonNum(t.sideBets.anyPair);
-    std::string sh3 = jsonNum(t.sideBets.hot3);
     std::string sbp = jsonNum(t.sideBets.bustItProb);
     std::string sbe = jsonNum(t.sideBets.bustIt);
 
@@ -125,12 +123,8 @@ std::string telemetryToJson(const bj::Telemetry& t) {
     out += ",\"kellyBetUnits\":";
     out += kelly;
     out += ",\"sideBets\":{";
-    out += "\"twentyPlus3\":";
-    out += sf21;
-    out += ",\"anyPair\":";
+    out += "\"anyPair\":";
     out += sap;
-    out += ",\"hot3\":";
-    out += sh3;
     out += ",\"bustItProb\":";
     out += sbp;
     out += ",\"bustIt\":";
@@ -364,14 +358,12 @@ int main(int argc, char** argv) {
             // When there is no dealer card, report an empty string so the UI
             // can distinguish "no card yet" from a real 2.
             if (dealerUp == bj::R_NONE) t.dealerUp = "";
-            // Side bets are evaluated from the player's first two cards + the
-            // dealer up-card. Passing only the first two cards (instead of the
-            // full hand) keeps the side-bet logic correct and avoids any
-            // ambiguity; the dealer-outcome tree is shared with evaluate().
-            bj::Hand firstTwo;
-            firstTwo.reserve(2);
-            for (size_t i = 0; i < 2 && i < hand.size(); ++i) firstTwo.push_back(hand[i]);
-            t.sideBets = engine->sideBets(firstTwo, up);
+            // Side bets are evaluated PRE-ROUND from the current shoe
+            // composition (Bust It needs the dealer up-card; Any Pair is the
+            // expected EV of the player's next two cards). They do not depend
+            // on the player's dealt cards, so they are valid before the round
+            // starts.
+            t.sideBets = engine->sideBets(dealerUp);
             t.kellyFraction = kellyFraction;
             // Recompute Kelly bet with the UI's fraction.
             double edge = std::max(0.0, t.ev.bestEv);

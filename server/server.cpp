@@ -320,6 +320,27 @@ int main(int argc, char** argv) {
             } else if (type == "kelly") {
                 double f;
                 if (jsonGetDouble(msg, "fraction", f)) kellyFraction = f;
+            } else if (type == "round_end") {
+                // Round completed: clear the current hand from active
+                // evaluation while keeping the depleted shoe state intact.
+                //
+                // The shoe (engine's recorded-card state) is deliberately
+                // left untouched — every card dealt this round (base hand,
+                // dealer, my hits, and table/other hits) stays removed from
+                // the shoe so the running count, true count, and composition
+                // remain accurate for the next round.
+                //
+                // We only drop the *evaluation* state: the base hand, the
+                // personal hit path, and the dealer up-card. The undo stacks
+                // for those modes are cleared too, so a later Backspace/'u'
+                // cannot resurrect a card from the finished round.
+                sharedHand.clear();
+                myHits.clear();
+                dealerUp = bj::R_NONE;
+                sharedStack.clear();
+                myHitStack.clear();
+                dealerStack.clear();
+                lastMode = -1;
             } else if (type == "reset") {
                 engine->resetDeck();
                 sharedHand.clear();

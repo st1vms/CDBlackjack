@@ -314,6 +314,13 @@
             send({ type: 'undo' });
             return;
         }
+        // 'n' / 'N' signals the round ended: clears the current hand from
+        // active evaluation while keeping the depleted shoe state intact.
+        if (key === 'n' || key === 'N') {
+            event.preventDefault();
+            send({ type: 'round_end' });
+            return;
+        }
         if (KEY_MAP[key] !== undefined) {
             event.preventDefault();
             send({ type: 'card_input', mode: activeMode, value: KEY_MAP[key] });

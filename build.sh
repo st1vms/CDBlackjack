@@ -4,6 +4,7 @@
 #
 # Usage:
 #   ./build.sh              # Build with g++ (fast, no CMake needed)
+#   ./build.sh test         # Build and run the engine math/strategy test suite
 #   ./build.sh cmake        # Build with CMake (alternative)
 #   ./build.sh run          # Build (if needed) and start the server
 #   ./build.sh run 9000     # Build and start on port 9000
@@ -52,6 +53,13 @@ do_run() {
     exec "$BIN" "$port"
 }
 
+do_test() {
+    echo "==> Building and running test_engine with $CXX ..."
+    mkdir -p "$BUILD_DIR"
+    $CXX -std=c++17 -O2 -Wall -Wextra -I engine -o "$BUILD_DIR/test_engine" tests/test_engine.cpp engine/engine.cpp
+    "$BUILD_DIR/test_engine"
+}
+
 do_clean() {
     echo "==> Removing $BUILD_DIR ..."
     rm -rf "$BUILD_DIR"
@@ -61,6 +69,9 @@ do_clean() {
 case "${1:-build}" in
     build)
         do_build
+        ;;
+    test)
+        do_test
         ;;
     cmake)
         do_build_cmake

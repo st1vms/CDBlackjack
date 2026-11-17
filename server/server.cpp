@@ -2,15 +2,14 @@
 //
 // - Serves the static/ directory (index.html, style.css, app.js).
 // - Exposes a WebSocket endpoint (/ws) for bidirectional JSON telemetry.
-// - Maintains a single CdEngine instance (single-user local tool).
-//
-// Uses cpp-httplib (single-header). Build with -I third_party and link nothing
-// extra (header-only).
+// - Maintains a synchronized SessionState for single-user real-time table play.
 
 #include <httplib.h>
 
-#include <atomic>
+#include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -19,7 +18,6 @@
 
 namespace {
 
-// Map a UI card label ("A","2".."10","J","Q","K") to a bj::Rank.
 bj::Rank labelToRank(const std::string& label) {
     if (label == "A") return bj::R_ACE;
     if (label == "10") return bj::R_10;
@@ -32,165 +30,399 @@ bj::Rank labelToRank(const std::string& label) {
     return bj::R_NONE;
 }
 
-std::string rankToLabel(bj::Rank r) {
-    switch (r) {
-        case bj::R_ACE: return "A";
-        case bj::R_10: return "10";
-        case bj::R_J: return "J";
-        case bj::R_Q: return "Q";
-        case bj::R_K: return "K";
-        default: return std::to_string(static_cast<int>(r));
-    }
-}
-
-// Minimal JSON helpers (avoid a full JSON lib dependency for this small schema).
-// We emit JSON by hand and parse the small command objects with simple scanning.
-
 std::string jsonEscape(const std::string& s) {
     std::string out;
+    out.reserve(s.size() + 4);
     for (char c : s) {
         if (c == '"' || c == '\\') out.push_back('\\');
+        else if (c == '\n') { out += "\\n"; continue; }
+        else if (c == '\r') { out += "\\r"; continue; }
+        else if (c == '\t') { out += "\\t"; continue; }
         out.push_back(c);
     }
     return out;
 }
 
-// Format a double as a valid JSON number. Non-finite values become null.
-std::string jsonNum(double v) {
+std::string jsonNum(double v, int prec = 6) {
     if (!std::isfinite(v)) return "null";
-    char buf[32];
-    std::snprintf(buf, sizeof(buf), "%.6f", v);
+    char fmt[16];
+    std::snprintf(fmt, sizeof(fmt), "%%.%df", prec);
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), fmt, v);
     return buf;
 }
 
-// Build the telemetry JSON from a bj::Telemetry.
-std::string telemetryToJson(const bj::Telemetry& t) {
-    std::string deckArr;
-    for (int r = 1; r < bj::R_COUNT; ++r) {
-        if (r > 1) deckArr += ",";
-        deckArr += std::to_string(t.deck[r]);
+std::string rankListJson(const std::vector<bj::Rank>& list, size_t maxItems = 0) {
+    std::string out = "[";
+    size_t start = (maxItems > 0 && list.size() > maxItems) ? (list.size() - maxItems) : 0;
+    for (size_t i = start; i < list.size(); ++i) {
+        if (i > start) out += ",";
+        out += "\"" + bj::rankLabel(list[i]) + "\"";
     }
-    std::string recent;
-    for (size_t i = 0; i < t.recentCards.size(); ++i) {
-        if (i) recent += ",";
-        recent += "\"" + jsonEscape(t.recentCards[i]) + "\"";
-    }
-    std::string evHit = jsonNum(t.ev.hit);
-    std::string evStand = jsonNum(t.ev.stand);
-    std::string evDbl = jsonNum(t.ev.dbl);
-    std::string evSplit = jsonNum(t.ev.split);
-    std::string evSurr = jsonNum(t.ev.surrender);
-    std::string bestEv = jsonNum(t.ev.bestEv);
-    std::string edge = jsonNum(t.edge);
-    std::string kelly = jsonNum(t.kellyBetUnits);
-    std::string tc = jsonNum(t.trueCount);
-    std::string dr = jsonNum(t.decksRemaining);
-    std::string sap = jsonNum(t.sideBets.anyPair);
-    std::string sbp = jsonNum(t.sideBets.bustItProb);
-    std::string sbe = jsonNum(t.sideBets.bustIt);
+    out += "]";
+    return out;
+}
 
-    std::string out;
-    out.reserve(1024);
-    out += "{\"rc\":";
-    out += std::to_string(t.runningCount);
-    out += ",\"tc\":";
-    out += tc;
-    out += ",\"decksRemaining\":";
-    out += dr;
-    out += ",\"totalRemaining\":";
-    out += std::to_string(t.totalRemaining);
-    out += ",\"deck\":[";
-    out += deckArr;
-    out += "],\"ev\":{";
-    out += "\"hit\":";
-    out += evHit;
-    out += ",\"stand\":";
-    out += evStand;
-    out += ",\"double\":";
-    out += evDbl;
-    out += ",\"split\":";
-    out += evSplit;
-    out += ",\"surrender\":";
-    out += evSurr;
-    out += "},\"best\":\"";
-    out += bj::actionName(t.ev.best);
-    out += "\",\"bestEv\":";
-    out += bestEv;
-    out += ",\"edge\":";
-    out += edge;
-    out += ",\"kellyFraction\":";
-    out += jsonNum(t.kellyFraction);
-    out += ",\"kellyBetUnits\":";
-    out += kelly;
-    out += ",\"sideBets\":{";
-    out += "\"anyPair\":";
-    out += sap;
-    out += ",\"bustItProb\":";
-    out += sbp;
-    out += ",\"bustIt\":";
-    out += sbe;
-    out += "},\"charlie\":";
-    out += (t.charlie ? "true" : "false");
-    out += ",\"playerHand\":\"";
-    out += jsonEscape(t.playerHand);
-    out += "\",\"dealerUp\":\"";
-    out += jsonEscape(t.dealerUp);
-    out += "\",\"recentCards\":[";
-    out += recent;
-    out += "],\"tableHits\":";
-    out += t.tableHits;
+std::string sideBetJson(const bj::SideBetMetrics& m, double bankroll) {
+    std::string out = "{";
+    out += "\"id\":\"" + jsonEscape(m.id) + "\"";
+    out += ",\"name\":\"" + jsonEscape(m.name) + "\"";
+    out += ",\"applicable\":" + std::string(m.applicable ? "true" : "false");
+    out += ",\"ev\":" + jsonNum(m.ev);
+    out += ",\"winProb\":" + jsonNum(m.winProb);
+    out += ",\"variance\":" + jsonNum(m.variance, 4);
+    out += ",\"kellyUnits\":" + jsonNum(m.kellyUnits);
+    out += ",\"kellyAmount\":" + jsonNum(m.kellyUnits * bankroll, 2);
+    out += ",\"profitable\":" + std::string(m.profitable ? "true" : "false");
     out += "}";
     return out;
 }
 
-// Extract a string field value from a flat JSON object (simple scanner).
-// Looks for "key":"value" or "key":value.
-bool jsonGetString(const std::string& json, const std::string& key, std::string& out) {
+// Minimal safe JSON value scanner for flat command objects.
+bool jsonGetValueRaw(const std::string& json, const std::string& key,
+                     std::string& out, bool& isString) {
     std::string needle = "\"" + key + "\"";
-    size_t pos = json.find(needle);
-    if (pos == std::string::npos) return false;
-    pos = json.find(':', pos + needle.size());
-    if (pos == std::string::npos) return false;
-    ++pos;
-    // skip whitespace
-    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t')) ++pos;
+    size_t pos = 0;
+    while (true) {
+        pos = json.find(needle, pos);
+        if (pos == std::string::npos) return false;
+        size_t after = pos + needle.size();
+        while (after < json.size() && (json[after] == ' ' || json[after] == '\t' ||
+               json[after] == '\r' || json[after] == '\n')) {
+            ++after;
+        }
+        if (after < json.size() && json[after] == ':') {
+            pos = after + 1;
+            break;
+        }
+        pos = after;
+    }
+    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' ||
+           json[pos] == '\r' || json[pos] == '\n')) {
+        ++pos;
+    }
     if (pos >= json.size()) return false;
     if (json[pos] == '"') {
-        // string value
+        isString = true;
         ++pos;
-        size_t end = json.find('"', pos);
-        if (end == std::string::npos) return false;
-        out = json.substr(pos, end - pos);
-        return true;
-    } else {
-        // numeric / literal value
-        size_t end = pos;
-        while (end < json.size() && json[end] != ',' && json[end] != '}' &&
-               json[end] != ' ' && json[end] != '\t') {
-            ++end;
+        out.clear();
+        while (pos < json.size()) {
+            char c = json[pos++];
+            if (c == '\\' && pos < json.size()) {
+                out.push_back(json[pos++]);
+            } else if (c == '"') {
+                return true;
+            } else {
+                out.push_back(c);
+            }
         }
-        out = json.substr(pos, end - pos);
-        return true;
+        return false;
     }
+    isString = false;
+    size_t end = pos;
+    while (end < json.size() && json[end] != ',' && json[end] != '}' &&
+           json[end] != ' ' && json[end] != '\t' && json[end] != '\r' && json[end] != '\n') {
+        ++end;
+    }
+    out = json.substr(pos, end - pos);
+    return !out.empty();
+}
+
+bool jsonGetString(const std::string& json, const std::string& key, std::string& out) {
+    bool isStr = false;
+    return jsonGetValueRaw(json, key, out, isStr);
 }
 
 bool jsonGetInt(const std::string& json, const std::string& key, int& out) {
     std::string s;
-    if (!jsonGetString(json, key, s)) return false;
+    bool isStr = false;
+    if (!jsonGetValueRaw(json, key, s, isStr)) return false;
     try { out = std::stoi(s); return true; } catch (...) { return false; }
 }
 
 bool jsonGetBool(const std::string& json, const std::string& key, bool& out) {
     std::string s;
-    if (!jsonGetString(json, key, s)) return false;
-    out = (s == "true" || s == "1");
-    return true;
+    bool isStr = false;
+    if (!jsonGetValueRaw(json, key, s, isStr)) return false;
+    if (s == "true" || s == "1") { out = true; return true; }
+    if (s == "false" || s == "0") { out = false; return true; }
+    return false;
 }
 
 bool jsonGetDouble(const std::string& json, const std::string& key, double& out) {
     std::string s;
-    if (!jsonGetString(json, key, s)) return false;
-    try { out = std::stod(s); return true; } catch (...) { return false; }
+    bool isStr = false;
+    if (!jsonGetValueRaw(json, key, s, isStr)) return false;
+    try {
+        double v = std::stod(s);
+        if (!std::isfinite(v)) return false;
+        out = v;
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+struct CardAction {
+    std::string mode;
+    bj::Rank rank;
+    int splitIdx = -1;
+};
+
+struct SessionState {
+    bj::CdEngine engine{bj::Rules::infinitePreset()};
+    std::vector<bj::Rank> sharedHand;
+    std::vector<bj::Rank> myHits;
+    bj::Rank dealerUp = bj::R_NONE;
+    std::vector<bj::Rank> dealerStack;
+    std::vector<bj::Rank> dealerDraws;
+    std::vector<bj::Rank> tableHits;
+
+    bool splitActive = false;
+    int activeSplitIdx = 0;
+    bj::Rank splitOriginRank = bj::R_NONE;
+    int splitsUsed = 0;
+    std::vector<bj::Hand> splitHands;
+
+    std::vector<CardAction> actionLog;
+
+    double kellyFraction = 0.25;
+    double bankroll = 1000.0;
+    bool riskAverse = false;
+
+    void clearRoundHands(bool clearLogNonTable) {
+        sharedHand.clear();
+        myHits.clear();
+        dealerUp = bj::R_NONE;
+        dealerStack.clear();
+        dealerDraws.clear();
+        splitActive = false;
+        activeSplitIdx = 0;
+        splitOriginRank = bj::R_NONE;
+        splitsUsed = 0;
+        splitHands.clear();
+        if (clearLogNonTable) {
+            actionLog.erase(
+                std::remove_if(actionLog.begin(), actionLog.end(),
+                               [](const CardAction& a) { return a.mode != "TABLE_HIT"; }),
+                actionLog.end());
+        }
+    }
+
+    void resetAll() {
+        engine.resetDeck();
+        clearRoundHands(false);
+        tableHits.clear();
+        actionLog.clear();
+    }
+
+    bj::Hand activePlayerHand() const {
+        if (splitActive && activeSplitIdx >= 0 &&
+            activeSplitIdx < static_cast<int>(splitHands.size())) {
+            return splitHands[activeSplitIdx];
+        }
+        bj::Hand h;
+        h.reserve(sharedHand.size() + myHits.size());
+        h.insert(h.end(), sharedHand.begin(), sharedHand.end());
+        h.insert(h.end(), myHits.begin(), myHits.end());
+        return h;
+    }
+
+    bool removeAction(size_t idx) {
+        if (idx >= actionLog.size()) return false;
+        CardAction act = actionLog[idx];
+        if (!engine.restoreCard(act.rank)) return false;
+        actionLog.erase(actionLog.begin() + static_cast<std::ptrdiff_t>(idx));
+
+        if (act.mode == "SHARED") {
+            for (auto it = sharedHand.rbegin(); it != sharedHand.rend(); ++it) {
+                if (*it == act.rank) {
+                    sharedHand.erase(std::next(it).base());
+                    break;
+                }
+            }
+        } else if (act.mode == "DEALER") {
+            if (!dealerStack.empty()) dealerStack.pop_back();
+            dealerUp = dealerStack.empty() ? bj::R_NONE : dealerStack.back();
+        } else if (act.mode == "MY_HIT") {
+            if (act.splitIdx >= 0 && act.splitIdx < static_cast<int>(splitHands.size())) {
+                auto& sh = splitHands[act.splitIdx];
+                if (sh.size() > 1) {
+                    for (auto it = sh.rbegin(); it != sh.rend(); ++it) {
+                        if (*it == act.rank) {
+                            sh.erase(std::next(it).base());
+                            break;
+                        }
+                    }
+                }
+            } else {
+                for (auto it = myHits.rbegin(); it != myHits.rend(); ++it) {
+                    if (*it == act.rank) {
+                        myHits.erase(std::next(it).base());
+                        break;
+                    }
+                }
+            }
+        } else if (act.mode == "DEALER_DRAW") {
+            for (auto it = dealerDraws.rbegin(); it != dealerDraws.rend(); ++it) {
+                if (*it == act.rank) {
+                    dealerDraws.erase(std::next(it).base());
+                    break;
+                }
+            }
+        } else if (act.mode == "TABLE_HIT") {
+            for (auto it = tableHits.rbegin(); it != tableHits.rend(); ++it) {
+                if (*it == act.rank) {
+                    tableHits.erase(std::next(it).base());
+                    break;
+                }
+            }
+        }
+        return true;
+    }
+};
+
+std::string buildTelemetryJson(const SessionState& st) {
+    bj::Hand hand = st.activePlayerHand();
+    bj::HandOptions opts{};
+    opts.isSplitHand = st.splitActive;
+    opts.splitOriginRank = st.splitOriginRank;
+    opts.splitsUsed = st.splitsUsed;
+    opts.riskAverse = st.riskAverse;
+
+    bj::Telemetry t = st.engine.telemetry(hand, st.dealerUp, st.kellyFraction, opts);
+    const bj::Rules& r = st.engine.rules();
+
+    std::string deckArr;
+    for (int k = bj::R_ACE; k < bj::R_COUNT; ++k) {
+        if (k > bj::R_ACE) deckArr += ",";
+        deckArr += std::to_string(t.deck[k]);
+    }
+
+    std::string recent = "[";
+    for (size_t i = 0; i < t.recentCards.size(); ++i) {
+        if (i) recent += ",";
+        recent += "\"" + jsonEscape(t.recentCards[i]) + "\"";
+    }
+    recent += "]";
+
+    std::string splitHandsJson = "[";
+    for (size_t i = 0; i < st.splitHands.size(); ++i) {
+        if (i) splitHandsJson += ",";
+        std::string lbl;
+        for (size_t j = 0; j < st.splitHands[i].size(); ++j) {
+            if (j) lbl += "+";
+            lbl += bj::rankLabel(st.splitHands[i][j]);
+        }
+        auto sht = bj::handTotal(st.splitHands[i]);
+        splitHandsJson += "{\"cards\":\"" + jsonEscape(lbl) + "\",\"total\":" +
+                          std::to_string(sht.total) + ",\"soft\":" +
+                          (sht.isSoft ? "true" : "false") + "}";
+    }
+    splitHandsJson += "]";
+
+    std::string out;
+    out.reserve(3072);
+    out += "{\"rc\":" + std::to_string(t.runningCount);
+    out += ",\"tc\":" + jsonNum(t.trueCount, 2);
+    out += ",\"flooredTc\":" + std::to_string(t.flooredTrueCount);
+    out += ",\"decksRemaining\":" + jsonNum(t.decksRemaining, 2);
+    out += ",\"totalRemaining\":" + std::to_string(t.totalRemaining);
+    out += ",\"tenDensity\":" + jsonNum(t.tenDensity * 100.0, 2);
+    out += ",\"aceDensity\":" + jsonNum(t.aceDensity * 100.0, 2);
+    out += ",\"deck\":[" + deckArr + "]";
+
+    out += ",\"ev\":{";
+    out += "\"hit\":" + jsonNum(t.ev.hit);
+    out += ",\"stand\":" + jsonNum(t.ev.stand);
+    out += ",\"double\":" + jsonNum(t.ev.dbl);
+    out += ",\"split\":" + jsonNum(t.ev.split);
+    out += ",\"surrender\":" + jsonNum(t.ev.surrender);
+    out += "}";
+    out += ",\"best\":\"" + std::string(bj::actionName(t.ev.best)) + "\"";
+    out += ",\"bestEv\":" + jsonNum(t.ev.bestEv);
+    out += ",\"evMaxBest\":\"" + std::string(bj::actionName(t.ev.evMaxBest)) + "\"";
+    out += ",\"evMaxBestEv\":" + jsonNum(t.ev.evMaxBestEv);
+    out += ",\"basicStrategy\":\"" + std::string(bj::actionName(t.ev.basicStrategy)) + "\"";
+    out += ",\"isDeviation\":" + std::string(t.ev.isDeviation ? "true" : "false");
+    out += ",\"deviationGain\":" + jsonNum(t.ev.deviationGain);
+    out += ",\"deviationNote\":\"" + jsonEscape(t.ev.deviationNote) + "\"";
+
+    out += ",\"insurance\":{";
+    out += "\"available\":" + std::string(t.ev.insuranceAvailable ? "true" : "false");
+    out += ",\"ev\":" + jsonNum(t.ev.insuranceEv);
+    out += ",\"dealerBjProb\":" + jsonNum(t.ev.dealerBjProb);
+    out += ",\"take\":" + std::string(t.ev.takeInsurance ? "true" : "false");
+    out += ",\"evenMoneyAvailable\":" + std::string(t.ev.evenMoneyAvailable ? "true" : "false");
+    out += ",\"takeEvenMoney\":" + std::string(t.ev.takeEvenMoney ? "true" : "false");
+    out += "}";
+
+    out += ",\"preRound\":{";
+    out += "\"edge\":" + jsonNum(t.preRound.edge);
+    out += ",\"variance\":" + jsonNum(t.preRound.variance, 4);
+    out += ",\"stdDev\":" + jsonNum(t.preRound.stdDev, 4);
+    out += ",\"kellyBetUnits\":" + jsonNum(t.preRound.kellyBetUnits);
+    out += ",\"kellyBetAmount\":" + jsonNum(t.preRound.kellyBetUnits * st.bankroll, 2);
+    out += ",\"n0\":" + jsonNum(t.preRound.n0, 0);
+    out += ",\"score\":" + jsonNum(t.preRound.score, 4);
+    out += ",\"wongIn\":" + std::string(t.preRound.wongIn ? "true" : "false");
+    out += ",\"betSignal\":\"" + jsonEscape(t.preRound.betSignal) + "\"";
+    out += "}";
+
+    out += ",\"sideBets\":{";
+    out += "\"anyPair\":" + sideBetJson(t.sideBets.anyPair, st.bankroll);
+    out += ",\"perfectPairs\":" + sideBetJson(t.sideBets.perfectPairs, st.bankroll);
+    out += ",\"bustIt\":" + sideBetJson(t.sideBets.bustIt, st.bankroll);
+    out += ",\"hot3\":" + sideBetJson(t.sideBets.hot3, st.bankroll);
+    out += ",\"twentyOnePlus3\":" + sideBetJson(t.sideBets.twentyOnePlus3, st.bankroll);
+    out += ",\"liveDealerBustProb\":" + jsonNum(t.sideBets.liveDealerBustProb);
+    out += ",\"liveBustItEv\":" + jsonNum(t.sideBets.liveBustItEv);
+    out += ",\"bestId\":\"" + jsonEscape(t.sideBets.bestSideBetId) + "\"";
+    out += ",\"bestName\":\"" + jsonEscape(t.sideBets.bestSideBetName) + "\"";
+    out += ",\"bestEv\":" + jsonNum(t.sideBets.bestSideBetEv);
+    out += ",\"bestKelly\":" + jsonNum(t.sideBets.bestSideBetKelly);
+    out += ",\"bestKellyAmount\":" + jsonNum(t.sideBets.bestSideBetKelly * st.bankroll, 2);
+    out += ",\"anyProfitable\":" + std::string(t.sideBets.anySideBetProfitable ? "true" : "false");
+    out += "}";
+
+    out += ",\"kellyFraction\":" + jsonNum(st.kellyFraction, 2);
+    out += ",\"bankroll\":" + jsonNum(st.bankroll, 2);
+    out += ",\"riskAverse\":" + std::string(st.riskAverse ? "true" : "false");
+
+    out += ",\"rules\":{";
+    out += "\"preset\":\"" + std::string(r.preset == bj::TablePreset::Infinite ? "infinite" : "classic") + "\"";
+    out += ",\"decks\":" + std::to_string(r.decks);
+    out += ",\"h17\":" + std::string(r.dealerHitsSoft17 ? "true" : "false");
+    out += ",\"das\":" + std::string(r.doubleAfterSplit ? "true" : "false");
+    out += ",\"enhc\":" + std::string(r.europeanNoHoleCard ? "true" : "false");
+    out += ",\"lateSurrender\":" + std::string(r.lateSurrender ? "true" : "false");
+    out += ",\"blackjackPayout\":" + jsonNum(r.blackjackPayout, 2);
+    out += ",\"sixCardCharlie\":" + std::string(r.sixCardCharlie ? "true" : "false");
+    out += ",\"maxSplits\":" + std::to_string(r.maxSplits);
+    out += ",\"hitSplitAces\":" + std::string(r.hitSplitAces ? "true" : "false");
+    out += ",\"resplitAces\":" + std::string(r.resplitAces ? "true" : "false");
+    out += "}";
+
+    out += ",\"split\":{";
+    out += "\"active\":" + std::string(st.splitActive ? "true" : "false");
+    out += ",\"activeIdx\":" + std::to_string(st.activeSplitIdx);
+    out += ",\"canSplit\":" + std::string(
+        bj::isPair(hand) && (st.splitsUsed < r.maxSplits) &&
+        (!st.splitActive || bj::cardVal(hand[0]) != 1 || r.resplitAces)
+        ? "true" : "false");
+    out += ",\"hands\":" + splitHandsJson;
+    out += "}";
+
+    out += ",\"handTotal\":" + std::to_string(t.handTotal);
+    out += ",\"handSoft\":" + std::string(t.handSoft ? "true" : "false");
+    out += ",\"charlie\":" + std::string(t.charlie ? "true" : "false");
+    out += ",\"playerHand\":\"" + jsonEscape(t.playerHand) + "\"";
+    out += ",\"dealerUp\":\"" + jsonEscape(t.dealerUp) + "\"";
+    out += ",\"recentCards\":" + recent;
+    out += ",\"dealerDraws\":" + rankListJson(st.dealerDraws, 12);
+    out += ",\"tableHits\":" + rankListJson(st.tableHits, 12);
+    out += "}";
+    return out;
 }
 
 }  // namespace
@@ -204,41 +436,19 @@ int main(int argc, char** argv) {
     httplib::Server server;
     server.set_base_dir("./static");
 
-    // Shared engine state (single-user).
-    auto engine = std::make_shared<bj::CdEngine>(bj::Rules{});
-    std::mutex engineMutex;
-    // Infinite Blackjack card routing: each typed card is tagged with a mode.
-    //   SHARED    -> base/shared player hand
-    //   DEALER    -> dealer up-card
-    //   MY_HIT    -> personal hit path (added to the evaluated hand)
-    //   TABLE_HIT -> removed from the shoe only (other players' draws)
-    std::vector<bj::Rank> sharedHand;   // base hand (SHARED cards)
-    std::vector<bj::Rank> myHits;       // personal hit path (MY_HIT cards)
-    bj::Rank dealerUp = bj::R_NONE;     // dealer up-card (DEALER)
-    // Per-mode undo stacks (LIFO). Undo pops the most-recently-used mode.
-    std::vector<bj::Rank> sharedStack;
-    std::vector<bj::Rank> dealerStack;
-    std::vector<bj::Rank> myHitStack;
-    std::vector<bj::Rank> tableHitStack;
-    int lastMode = -1;  // index into mode order for undo (0..3)
-    double kellyFraction = 0.25;  // default Quarter-Kelly
+    auto state = std::make_shared<SessionState>();
+    std::mutex stateMutex;
 
-    // Serve the SPA fallback: any non-/ws GET returns index.html.
     server.set_error_handler([](const httplib::Request&, httplib::Response& res) {
         res.set_content(R"({"error":"not found"})", "application/json");
         res.status = 404;
     });
 
-    // WebSocket endpoint. cpp-httplib invokes this handler once per connection;
-    // we pump ws.read() in a loop to receive each message.
-    server.WebSocket("/ws", [engine, &sharedHand, &myHits, &dealerUp,
-                             &sharedStack, &dealerStack, &myHitStack,
-                             &tableHitStack, &lastMode, &kellyFraction,
-                             &engineMutex](const httplib::Request&,
-                                           httplib::ws::WebSocket& ws) {
+    server.WebSocket("/ws", [state, &stateMutex](const httplib::Request&,
+                                                 httplib::ws::WebSocket& ws) {
         std::string msg;
         while (ws.read(msg)) {
-            std::lock_guard<std::mutex> lock(engineMutex);
+            std::lock_guard<std::mutex> lock(stateMutex);
 
             std::string type;
             jsonGetString(msg, "type", type);
@@ -248,142 +458,160 @@ int main(int argc, char** argv) {
                 jsonGetString(msg, "value", value);
                 jsonGetString(msg, "mode", mode);
                 bj::Rank r = labelToRank(value);
-                if (r != bj::R_NONE) {
-                    // Every physical card is removed from the shoe so the
-                    // running count / true count / composition stay accurate.
-                    if (engine->recordCard(r)) {
-                        if (mode == "SHARED") {
-                            sharedHand.push_back(r);
-                            sharedStack.push_back(r);
-                            lastMode = 0;
-                        } else if (mode == "DEALER") {
-                            dealerUp = r;
-                            dealerStack.push_back(r);
-                            lastMode = 1;
-                        } else if (mode == "MY_HIT") {
-                            myHits.push_back(r);
-                            myHitStack.push_back(r);
-                            lastMode = 2;
-                        } else if (mode == "TABLE_HIT") {
-                            // Shoe depletion only; does not touch the hand.
-                            tableHitStack.push_back(r);
-                            lastMode = 3;
+                if (r != bj::R_NONE && state->engine.recordCard(r)) {
+                    int sIdx = -1;
+                    if (mode == "SHARED") {
+                        state->sharedHand.push_back(r);
+                    } else if (mode == "DEALER") {
+                        state->dealerUp = r;
+                        state->dealerStack.push_back(r);
+                    } else if (mode == "MY_HIT") {
+                        if (state->splitActive && state->activeSplitIdx >= 0 &&
+                            state->activeSplitIdx < static_cast<int>(state->splitHands.size())) {
+                            state->splitHands[state->activeSplitIdx].push_back(r);
+                            sIdx = state->activeSplitIdx;
+                        } else {
+                            state->myHits.push_back(r);
                         }
+                    } else if (mode == "DEALER_DRAW") {
+                        state->dealerDraws.push_back(r);
+                    } else if (mode == "TABLE_HIT") {
+                        state->tableHits.push_back(r);
                     }
+                    state->actionLog.push_back({mode, r, sIdx});
                 }
             } else if (type == "undo") {
-                // Undo the last card of a specific mode (default: the
-                // most-recently-used mode). This lets the user clear cards
-                // from any mode, not just the one they typed last.
                 std::string mode;
                 jsonGetString(msg, "mode", mode);
-                int m = lastMode;
-                if (mode == "SHARED") m = 0;
-                else if (mode == "DEALER") m = 1;
-                else if (mode == "MY_HIT") m = 2;
-                else if (mode == "TABLE_HIT") m = 3;
-                if (m >= 0) {
-                    std::vector<bj::Rank>* stack = nullptr;
-                    if (m == 0) stack = &sharedStack;
-                    else if (m == 1) stack = &dealerStack;
-                    else if (m == 2) stack = &myHitStack;
-                    else stack = &tableHitStack;
-                    if (!stack->empty()) {
-                        stack->pop_back();
-                        engine->undoCard();  // restore the card to the shoe
-                        if (m == 0) {
-                            if (!sharedHand.empty()) sharedHand.pop_back();
-                        } else if (m == 1) {
-                            if (dealerStack.empty()) dealerUp = bj::R_NONE;
-                        } else if (m == 2) {
-                            if (!myHits.empty()) myHits.pop_back();
+                if (mode.empty()) {
+                    if (!state->actionLog.empty()) {
+                        state->removeAction(state->actionLog.size() - 1);
+                    }
+                } else {
+                    for (int i = static_cast<int>(state->actionLog.size()) - 1; i >= 0; --i) {
+                        const auto& act = state->actionLog[i];
+                        if (act.mode != mode) continue;
+                        if (mode == "MY_HIT" && state->splitActive &&
+                            act.splitIdx != state->activeSplitIdx) {
+                            continue;
                         }
-                        // lastMode stays; next undo repeats the same mode.
+                        state->removeAction(static_cast<size_t>(i));
+                        break;
                     }
                 }
+            } else if (type == "split_hand") {
+                bj::Hand hand = state->activePlayerHand();
+                const bj::Rules& rules = state->engine.rules();
+                bool allowed = bj::isPair(hand) && (state->splitsUsed < rules.maxSplits) &&
+                               (!state->splitActive || bj::cardVal(hand[0]) != 1 || rules.resplitAces);
+                if (allowed) {
+                    if (!state->splitActive) {
+                        state->splitActive = true;
+                        state->splitOriginRank = hand[0];
+                        state->splitsUsed = 1;
+                        state->splitHands.clear();
+                        state->splitHands.push_back({hand[0]});
+                        state->splitHands.push_back({hand[1]});
+                        state->activeSplitIdx = 0;
+                    } else {
+                        bj::Rank r0 = hand[0];
+                        bj::Rank r1 = hand[1];
+                        state->splitHands[state->activeSplitIdx] = {r0};
+                        state->splitHands.insert(state->splitHands.begin() + state->activeSplitIdx + 1, {r1});
+                        state->splitsUsed++;
+                    }
+                }
+            } else if (type == "split_select") {
+                int idx = 0;
+                if (jsonGetInt(msg, "index", idx) &&
+                    idx >= 0 && idx < static_cast<int>(state->splitHands.size())) {
+                    state->activeSplitIdx = idx;
+                }
+            } else if (type == "split_cancel") {
+                if (state->splitActive && state->splitsUsed == 1 &&
+                    state->splitHands.size() == 2 &&
+                    state->splitHands[0].size() == 1 &&
+                    state->splitHands[1].size() == 1) {
+                    state->splitActive = false;
+                    state->splitHands.clear();
+                    state->activeSplitIdx = 0;
+                    state->splitsUsed = 0;
+                    state->splitOriginRank = bj::R_NONE;
+                }
+            } else if (type == "preset") {
+                std::string name;
+                jsonGetString(msg, "name", name);
+                bj::Rules next = state->engine.rules();
+                if (name == "infinite") {
+                    next = bj::Rules::infinitePreset();
+                } else if (name == "classic") {
+                    next = bj::Rules::classicPreset(false, 1);
+                } else if (name == "sisal_eu") {
+                    next = bj::Rules::classicPreset(true, 3);
+                }
+                if (state->engine.setRules(next)) {
+                    state->clearRoundHands(false);
+                    state->tableHits.clear();
+                    state->actionLog.clear();
+                }
             } else if (type == "settings") {
-                bj::Rules rules = engine->rules();
-                int decks;
-                if (jsonGetInt(msg, "decks", decks)) rules.decks = decks;
-                bool h17, das, enhc, ls;
-                if (jsonGetBool(msg, "h17", h17)) rules.dealerHitsSoft17 = h17;
-                if (jsonGetBool(msg, "das", das)) rules.doubleAfterSplit = das;
-                if (jsonGetBool(msg, "enhc", enhc)) rules.europeanNoHoleCard = enhc;
-                if (jsonGetBool(msg, "lateSurrender", ls)) rules.lateSurrender = ls;
-                engine->setRules(rules);
+                bj::Rules rules = state->engine.rules();
+                std::string preset;
+                if (jsonGetString(msg, "preset", preset)) {
+                    rules.preset = (preset == "classic") ? bj::TablePreset::Classic : bj::TablePreset::Infinite;
+                }
+                int decks = rules.decks;
+                if (jsonGetInt(msg, "decks", decks)) {
+                    rules.decks = std::clamp(decks, 1, 8);
+                }
+                bool b;
+                if (jsonGetBool(msg, "h17", b)) rules.dealerHitsSoft17 = b;
+                if (jsonGetBool(msg, "das", b)) rules.doubleAfterSplit = b;
+                if (jsonGetBool(msg, "enhc", b)) rules.europeanNoHoleCard = b;
+                if (jsonGetBool(msg, "lateSurrender", b)) rules.lateSurrender = b;
+                if (jsonGetBool(msg, "sixCardCharlie", b)) rules.sixCardCharlie = b;
+                if (jsonGetBool(msg, "hitSplitAces", b)) rules.hitSplitAces = b;
+                if (jsonGetBool(msg, "resplitAces", b)) rules.resplitAces = b;
+                int ms = rules.maxSplits;
+                if (jsonGetInt(msg, "maxSplits", ms)) {
+                    rules.maxSplits = std::clamp(ms, 1, 3);
+                }
+                double bjp = rules.blackjackPayout;
+                if (jsonGetDouble(msg, "blackjackPayout", bjp)) {
+                    rules.blackjackPayout = (bjp < 1.35) ? 1.2 : 1.5;
+                }
+                if (jsonGetBool(msg, "riskAverse", b)) state->riskAverse = b;
+                double br = state->bankroll;
+                if (jsonGetDouble(msg, "bankroll", br) && br >= 0.0) state->bankroll = br;
+
+                if (state->engine.setRules(rules)) {
+                    state->clearRoundHands(false);
+                    state->tableHits.clear();
+                    state->actionLog.clear();
+                }
             } else if (type == "kelly") {
                 double f;
-                if (jsonGetDouble(msg, "fraction", f)) kellyFraction = f;
+                if (jsonGetDouble(msg, "fraction", f)) {
+                    state->kellyFraction = std::clamp(f, 0.0, 1.0);
+                }
+                double br;
+                if (jsonGetDouble(msg, "bankroll", br) && br >= 0.0) {
+                    state->bankroll = br;
+                }
+                bool ra;
+                if (jsonGetBool(msg, "riskAverse", ra)) {
+                    state->riskAverse = ra;
+                }
             } else if (type == "round_end") {
-                // Round completed: clear the current hand from active
-                // evaluation while keeping the depleted shoe state intact.
-                //
-                // The shoe (engine's recorded-card state) is deliberately
-                // left untouched — every card dealt this round (base hand,
-                // dealer, my hits, and table/other hits) stays removed from
-                // the shoe so the running count, true count, and composition
-                // remain accurate for the next round.
-                //
-                // We only drop the *evaluation* state: the base hand, the
-                // personal hit path, and the dealer up-card. The undo stacks
-                // for those modes are cleared too, so a later Backspace/'u'
-                // cannot resurrect a card from the finished round.
-                sharedHand.clear();
-                myHits.clear();
-                dealerUp = bj::R_NONE;
-                sharedStack.clear();
-                myHitStack.clear();
-                dealerStack.clear();
-                lastMode = -1;
+                state->clearRoundHands(true);
             } else if (type == "reset") {
-                engine->resetDeck();
-                sharedHand.clear();
-                myHits.clear();
-                dealerUp = bj::R_NONE;
-                sharedStack.clear();
-                dealerStack.clear();
-                myHitStack.clear();
-                tableHitStack.clear();
-                lastMode = -1;
+                state->resetAll();
             }
 
-            // Push telemetry back. The evaluated hand is the shared base hand
-            // plus the personal hit path.
-            bj::Hand hand;
-            hand.reserve(sharedHand.size() + myHits.size());
-            for (bj::Rank r : sharedHand) hand.push_back(r);
-            for (bj::Rank r : myHits) hand.push_back(r);
-            bj::Rank up = (dealerUp == bj::R_NONE) ? bj::R_2 : dealerUp;
-            bj::Telemetry t = engine->telemetry(hand, up);
-            // When there is no dealer card, report an empty string so the UI
-            // can distinguish "no card yet" from a real 2.
-            if (dealerUp == bj::R_NONE) t.dealerUp = "";
-            // Side bets are evaluated PRE-ROUND from the current shoe
-            // composition (Bust It needs the dealer up-card; Any Pair is the
-            // expected EV of the player's next two cards). They do not depend
-            // on the player's dealt cards, so they are valid before the round
-            // starts.
-            t.sideBets = engine->sideBets(dealerUp);
-            t.kellyFraction = kellyFraction;
-            // Recompute Kelly bet with the UI's fraction.
-            double edge = std::max(0.0, t.ev.bestEv);
-            t.kellyBetUnits = bj::CdEngine::kellyFraction(edge, 1.0, kellyFraction);
-            // Build the last-10 table hits JSON array for the UI.
-            {
-                std::string th = "[";
-                size_t start = tableHitStack.size() > 10 ? tableHitStack.size() - 10 : 0;
-                for (size_t i = start; i < tableHitStack.size(); ++i) {
-                    if (i > start) th += ",";
-                    th += "\"" + rankToLabel(tableHitStack[i]) + "\"";
-                }
-                th += "]";
-                t.tableHits = th;
-            }
-            ws.send(telemetryToJson(t));
+            ws.send(buildTelemetryJson(*state));
         }
     });
 
-    // Health check.
     server.Get("/health", [](const httplib::Request&, httplib::Response& res) {
         res.set_content("ok", "text/plain");
     });

@@ -1,33 +1,41 @@
-// app.js — CD Blackjack Telemetry Dashboard frontend.
-// Captures card input via a standard web page keydown listener, talks to the
-// C++ engine over WebSocket, and renders real-time telemetry.
-
+// app.js — CD Blackjack Advantage Dashboard frontend.
 (function () {
     'use strict';
 
-    // --- Key map (matches example.html) ---
     const KEY_MAP = {
         '1': 'A', '2': '2', '3': '3', '4': '4', '5': '5',
         '6': '6', '7': '7', '8': '8', '9': '9', '0': '10',
-        '/': 'J', '*': 'Q', '-': 'K'
+        '/': 'J', '*': 'Q', '-': 'K',
+        'a': 'A', 'A': 'A',
+        't': '10', 'T': '10',
+        'j': 'J', 'J': 'J',
+        'q': 'Q', 'Q': 'Q',
+        'k': 'K', 'K': 'K'
     };
 
     const LABELS = ['A', '2', '3', '4', '5', '6', '7', '8', '9', '10', 'J', 'Q', 'K'];
-
-    // --- Card input mode (mutually exclusive) ---
-    // Where the next typed card is routed: SHARED (base hand), DEALER (up-card),
-    // MY_HIT (personal hit path), or TABLE_HIT (shoe depletion only).
     let activeMode = 'SHARED';
 
-    // --- DOM refs ---
     const $ = (id) => document.getElementById(id);
     const rcDisplay = $('rcDisplay');
     const tcDisplay = $('tcDisplay');
     const decksDisplay = $('decksDisplay');
     const cardsDisplay = $('cardsDisplay');
+    const densityDisplay = $('densityDisplay');
+    const shoeEdgeDisplay = $('shoeEdgeDisplay');
+    const wongBox = $('wongBox');
+    const wongDisplay = $('wongDisplay');
+
+    const splitTabs = $('splitTabs');
+    const handTotalBadge = $('handTotalBadge');
     const playerHandEl = $('playerHand');
     const dealerUpEl = $('dealerUp');
     const optimalMoveEl = $('optimalMove');
+    const deviationBanner = $('deviationBanner');
+    const insuranceBanner = $('insuranceBanner');
+    const charlieBanner = $('charlieBanner');
+    const basicRef = $('basicRef');
+
     const evHit = $('evHit');
     const evStand = $('evStand');
     const evDouble = $('evDouble');
@@ -38,32 +46,31 @@
     const rowDouble = $('row-double');
     const rowSplit = $('row-split');
     const rowSurrender = $('row-surrender');
-    const cardLog = $('cardLog');
-    const tableHitsLog = $('tableHitsLog');
+
+    const bestSideBetBanner = $('bestSideBetBanner');
     const connStatus = $('connStatus');
     const deckLegend = $('deckLegend');
-    const edgeDisplay = $('edgeDisplay');
-    const kellyBetDisplay = $('kellyBetDisplay');
-    const kellyFracLabel = $('kellyFracLabel');
+    const bankrollInput = $('bankrollInput');
     const kellySlider = $('kellySlider');
+    const kellyFracLabel = $('kellyFracLabel');
+    const chkRiskAverse = $('chkRiskAverse');
+    const kellyBetDisplay = $('kellyBetDisplay');
+    const kellyMetaDisplay = $('kellyMetaDisplay');
 
-    // Side bets (pre-round: Any Pair + Bust It)
-    const evAnyPair = $('evAnyPair');
-    const evBustIt = $('evBustIt');
-    const probBustIt = $('probBustIt');
-    const lightAnyPair = $('lightAnyPair');
-    const lightBustIt = $('lightBustIt');
-    const charlieBanner = $('charlieBanner');
+    const cardLog = $('cardLog');
+    const dealerDrawsLog = $('dealerDrawsLog');
+    const tableHitsLog = $('tableHitsLog');
+    const btnSplitHand = $('btnSplitHand');
 
-    // --- Deck chart (canvas, no external lib) ---
+    // --- Canvas chart ---
     const canvas = $('deckChart');
     const ctx = canvas.getContext('2d');
     let deckData = LABELS.map(() => 0);
 
     function resizeCanvas() {
         const rect = canvas.parentElement.getBoundingClientRect();
-        canvas.width = rect.width;
-        canvas.height = rect.height;
+        canvas.width = Math.max(200, rect.width);
+        canvas.height = Math.max(180, rect.height);
         drawChart();
     }
     window.addEventListener('resize', resizeCanvas);
@@ -76,11 +83,10 @@
         const pad = 30;
         const chartW = w - pad * 2;
         const chartH = h - pad * 2;
-        const barW = chartW / n * 0.7;
-        const gap = chartW / n * 0.3;
+        const barW = (chartW / n) * 0.72;
+        const gap = (chartW / n) * 0.28;
 
-        // Grid lines
-        ctx.strokeStyle = '#333';
+        ctx.strokeStyle = '#2c3340';
         ctx.lineWidth = 1;
         for (let i = 0; i <= 4; i++) {
             const y = pad + chartH - (chartH * i / 4);
@@ -88,29 +94,30 @@
             ctx.moveTo(pad, y);
             ctx.lineTo(w - pad, y);
             ctx.stroke();
-            ctx.fillStyle = '#aaa';
+            ctx.fillStyle = '#98a2b3';
             ctx.font = '10px monospace';
             ctx.textAlign = 'right';
             ctx.fillText(String(Math.round(maxVal * i / 4)), pad - 4, y + 3);
         }
 
-        // Bars
         for (let i = 0; i < n; i++) {
             const val = deckData[i];
             const barH = (val / maxVal) * chartH;
             const x = pad + i * (barW + gap) + gap / 2;
             const y = pad + chartH - barH;
-            ctx.fillStyle = 'rgba(33, 150, 243, 0.7)';
+            const isLow = (i >= 1 && i <= 5);
+            const isHigh = (i === 0 || i >= 9);
+            ctx.fillStyle = isLow
+                ? 'rgba(0, 230, 118, 0.55)'
+                : (isHigh ? 'rgba(255, 71, 87, 0.55)' : 'rgba(56, 189, 248, 0.55)');
             ctx.fillRect(x, y, barW, barH);
-            ctx.strokeStyle = 'rgba(33, 150, 243, 1)';
+            ctx.strokeStyle = isLow ? '#00e676' : (isHigh ? '#ff4757' : '#38bdf8');
             ctx.strokeRect(x, y, barW, barH);
 
-            // Label
-            ctx.fillStyle = '#e0e0e0';
+            ctx.fillStyle = '#e8ecf2';
             ctx.font = '11px monospace';
             ctx.textAlign = 'center';
             ctx.fillText(LABELS[i], x + barW / 2, h - pad + 14);
-            // Value on top
             if (val > 0) {
                 ctx.fillText(String(val), x + barW / 2, y - 4);
             }
@@ -128,20 +135,28 @@
         return `${proto}://${location.host}/ws`;
     }
 
+    function send(obj) {
+        if (ws && ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify(obj));
+        }
+    }
+
     function connect() {
         ws = new WebSocket(wsUrl());
         ws.onopen = () => {
             connStatus.textContent = 'connected';
             connStatus.className = 'conn ok';
             if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
-            // Request initial telemetry so the dashboard shows current state.
-            send({ type: 'ping' });
+            const savedBankroll = parseFloat(localStorage.getItem('bj_bankroll'));
+            if (isFinite(savedBankroll) && savedBankroll >= 0) {
+                bankrollInput.value = savedBankroll;
+                send({ type: 'kelly', bankroll: savedBankroll });
+            } else {
+                send({ type: 'ping' });
+            }
         };
         ws.onmessage = (e) => {
             try {
-                // Coalesce: keep only the latest telemetry and render at most
-                // once per animation frame. Rapid keystrokes otherwise queue
-                // many full re-renders (incl. the canvas chart) per frame.
                 pendingTelemetry = JSON.parse(e.data);
                 if (!renderScheduled) {
                     renderScheduled = true;
@@ -168,90 +183,46 @@
         };
     }
 
-    function send(obj) {
-        if (ws && ws.readyState === WebSocket.OPEN) {
-            ws.send(JSON.stringify(obj));
-        }
-    }
-
-    // --- Rendering ---
+    // --- Formatting & helpers ---
     function fmt(v, digits) {
         if (v === null || v === undefined || !isFinite(v)) return '—';
         return v.toFixed(digits === undefined ? 4 : digits);
     }
 
+    function fmtPct(v, digits) {
+        if (v === null || v === undefined || !isFinite(v)) return '—';
+        const p = v * 100;
+        return (p >= 0 ? '+' : '') + p.toFixed(digits === undefined ? 2 : digits) + '%';
+    }
+
     function setEv(el, v) {
-        if (!isFinite(v)) {
+        if (v === null || v === undefined || !isFinite(v)) {
             el.textContent = '—';
             el.className = 'ev-val';
             return;
         }
-        el.textContent = fmt(v);
+        el.textContent = (v >= 0 ? '+' : '') + v.toFixed(4);
         el.className = 'ev-val ' + (v >= 0 ? 'ev-pos' : 'ev-neg');
     }
 
     function setLight(el, ev) {
-        if (!isFinite(ev)) { el.className = 'light'; return; }
+        if (ev === null || ev === undefined || !isFinite(ev)) { el.className = 'light'; return; }
         el.className = 'light ' + (ev > 0 ? 'green' : 'red');
     }
 
-    function render(t) {
-        // Stats
-        rcDisplay.textContent = t.rc;
-        rcDisplay.style.color = t.rc > 0 ? 'var(--green)' : (t.rc < 0 ? 'var(--red)' : 'var(--text)');
-        tcDisplay.textContent = fmt(t.tc, 2);
-        decksDisplay.textContent = fmt(t.decksRemaining, 2);
-        cardsDisplay.textContent = t.totalRemaining;
-
-        // Hand
-        playerHandEl.textContent = t.playerHand || '—';
-        dealerUpEl.textContent = t.dealerUp || '—';
-        optimalMoveEl.textContent = t.best || '—';
-
-        // Six-Card Charlie banner
-        charlieBanner.classList.toggle('show', !!t.charlie);
-
-        // EVs
-        setEv(evHit, t.ev.hit);
-        setEv(evStand, t.ev.stand);
-        setEv(evDouble, t.ev.double);
-        setEv(evSplit, t.ev.split);
-        setEv(evSurrender, t.ev.surrender);
-
-        // Highlight best row
-        [rowHit, rowStand, rowDouble, rowSplit, rowSurrender].forEach(r => r.classList.remove('best-row'));
-        const bestMap = { Hit: rowHit, Stand: rowStand, Double: rowDouble, Split: rowSplit, Surrender: rowSurrender };
-        if (bestMap[t.best]) bestMap[t.best].classList.add('best-row');
-
-        // Deck chart
-        if (Array.isArray(t.deck)) {
-            // t.deck is a 13-element JSON array: [A,2,3,...,10,J,Q,K]
-            deckData = LABELS.map((_, i) => t.deck[i] || 0);
-            drawChart();
-            // Legend
-            deckLegend.innerHTML = LABELS.map((l, i) =>
-                `<span>${l}: ${deckData[i]}</span>`
-            ).join('');
+    function renderCardChips(el, list) {
+        if (!Array.isArray(list) || list.length === 0) {
+            el.textContent = '—';
+            return;
         }
-
-        // Side bets (pre-round)
-        setEv(evAnyPair, t.sideBets.anyPair);
-        setLight(lightAnyPair, t.sideBets.anyPair);
-        setEv(evBustIt, t.sideBets.bustIt);
-        setLight(lightBustIt, t.sideBets.bustIt);
-        probBustIt.textContent = (t.sideBets.bustItProb * 100).toFixed(1) + '%';
-
-        // Kelly
-        edgeDisplay.textContent = fmt(t.edge);
-        kellyBetDisplay.textContent = fmt(t.kellyBetUnits);
-
-        // Table hits (last 10)
-        if (Array.isArray(t.tableHits)) {
-            tableHitsLog.textContent = t.tableHits.length ? t.tableHits.join(' ') : '—';
-        }
+        el.innerHTML = list.map((lbl) => {
+            let cls = 'tag-neu';
+            if (['2', '3', '4', '5', '6'].includes(lbl)) cls = 'tag-low';
+            else if (['10', 'J', 'Q', 'K', 'A'].includes(lbl)) cls = 'tag-high';
+            return `<span class="${cls}">${lbl}</span>`;
+        }).join(' ');
     }
 
-    // --- Kelly slider ---
     function kellyLabel(f) {
         if (f <= 0.01) return 'No bet (0)';
         if (Math.abs(f - 0.25) < 0.01) return 'Quarter-Kelly (0.25)';
@@ -259,58 +230,321 @@
         if (Math.abs(f - 1.0) < 0.01) return 'Full-Kelly (1.0)';
         return f.toFixed(2);
     }
+
+    function setMode(mode) {
+        activeMode = mode;
+        document.querySelectorAll('.mode-btn').forEach(b => {
+            b.classList.toggle('active', b.dataset.mode === mode);
+        });
+    }
+
+    // --- Main render ---
+    function render(t) {
+        // Top stats
+        rcDisplay.textContent = (t.rc > 0 ? '+' : '') + t.rc;
+        rcDisplay.style.color = t.rc > 0 ? 'var(--green)' : (t.rc < 0 ? 'var(--red)' : 'var(--text)');
+
+        const ftc = t.flooredTc;
+        tcDisplay.innerHTML = `${ftc > 0 ? '+' : ''}${ftc} <span class="stat-sub">(${fmt(t.tc, 2)})</span>`;
+        tcDisplay.style.color = t.tc > 0 ? 'var(--green)' : (t.tc < 0 ? 'var(--red)' : 'var(--text)');
+
+        decksDisplay.textContent = fmt(t.decksRemaining, 2);
+        cardsDisplay.textContent = t.totalRemaining;
+        densityDisplay.textContent = `10s: ${fmt(t.tenDensity, 1)}% · As: ${fmt(t.aceDensity, 1)}%`;
+
+        const pr = t.preRound || {};
+        shoeEdgeDisplay.textContent = fmtPct(pr.edge, 2);
+        shoeEdgeDisplay.style.color = (pr.edge > 0) ? 'var(--green)' : 'var(--red)';
+
+        wongDisplay.textContent = pr.betSignal || '—';
+        wongBox.classList.toggle('wong-in', !!pr.wongIn);
+        wongBox.classList.toggle('wong-out', !pr.wongIn);
+
+        // Split hands tabs
+        const sp = t.split || {};
+        btnSplitHand.disabled = !sp.canSplit;
+        if (sp.active && Array.isArray(sp.hands) && sp.hands.length > 0) {
+            splitTabs.style.display = 'flex';
+            splitTabs.innerHTML = sp.hands.map((h, i) =>
+                `<button class="split-tab ${i === sp.activeIdx ? 'active' : ''}" data-idx="${i}">
+                    H${i + 1}: ${h.cards} (${h.soft ? 'S' : ''}${h.total})
+                </button>`
+            ).join('');
+            splitTabs.querySelectorAll('.split-tab').forEach(btn => {
+                btn.addEventListener('click', () => {
+                    send({ type: 'split_select', index: parseInt(btn.dataset.idx, 10) });
+                });
+            });
+        } else {
+            splitTabs.style.display = 'none';
+            splitTabs.innerHTML = '';
+        }
+
+        // Hand & Optimal Move
+        playerHandEl.textContent = t.playerHand || '—';
+        dealerUpEl.textContent = t.dealerUp || '—';
+        if (t.handTotal > 0) {
+            if (t.handTotal > 21) {
+                handTotalBadge.textContent = `BUST (${t.handTotal})`;
+            } else if (!sp.active && t.handTotal === 21 && t.playerHand && t.playerHand.split('+').length === 2) {
+                handTotalBadge.textContent = 'BLACKJACK';
+            } else {
+                handTotalBadge.textContent = `${t.handSoft ? 'Soft' : 'Hard'} ${t.handTotal}`;
+            }
+        } else {
+            handTotalBadge.textContent = '';
+        }
+
+        let moveText = t.best || '—';
+        let moveClass = 'optimal-move';
+        if (t.handTotal > 21) {
+            moveText = 'BUST';
+            moveClass += ' mv-bust';
+        } else if (moveText === 'None') {
+            moveText = (t.playerHand && !t.dealerUp) ? 'WAIT DEALER' : (t.playerHand ? 'WAIT CARD' : '—');
+        } else if (moveText === 'Stand') moveClass += ' mv-stand';
+        else if (moveText === 'Double' || moveText === 'Split') moveClass += ' mv-double';
+        else if (moveText === 'Surrender') moveClass += ' mv-surrender';
+        optimalMoveEl.textContent = moveText.toUpperCase();
+        optimalMoveEl.className = moveClass;
+
+        // Deviation banner
+        if (t.isDeviation && t.deviationNote) {
+            deviationBanner.style.display = 'block';
+            deviationBanner.className = 'alert-banner dev';
+            deviationBanner.textContent = `${t.deviationNote} (${fmtPct(t.deviationGain, 2)} EV)`;
+        } else if (t.deviationNote) {
+            deviationBanner.style.display = 'block';
+            deviationBanner.className = 'alert-banner dev';
+            deviationBanner.textContent = t.deviationNote;
+        } else {
+            deviationBanner.style.display = 'none';
+        }
+
+        // Insurance / Even Money banner
+        const ins = t.insurance || {};
+        if (ins.available) {
+            insuranceBanner.style.display = 'block';
+            const bjPct = (ins.dealerBjProb * 100).toFixed(1);
+            if (ins.evenMoneyAvailable) {
+                insuranceBanner.className = 'alert-banner ' + (ins.takeEvenMoney ? 'pos' : 'neg');
+                insuranceBanner.textContent = ins.takeEvenMoney
+                    ? `TAKE EVEN MONEY (Dealer BJ ${bjPct}% > 33.3% | Ins EV ${fmtPct(ins.ev, 2)})`
+                    : `DECLINE EVEN MONEY (Dealer BJ ${bjPct}% <= 33.3% | Ins EV ${fmtPct(ins.ev, 2)})`;
+            } else {
+                insuranceBanner.className = 'alert-banner ' + (ins.take ? 'pos' : 'neg');
+                insuranceBanner.textContent = ins.take
+                    ? `TAKE INSURANCE +EV (Dealer BJ ${bjPct}% | EV ${fmtPct(ins.ev, 2)})`
+                    : `NO INSURANCE (Dealer BJ ${bjPct}% | EV ${fmtPct(ins.ev, 2)})`;
+            }
+        } else {
+            insuranceBanner.style.display = 'none';
+        }
+
+        charlieBanner.classList.toggle('show', !!t.charlie);
+
+        // EV table
+        setEv(evHit, t.ev.hit);
+        setEv(evStand, t.ev.stand);
+        setEv(evDouble, t.ev.double);
+        setEv(evSplit, t.ev.split);
+        setEv(evSurrender, t.ev.surrender);
+        [rowHit, rowStand, rowDouble, rowSplit, rowSurrender].forEach(r => r.classList.remove('best-row'));
+        const bestMap = { Hit: rowHit, Stand: rowStand, Double: rowDouble, Split: rowSplit, Surrender: rowSurrender };
+        if (bestMap[t.best]) bestMap[t.best].classList.add('best-row');
+        basicRef.textContent = `Static Basic Strategy: ${t.basicStrategy || '—'}`;
+
+        // Deck chart
+        if (Array.isArray(t.deck)) {
+            deckData = LABELS.map((_, i) => t.deck[i] || 0);
+            drawChart();
+            deckLegend.innerHTML = LABELS.map((l, i) => `<span>${l}: ${deckData[i]}</span>`).join('');
+        }
+
+        // Side Bets
+        const sb = t.sideBets || {};
+        if (sb.anyProfitable) {
+            bestSideBetBanner.className = 'sidebet-banner profitable';
+            bestSideBetBanner.textContent = `BET NOW (+EV): ${sb.bestName} (${fmtPct(sb.bestEv, 2)} | Kelly: ${fmt(sb.bestKelly * 100, 2)}% / €${fmt(sb.bestKellyAmount, 2)})`;
+        } else {
+            bestSideBetBanner.className = 'sidebet-banner';
+            bestSideBetBanner.textContent = `SKIP SIDE BETS (Closest: ${sb.bestName || '—'} ${fmtPct(sb.bestEv, 2)})`;
+        }
+
+        const renderSideBet = (rowId, evId, metaId, lightId, data) => {
+            const row = $(rowId);
+            if (!data || !data.applicable) {
+                row.classList.add('sb-hidden');
+                row.classList.remove('sb-hot');
+                return;
+            }
+            row.classList.remove('sb-hidden');
+            row.classList.toggle('sb-hot', !!data.profitable);
+            const evEl = $(evId);
+            evEl.textContent = fmtPct(data.ev, 2);
+            evEl.className = 'sidebet-ev ' + (data.ev > 0 ? 'ev-pos' : 'ev-neg');
+            setLight($(lightId), data.ev);
+            $(metaId).textContent = `Win: ${(data.winProb * 100).toFixed(2)}% · Kelly: ${data.profitable ? (data.kellyUnits * 100).toFixed(2) + '% (€' + fmt(data.kellyAmount, 2) + ')' : '0'}`;
+        };
+
+        renderSideBet('sb-anyPair', 'evAnyPair', 'metaAnyPair', 'lightAnyPair', sb.anyPair);
+        renderSideBet('sb-perfectPairs', 'evPerfectPairs', 'metaPerfectPairs', 'lightPerfectPairs', sb.perfectPairs);
+        renderSideBet('sb-bustIt', 'evBustIt', 'metaBustIt', 'lightBustIt', sb.bustIt);
+        renderSideBet('sb-hot3', 'evHot3', 'metaHot3', 'lightHot3', sb.hot3);
+        renderSideBet('sb-twentyOnePlus3', 'ev21Plus3', 'meta21Plus3', 'light21Plus3', sb.twentyOnePlus3);
+
+        const liveBustEl = $('liveBustIt');
+        if (sb.bustIt && sb.bustIt.applicable && t.dealerUp) {
+            liveBustEl.style.display = 'block';
+            liveBustEl.textContent = `Live vs ${t.dealerUp}: Bust ${(sb.liveDealerBustProb * 100).toFixed(1)}% · EV ${fmtPct(sb.liveBustItEv, 2)}`;
+        } else {
+            liveBustEl.style.display = 'none';
+        }
+
+        // Kelly section
+        kellySlider.value = t.kellyFraction;
+        kellyFracLabel.textContent = kellyLabel(t.kellyFraction);
+        chkRiskAverse.checked = !!t.riskAverse;
+        if (document.activeElement !== bankrollInput && isFinite(t.bankroll)) {
+            bankrollInput.value = Math.round(t.bankroll * 100) / 100;
+        }
+        const betPct = (pr.kellyBetUnits || 0) * 100;
+        const betAmt = pr.kellyBetAmount || 0;
+        kellyBetDisplay.textContent = `${betPct.toFixed(2)}% (€${betAmt.toFixed(2)})`;
+        kellyBetDisplay.style.color = betPct > 0 ? 'var(--green)' : 'var(--muted)';
+        const n0Str = (pr.n0 !== null && isFinite(pr.n0)) ? Math.round(pr.n0).toLocaleString() : '∞';
+        kellyMetaDisplay.textContent = `${fmt(pr.variance, 2)} / ${n0Str} / ${fmt(pr.score, 3)}`;
+
+        // Card logs
+        renderCardChips(cardLog, t.recentCards);
+        renderCardChips(dealerDrawsLog, t.dealerDraws);
+        renderCardChips(tableHitsLog, t.tableHits);
+
+        // Sync rule controls & preset buttons from server state
+        if (t.rules) {
+            const rl = t.rules;
+            $('setDecks').value = String(rl.decks);
+            $('setSoft17').value = rl.h17 ? 'h17' : 's17';
+            $('setDas').value = rl.das ? 'true' : 'false';
+            $('setEnhc').value = rl.enhc ? 'true' : 'false';
+            $('setMaxSplits').value = String(rl.maxSplits);
+            $('setSurrender').value = rl.lateSurrender ? 'true' : 'false';
+            $('setCharlie').value = rl.sixCardCharlie ? 'true' : 'false';
+            $('setBjPayout').value = rl.blackjackPayout < 1.35 ? '1.2' : '1.5';
+            let saVal = 'stand';
+            if (rl.hitSplitAces && rl.resplitAces) saVal = 'both';
+            else if (rl.hitSplitAces) saVal = 'hit';
+            else if (rl.resplitAces) saVal = 'rsa';
+            $('setSplitAces').value = saVal;
+
+            // Highlight active table mode preset button
+            document.querySelectorAll('.preset-btn').forEach(btn => {
+                const p = btn.dataset.preset;
+                let match = false;
+                if (p === 'infinite') match = (rl.preset === 'infinite');
+                else if (p === 'classic') match = (rl.preset === 'classic' && !rl.enhc);
+                else if (p === 'sisal_eu') match = (rl.preset === 'classic' && rl.enhc);
+                btn.classList.toggle('active', match);
+            });
+        }
+    }
+
+    // --- Event Listeners ---
+    document.querySelectorAll('.preset-btn').forEach(btn => {
+        btn.addEventListener('click', () => {
+            send({ type: 'preset', name: btn.dataset.preset });
+            setMode('SHARED');
+        });
+    });
+
+    document.querySelectorAll('.mode-btn').forEach(btn => {
+        btn.addEventListener('click', () => setMode(btn.dataset.mode));
+    });
+
+    document.querySelectorAll('.card-btn').forEach(btn => {
+        btn.addEventListener('click', () => {
+            send({ type: 'card_input', mode: activeMode, value: btn.dataset.card });
+        });
+    });
+
+    btnSplitHand.addEventListener('click', () => send({ type: 'split_hand' }));
+    $('btnUndoMode').addEventListener('click', () => send({ type: 'undo', mode: activeMode }));
+    $('btnUndoGlobal').addEventListener('click', () => send({ type: 'undo' }));
+    $('btnRoundEnd').addEventListener('click', () => {
+        send({ type: 'round_end' });
+        setMode('SHARED');
+    });
+
     kellySlider.addEventListener('input', () => {
         const f = parseFloat(kellySlider.value);
         kellyFracLabel.textContent = kellyLabel(f);
         send({ type: 'kelly', fraction: f });
     });
 
-    // --- Settings ---
-    function sendSettings() {
+    bankrollInput.addEventListener('change', () => {
+        const v = Math.max(0, parseFloat(bankrollInput.value) || 0);
+        bankrollInput.value = v;
+        localStorage.setItem('bj_bankroll', String(v));
+        send({ type: 'kelly', bankroll: v });
+    });
+
+    chkRiskAverse.addEventListener('change', () => {
+        send({ type: 'kelly', riskAverse: chkRiskAverse.checked });
+    });
+
+    function sendSettings(e) {
+        if (e && e.target && typeof e.target.blur === 'function') e.target.blur();
+        const sa = $('setSplitAces').value;
+        const charlie = $('setCharlie').value === 'true';
         send({
             type: 'settings',
             decks: parseInt($('setDecks').value, 10),
             h17: $('setSoft17').value === 'h17',
             das: $('setDas').value === 'true',
             enhc: $('setEnhc').value === 'true',
-            lateSurrender: $('setSurrender').value === 'true'
+            maxSplits: parseInt($('setMaxSplits').value, 10),
+            hitSplitAces: (sa === 'hit' || sa === 'both'),
+            resplitAces: (sa === 'rsa' || sa === 'both'),
+            lateSurrender: $('setSurrender').value === 'true',
+            sixCardCharlie: charlie,
+            blackjackPayout: parseFloat($('setBjPayout').value)
         });
     }
-    ['setDecks', 'setSoft17', 'setDas', 'setEnhc', 'setSurrender'].forEach(id => {
+
+    ['setDecks', 'setSoft17', 'setDas', 'setEnhc', 'setMaxSplits',
+     'setSplitAces', 'setSurrender', 'setCharlie', 'setBjPayout'].forEach(id => {
         $(id).addEventListener('change', sendSettings);
     });
-    $('btnReset').addEventListener('click', () => send({ type: 'reset' }));
 
-    // --- Mode selector (mutually exclusive buttons) ---
-    const modeButtons = Array.from(document.querySelectorAll('.mode-btn'));
-    modeButtons.forEach(btn => {
-        btn.addEventListener('click', () => {
-            activeMode = btn.dataset.mode;
-            modeButtons.forEach(b => b.classList.toggle('active', b === btn));
-        });
+    $('btnReset').addEventListener('click', () => {
+        send({ type: 'reset' });
+        setMode('SHARED');
     });
 
-    // --- Keydown listener (the simplified keystroke solution) ---
     window.addEventListener('keydown', (event) => {
+        if (event.target && (event.target.tagName === 'INPUT' || event.target.tagName === 'TEXTAREA')) {
+            return;
+        }
         const key = event.key;
-        // Backspace undoes the last card of the *active* mode, so you can
-        // clear the base hand, dealer card, or hit path independently.
         if (key === 'Backspace') {
             event.preventDefault();
             send({ type: 'undo', mode: activeMode });
             return;
         }
-        // 'u' / 'U' undoes the most-recently-used mode (global undo).
         if (key === 'u' || key === 'U') {
             event.preventDefault();
             send({ type: 'undo' });
             return;
         }
-        // 'n' / 'N' signals the round ended: clears the current hand from
-        // active evaluation while keeping the depleted shoe state intact.
         if (key === 'n' || key === 'N') {
             event.preventDefault();
             send({ type: 'round_end' });
+            setMode('SHARED');
+            return;
+        }
+        if (key === 'p' || key === 'P') {
+            event.preventDefault();
+            send({ type: 'split_hand' });
             return;
         }
         if (KEY_MAP[key] !== undefined) {
@@ -319,7 +553,6 @@
         }
     });
 
-    // --- Init ---
     connect();
     resizeCanvas();
 })();

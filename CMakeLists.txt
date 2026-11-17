@@ -31,6 +31,14 @@ target_include_directories(blackjack_cd PRIVATE
 find_package(Threads REQUIRED)
 target_link_libraries(blackjack_cd PRIVATE Threads::Threads)
 
+enable_testing()
+add_executable(test_engine
+    tests/test_engine.cpp
+    engine/engine.cpp
+)
+target_include_directories(test_engine PRIVATE ${CMAKE_SOURCE_DIR}/engine)
+add_test(NAME test_engine COMMAND test_engine)
+
 # Convenience target to copy static/ next to the binary (optional).
 add_custom_command(TARGET blackjack_cd POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E echo "Build complete. Run:"

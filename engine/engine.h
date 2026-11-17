@@ -1,27 +1,24 @@
 #pragma once
-// engine.h — Composition-Dependent (CD) Blackjack engine.
+// engine.h — Composition-Dependent (CD) Blackjack strategy & telemetry engine.
 //
-// Computes exact Combinatorial Expected Value (EV) for every legal move
-// (Hit, Stand, Double, Split, Surrender) given the exact remaining deck
-// composition, using dynamic programming + recursive trees with Nairn-style
-// memoization of dealer probabilities.
+// Computes exact Combinatorial Expected Value (EV) and Variance for every legal
+// move (Hit, Stand, Double, Split, Surrender) and Insurance given the exact
+// remaining deck composition, supporting both Classic (Evolution/Sisal) and
+// Infinite Blackjack rule variants.
 //
-// All EVs are expressed in units of the base bet (i.e. a win of 1 unit = +1.0).
+// All EVs are expressed in units of the base bet (a 1:1 win = +1.0).
 
 #include <array>
 #include <cstdint>
 #include <limits>
-#include <map>
 #include <string>
 #include <vector>
 
 namespace bj {
 
 // ---------------------------------------------------------------------------
-// Card ranks
+// Card ranks (1..13 map to A,2..10,J,Q,K; 0 = R_NONE)
 // ---------------------------------------------------------------------------
-// Index 0 is unused (reserved). Ranks 1..13 map to A,2,3,...,10,J,Q,K.
-// We store deck counts indexed by rank (1..13).
 enum Rank : int {
     R_NONE = 0,
     R_ACE = 1,
@@ -37,15 +34,34 @@ enum Rank : int {
     R_J = 11,
     R_Q = 12,
     R_K = 13,
-    R_COUNT = 14  // number of distinct ranks (1..13)
+    R_COUNT = 14
 };
 
-// Face value of a rank for hand-total purposes (Ace handled separately as 1/11).
+// Blackjack point value of a rank (Ace = 11 by default; 1/11 handled by handTotal).
 inline int faceValue(Rank r) {
     switch (r) {
         case R_ACE: return 11;
         case R_J: case R_Q: case R_K: return 10;
-        default: return static_cast<int>(r);  // 2..10
+        default: return static_cast<int>(r);
+    }
+}
+
+// Reduced value index 1..10 (1 = Ace, 2..9 = pips, 10 = 10/J/Q/K).
+inline int cardVal(Rank r) {
+    if (r >= R_10 && r <= R_K) return 10;
+    return static_cast<int>(r);
+}
+
+// Human-readable label for a rank (empty string for R_NONE).
+inline std::string rankLabel(Rank r) {
+    switch (r) {
+        case R_NONE: return "";
+        case R_ACE: return "A";
+        case R_10: return "10";
+        case R_J: return "J";
+        case R_Q: return "Q";
+        case R_K: return "K";
+        default: return std::to_string(static_cast<int>(r));
     }
 }
 
@@ -53,76 +69,124 @@ inline int faceValue(Rank r) {
 inline int hiLoTag(Rank r) {
     if (r >= R_2 && r <= R_6) return +1;
     if (r >= R_7 && r <= R_9) return 0;
-    return -1;  // 10,J,Q,K,A
+    if (r == R_NONE) return 0;
+    return -1;  // 10, J, Q, K, A
 }
 
 // ---------------------------------------------------------------------------
-// Game rules / configuration
+// Table presets & configurable rules
 // ---------------------------------------------------------------------------
+enum class TablePreset : int {
+    Infinite = 0,  // Evolution Infinite Blackjack (8D, S17, NDAS, 1 split, 6CC, Peek)
+    Classic = 1    // Classic Live Blackjack (Evolution/Sisal: 8D, S17, DAS, no 6CC)
+};
+
 struct Rules {
-    int decks = 8;            // 1..8 (Infinite Blackjack uses 8 decks)
-    bool dealerHitsSoft17 = false;  // H17 = true, S17 = false (Infinite BJ: S17)
-    bool doubleAfterSplit = false;  // DAS (Infinite BJ: NDAS)
-    bool europeanNoHoleCard = false; // ENHC (Infinite BJ uses American peek)
-    bool lateSurrender = false;   // Late Surrender available (Infinite BJ: none)
-    double blackjackPayout = 1.5; // 3:2 = 1.5, 6:5 = 1.2
-    bool sixCardCharlie = true;   // 6 cards without busting = automatic 1:1 win
+    TablePreset preset = TablePreset::Infinite;
+    int decks = 8;                    // 1..8
+    bool dealerHitsSoft17 = false;    // H17 = true, S17 = false
+    bool doubleAfterSplit = false;    // DAS
+    bool europeanNoHoleCard = false;  // false = American Peek, true = ENHC
+    bool lateSurrender = false;       // Late Surrender
+    double blackjackPayout = 1.5;     // 1.5 (3:2) or 1.2 (6:5)
+    bool sixCardCharlie = true;       // 6 cards <= 21 auto-wins 1:1
+    int maxSplits = 1;                // 1 = 2 hands max, 3 = 4 hands max
+    bool hitSplitAces = false;        // Can hit/double split Aces?
+    bool resplitAces = false;         // Can re-split Aces (RSA)?
+
+    static Rules infinitePreset() {
+        Rules r;
+        r.preset = TablePreset::Infinite;
+        r.decks = 8;
+        r.dealerHitsSoft17 = false;
+        r.doubleAfterSplit = false;
+        r.europeanNoHoleCard = false;
+        r.lateSurrender = false;
+        r.blackjackPayout = 1.5;
+        r.sixCardCharlie = true;
+        r.maxSplits = 1;
+        r.hitSplitAces = false;
+        r.resplitAces = false;
+        return r;
+    }
+
+    static Rules classicPreset(bool enhc = false, int maxSplits = 3) {
+        Rules r;
+        r.preset = TablePreset::Classic;
+        r.decks = 8;
+        r.dealerHitsSoft17 = false;
+        r.doubleAfterSplit = true;
+        r.europeanNoHoleCard = enhc;
+        r.lateSurrender = false;
+        r.blackjackPayout = 1.5;
+        r.sixCardCharlie = false;
+        r.maxSplits = maxSplits;
+        r.hitSplitAces = false;
+        r.resplitAces = false;
+        return r;
+    }
 };
 
 // ---------------------------------------------------------------------------
-// Deck state: exact remaining composition
+// Exact remaining deck composition
 // ---------------------------------------------------------------------------
 struct DeckState {
-    // remaining[r] = number of cards of rank r still in the shoe (r in 1..13)
     std::array<int, R_COUNT> remaining{};
+
     int totalRemaining() const {
         int t = 0;
-        for (int r = 1; r < R_COUNT; ++r) t += remaining[r];
+        for (int r = R_ACE; r < R_COUNT; ++r) t += remaining[r];
         return t;
     }
+
     void reset(int numDecks) {
-        for (int r = 1; r < R_COUNT; ++r) remaining[r] = 4 * numDecks;
+        for (int r = R_ACE; r < R_COUNT; ++r) remaining[r] = 4 * numDecks;
     }
-    bool canRemove(Rank r) const { return remaining[r] > 0; }
-    void remove(Rank r) { if (remaining[r] > 0) --remaining[r]; }
-    void restore(Rank r) { ++remaining[r]; }
+
+    bool canRemove(Rank r) const { return r >= R_ACE && r < R_COUNT && remaining[r] > 0; }
+    void remove(Rank r) { if (canRemove(r)) --remaining[r]; }
+    bool restore(Rank r, int maxPerRank) {
+        if (r < R_ACE || r >= R_COUNT || remaining[r] >= maxPerRank) return false;
+        ++remaining[r];
+        return true;
+    }
 };
 
 // ---------------------------------------------------------------------------
-// Player hand representation
+// Player hand representation & helpers
 // ---------------------------------------------------------------------------
-// A hand is a multiset of ranks. We represent it as a sorted vector of ranks
-// (Ace = R_ACE). Soft/hard and pair detection are derived helpers.
 using Hand = std::vector<Rank>;
 
-// Compute the best (highest, non-bust) total for a hand, treating aces as 11
-// where possible. Returns {total, isSoft}.
 struct HandTotal {
     int total = 0;
     bool isSoft = false;
 };
 
+// Best non-bust total (or lowest total if >21); isSoft is true ONLY if an Ace
+// is currently valued at 11.
 inline HandTotal handTotal(const Hand& h) {
     int total = 0;
     int aces = 0;
     for (Rank r : h) {
         if (r == R_ACE) { ++aces; total += 1; }
-        else total += faceValue(r);
+        else if (r >= R_2 && r < R_COUNT) total += faceValue(r);
     }
     if (aces > 0 && total + 10 <= 21) {
-        total += 10;
-        return {total, true};
+        return {total + 10, true};
     }
-    return {total, aces > 0};
+    return {total, false};
 }
 
-// Is this hand a pair (exactly two cards of the same rank)?
 inline bool isPair(const Hand& h) {
-    return h.size() == 2 && h[0] == h[1];
+    return h.size() == 2 && h[0] != R_NONE && cardVal(h[0]) == cardVal(h[1]);
+}
+
+inline bool isExactRankPair(const Hand& h) {
+    return h.size() == 2 && h[0] != R_NONE && h[0] == h[1];
 }
 
 // ---------------------------------------------------------------------------
-// Actions
+// Actions & evaluation options
 // ---------------------------------------------------------------------------
 enum class Action : int {
     None = 0,
@@ -144,8 +208,16 @@ inline const char* actionName(Action a) {
     }
 }
 
+struct HandOptions {
+    bool isSplitHand = false;
+    Rank splitOriginRank = R_NONE;
+    int splitsUsed = 0;
+    bool riskAverse = false;
+    double riskBetFraction = 0.01;  // typical active bet fraction for RA certainty equivalent
+};
+
 // ---------------------------------------------------------------------------
-// EV result for a single decision point
+// EV result for a single in-round decision point
 // ---------------------------------------------------------------------------
 struct EvResult {
     double hit = -std::numeric_limits<double>::infinity();
@@ -153,28 +225,73 @@ struct EvResult {
     double dbl = -std::numeric_limits<double>::infinity();
     double split = -std::numeric_limits<double>::infinity();
     double surrender = -std::numeric_limits<double>::infinity();
+
     Action best = Action::None;
     double bestEv = -std::numeric_limits<double>::infinity();
+
+    Action evMaxBest = Action::None;
+    double evMaxBestEv = -std::numeric_limits<double>::infinity();
+
+    // Comparison against Total-Dependent Basic Strategy
+    Action basicStrategy = Action::None;
+    bool isDeviation = false;
+    double deviationGain = 0.0;
+    std::string deviationNote;
+
+    // Insurance & Even Money when dealer shows Ace
+    bool insuranceAvailable = false;
+    double insuranceEv = 0.0;       // EV per unit of insurance bet (pays 2:1, +EV when > 0)
+    double dealerBjProb = 0.0;      // P(dealer hole is 10-value)
+    bool takeInsurance = false;
+    bool evenMoneyAvailable = false;
+    bool takeEvenMoney = false;
 };
 
 // ---------------------------------------------------------------------------
-// Side-bet EV results
-//
-// All side bets are evaluated PRE-ROUND, i.e. before any card of the round is
-// dealt, using only the current shoe composition (and, for Bust It, the
-// dealer up-card once it is known). 21+3 and Hot 3 were removed: they depend
-// on the player's own dealt cards and therefore cannot be predicted before the
-// round starts.
+// Pre-round side-bet metrics & best-moment detector
 // ---------------------------------------------------------------------------
+struct SideBetMetrics {
+    std::string id;
+    std::string name;
+    bool applicable = true;
+    double ev = 0.0;
+    double winProb = 0.0;
+    double variance = 0.0;
+    double kellyUnits = 0.0;
+    bool profitable = false;
+};
+
 struct SideBetResults {
-    // Bust It: probability the dealer busts with 3+ cards given the up-card.
-    double bustItProb = 0.0;
-    // Bust It: EV per unit (1:1 payout on a 3+ card dealer bust).
-    double bustIt = 0.0;
-    // Any Pair: EV per unit for the player's next two cards (perfect /
-    // colored / mixed pair). Pre-round: the player's cards are not yet dealt,
-    // so this is the expected EV of placing the bet on a fresh two-card hand.
-    double anyPair = 0.0;
+    SideBetMetrics anyPair;          // Infinite BJ: 25:1 suited / 8:1 unsuited
+    SideBetMetrics perfectPairs;     // Classic BJ: 25:1 / 12:1 / 6:1
+    SideBetMetrics bustIt;           // Infinite BJ: 3c 1:1, 4c 2:1, 5c 9:1, 6c 50:1, 7c 100:1, 8+ 250:1
+    SideBetMetrics hot3;             // Infinite BJ: 777 100:1, 21s 20:1, 21u 4:1, 20 2:1, 19 1:1
+    SideBetMetrics twentyOnePlus3;   // Both: ST 100:1, SF 40:1, Trips 30:1, Str 10:1, Flush 5:1
+
+    // Live informational dealer bust probability once dealer up-card is known
+    double liveDealerBustProb = 0.0;
+    double liveBustItEv = 0.0;
+
+    // Best pre-round side bet among those applicable in the active preset
+    std::string bestSideBetId;
+    std::string bestSideBetName;
+    double bestSideBetEv = -1.0;
+    double bestSideBetKelly = 0.0;
+    bool anySideBetProfitable = false;
+};
+
+// ---------------------------------------------------------------------------
+// Pre-round shoe advantage metrics (Kelly, Wonging, N0, SCORE)
+// ---------------------------------------------------------------------------
+struct PreRoundMetrics {
+    double edge = 0.0;            // Exact pre-round CD shoe EV per unit bet
+    double variance = 1.30;       // Exact pre-round hand variance
+    double stdDev = 1.14;
+    double kellyBetUnits = 0.0;   // Recommended fraction of bankroll
+    double n0 = 0.0;              // Hands needed to overcome 1 SD (inf if edge <= 0)
+    double score = 0.0;           // Schlesinger SCORE proxy = 100 * edge^2 / variance
+    bool wongIn = false;          // true if edge > 0
+    std::string betSignal;        // "BET +EV" or "WONG OUT / MIN"
 };
 
 // ---------------------------------------------------------------------------
@@ -183,20 +300,27 @@ struct SideBetResults {
 struct Telemetry {
     int runningCount = 0;
     double trueCount = 0.0;
+    int flooredTrueCount = 0;
     double decksRemaining = 0.0;
-    std::array<int, R_COUNT> deck{};   // remaining per rank
+    std::array<int, R_COUNT> deck{};
     int totalRemaining = 0;
+    double tenDensity = 0.0;      // % of remaining cards worth 10 (fresh = 30.77%)
+    double aceDensity = 0.0;      // % of remaining cards that are Aces (fresh = 7.69%)
+
     EvResult ev{};
+    PreRoundMetrics preRound{};
     SideBetResults sideBets{};
-    double kellyFraction = 0.25;       // fraction of full Kelly (default Quarter)
-    double kellyBetUnits = 0.0;        // recommended bet in units of bankroll
-    double edge = 0.0;                 // player edge (EV of best move) in units
-    std::vector<std::string> recentCards;  // last N card labels
+
+    double kellyFraction = 0.25;
+    bool riskAverse = false;
+    int handTotal = 0;
+    bool handSoft = false;
+    bool charlie = false;
+
+    std::vector<std::string> recentCards;
     std::string optimalMove = "—";
-    std::string playerHand = "";
-    std::string dealerUp = "";
-    bool charlie = false;                  // true if hand is a 6-Card Charlie
-    std::string tableHits = "[]";          // last 10 TABLE_HIT card labels as JSON array
+    std::string playerHand;
+    std::string dealerUp;
 };
 
 // ---------------------------------------------------------------------------
@@ -204,42 +328,42 @@ struct Telemetry {
 // ---------------------------------------------------------------------------
 class CdEngine {
 public:
-    explicit CdEngine(Rules rules);
+    explicit CdEngine(Rules rules = Rules::infinitePreset());
 
-    // Configure / reconfigure rules (rebuilds caches).
-    void setRules(const Rules& r);
+    // Update rules. By default preserves shoe composition if `decks` is unchanged.
+    // Returns true if the shoe was reset (decks changed or forceReset = true).
+    bool setRules(const Rules& r, bool forceReset = false);
 
-    // Deck management.
     void resetDeck();
-    bool recordCard(Rank r);   // returns false if card not available
-    bool undoCard();           // restore last recorded card
+    bool recordCard(Rank r);
+    bool restoreCard(Rank r);
+    bool undoCard();
 
-    // Evaluate the optimal play for the player's current hand vs dealer up-card.
-    // `playerHand` is the player's cards so far; `dealerUp` is the dealer's
-    // up-card. Returns the EV result for each legal action.
-    EvResult evaluate(const Hand& playerHand, Rank dealerUp) const;
+    // Evaluate optimal play for `playerHand` vs `dealerUp`.
+    EvResult evaluate(const Hand& playerHand, Rank dealerUp, const HandOptions& opts = {}) const;
 
-    // Build a full telemetry snapshot for the current state.
-    Telemetry telemetry(const Hand& playerHand, Rank dealerUp) const;
+    // Static Total-Dependent Basic Strategy for the active rules.
+    Action basicStrategyAction(const Hand& playerHand, Rank dealerUp, const HandOptions& opts = {}) const;
 
-    // Kelly criterion: given the player edge (in units per unit bet) and the
-    // variance of a single hand, return the optimal fraction of bankroll to bet.
-    // `fraction` scales full Kelly (0.25 = Quarter-Kelly, 0.5 = Half-Kelly).
+    // Exact pre-round shoe edge, variance, Kelly sizing, N0, SCORE (cached per shoe state).
+    PreRoundMetrics preRoundMetrics(double kellyFraction) const;
+
+    // Exact pre-round side-bet EVs and variances (cached per shoe state).
+    SideBetResults sideBets(Rank dealerUp, double kellyFraction) const;
+
+    // Build full telemetry snapshot.
+    Telemetry telemetry(const Hand& playerHand, Rank dealerUp,
+                        double kellyFraction = 0.25,
+                        const HandOptions& opts = {}) const;
+
     static double kellyFraction(double edge, double variance, double fraction);
 
-    // Pre-round side-bet EVs for the current deck. `dealerUp` is the dealer's
-    // up-card (R_NONE before it is dealt). Bust It is computed from the
-    // dealer's 3+ card bust probability; Any Pair is the expected EV of the
-    // player's next two cards. Both are valid before the round's cards are
-    // dealt, so they can be shown pre-round.
-    SideBetResults sideBets(Rank dealerUp) const;
-
-    // Probability the dealer busts with 3+ cards given the up-card (Bust It).
+    // Conditional dealer bust probability (3+ cards) given up-card.
     double dealerBustProb(Rank dealerUp) const;
 
-    // Hi-Lo running count from the deck state (vs. a fresh shoe).
     int runningCount() const;
     double trueCount() const;
+    int flooredTrueCount() const;
     double decksRemaining() const;
 
     const Rules& rules() const { return rules_; }
@@ -248,55 +372,19 @@ public:
 private:
     Rules rules_;
     DeckState deck_;
-    std::vector<Rank> cardHistory_;  // for undo
+    std::vector<Rank> cardHistory_;
+    uint64_t stateVersion_ = 1;
 
-    // --- Memoization caches (Nairn-style) ---
-    // Dealer final-total distribution cache.
-    // Key: (upCard, holeCard, ...). We cache the dealer's outcome distribution
-    // for a given (up, hole) pair as a map from final total -> probability.
-    // Because the deck changes every card, we cache per-deck-snapshot via a
-    // generation counter; simpler: recompute but memoize within a single
-    // evaluate() call using a local map.
-    struct DealerOutcome {
-        // probBust, probStand(total), probBlackjack
-        double probBust = 0.0;
-        std::array<double, 22> standTotals{};  // index = total (0..21)
-        double probBlackjack = 0.0;
-    };
+    // Cached pre-round & side-bet computations per stateVersion_
+    mutable uint64_t cachedPreRoundVersion_ = 0;
+    mutable double cachedPreRoundEv_ = 0.0;
+    mutable double cachedPreRoundVar_ = 1.30;
 
-    // Compute dealer outcome distribution given up + hole, drawing from `deck`.
-    // `deck` is mutated (cards removed) during the dealer's draw; the caller
-    // passes a copy.
-    DealerOutcome dealerOutcome(Rank up, Rank hole, DeckState deck) const;
+    mutable uint64_t cachedSideBetVersion_ = 0;
+    mutable Rank cachedSideBetDealer_ = R_NONE;
+    mutable SideBetResults cachedSideBets_{};
 
-    // Per-evaluate() memoization of dealer outcome distributions. The dealer's
-    // final-total distribution depends only on (up, hole) and the current deck
-    // composition, which is constant across a single evaluate() call. Caching
-    // it here means the dealer draw tree is computed once per (up, hole) pair
-    // instead of once per player decision node (a large speedup).
-    mutable std::map<std::size_t, DealerOutcome> dealerMemo_;
-
-    // EV of the player standing on `hand` vs dealer (up, hole known or not).
-    // If `holeKnown` is false we average over all possible hole cards.
-    double evStand(const Hand& hand, Rank up, DeckState deck, bool holeKnown, Rank hole) const;
-
-    // EV of the player hitting: draw one card, then play optimally.
-    // `depth` limits recursion to keep computation real-time.
-    double evHit(const Hand& hand, Rank up, DeckState deck, bool holeKnown, Rank hole, int depth = 0) const;
-
-    // EV of doubling: draw exactly one card, then stand.
-    double evDouble(const Hand& hand, Rank up, DeckState deck, bool holeKnown, Rank hole) const;
-
-    // EV of splitting a pair: play two separate hands of (rank, drawnCard).
-    double evSplit(const Hand& pair, Rank up, DeckState deck, bool holeKnown, Rank hole) const;
-
-    // EV of surrender: -0.5 (lose half the bet).
-    static double evSurrender() { return -0.5; }
-
-    // Compare player final total vs dealer final total -> payout in units.
-    // playerTotal: player's final total (21 = blackjack handled by caller).
-    // dealerTotal: dealer's final total; dealerBust if >21.
-    double compareTotals(int playerTotal, int dealerTotal, bool playerBlackjack, bool dealerBlackjack) const;
+    void bumpVersion() { ++stateVersion_; }
 };
 
 }  // namespace bj

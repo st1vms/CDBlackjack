@@ -3,62 +3,113 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>CD Blackjack Telemetry Dashboard</title>
-    <link rel="stylesheet" href="style.css">
+    <title>Blackjack CD Advantage Engine</title>
+    <link rel="stylesheet" href="style.css?v=3">
 </head>
 <body>
     <div class="app">
-        <!-- Header -->
+        <!-- Header & Table Mode Presets -->
         <header class="header">
-            <h1>Infinite Blackjack Telemetry</h1>
+            <div class="header-left">
+                <h1>Blackjack CD Advantage Engine</h1>
+                <div class="preset-bar" id="presetBar">
+                    <span class="preset-label">Mode:</span>
+                    <button class="preset-btn active" data-preset="infinite" title="8D, S17, NDAS, 1 Split, 6-Card Charlie, American Peek">Infinite BJ</button>
+                    <button class="preset-btn" data-preset="classic" title="8D, S17, DAS, 1 Split, Peek, No 6CC">Classic (Evolution)</button>
+                    <button class="preset-btn" data-preset="sisal_eu" title="8D, S17, DAS, 3 Splits, ENHC, No 6CC">Sisal / EU (ENHC)</button>
+                </div>
+            </div>
             <div class="conn" id="connStatus">connecting…</div>
         </header>
 
-        <!-- Card input mode selector (mutually exclusive) -->
-        <section class="mode-group" id="modeGroup">
-            <button class="mode-btn active" data-mode="SHARED">Base Hand / Shared</button>
-            <button class="mode-btn" data-mode="DEALER">Dealer Up-Card</button>
-            <button class="mode-btn" data-mode="MY_HIT">My Hit</button>
-            <button class="mode-btn" data-mode="TABLE_HIT">Table / Other Hit</button>
+        <!-- Card Input Modes & Quick Actions -->
+        <section class="controls-bar">
+            <div class="mode-group" id="modeGroup">
+                <button class="mode-btn active" data-mode="SHARED">Base Hand / Shared</button>
+                <button class="mode-btn" data-mode="DEALER">Dealer Up-Card</button>
+                <button class="mode-btn" data-mode="MY_HIT">My Hit</button>
+                <button class="mode-btn" data-mode="DEALER_DRAW">Dealer Draw / Hole</button>
+                <button class="mode-btn" data-mode="TABLE_HIT">Table / Other Hit</button>
+            </div>
+            <div class="card-pad" id="cardPad">
+                <div class="card-ranks">
+                    <button class="card-btn" data-card="A">A</button>
+                    <button class="card-btn" data-card="2">2</button>
+                    <button class="card-btn" data-card="3">3</button>
+                    <button class="card-btn" data-card="4">4</button>
+                    <button class="card-btn" data-card="5">5</button>
+                    <button class="card-btn" data-card="6">6</button>
+                    <button class="card-btn" data-card="7">7</button>
+                    <button class="card-btn" data-card="8">8</button>
+                    <button class="card-btn" data-card="9">9</button>
+                    <button class="card-btn" data-card="10">10</button>
+                    <button class="card-btn" data-card="J">J</button>
+                    <button class="card-btn" data-card="Q">Q</button>
+                    <button class="card-btn" data-card="K">K</button>
+                </div>
+                <div class="quick-actions">
+                    <button class="act-btn" id="btnSplitHand" disabled title="Split active pair (P)">Split (P)</button>
+                    <button class="act-btn" id="btnUndoMode" title="Undo active mode (Backspace)">Undo Mode</button>
+                    <button class="act-btn" id="btnUndoGlobal" title="Undo last card globally (U)">Undo (U)</button>
+                    <button class="act-btn act-primary" id="btnRoundEnd" title="End round, keep shoe (N)">End Round (N)</button>
+                </div>
+            </div>
         </section>
 
-        <!-- Top stats row -->
+        <!-- Top Stats Row -->
         <section class="stats-row">
             <div class="stat-box">
                 <div class="stat-label">Running Count</div>
                 <div class="stat-value" id="rcDisplay">0</div>
             </div>
             <div class="stat-box">
-                <div class="stat-label">True Count</div>
-                <div class="stat-value" id="tcDisplay">0.00</div>
+                <div class="stat-label">True Count (Floored)</div>
+                <div class="stat-value" id="tcDisplay">0 <span class="stat-sub">(0.00)</span></div>
             </div>
             <div class="stat-box">
-                <div class="stat-label">Decks Remaining</div>
-                <div class="stat-value" id="decksDisplay">0.00</div>
+                <div class="stat-label">Decks Left</div>
+                <div class="stat-value" id="decksDisplay">8.00</div>
             </div>
             <div class="stat-box">
                 <div class="stat-label">Cards Left</div>
-                <div class="stat-value" id="cardsDisplay">0</div>
+                <div class="stat-value" id="cardsDisplay">416</div>
+                <div class="stat-sub-line" id="densityDisplay">10s: 30.8% · As: 7.7%</div>
+            </div>
+            <div class="stat-box">
+                <div class="stat-label">Shoe Edge (Pre-Round)</div>
+                <div class="stat-value" id="shoeEdgeDisplay">-0.49%</div>
+            </div>
+            <div class="stat-box signal-box" id="wongBox">
+                <div class="stat-label">Table Signal</div>
+                <div class="stat-value signal-val" id="wongDisplay">WONG OUT</div>
             </div>
         </section>
 
-        <!-- Main grid -->
+        <!-- Main Grid -->
         <div class="main-grid">
-            <!-- Left: optimal move + EVs -->
+            <!-- Left: Optimal Play & Strategy -->
             <section class="panel">
-                <h2>Optimal Play</h2>
+                <h2>Optimal Play (CD Exact)</h2>
+
+                <!-- Split Hand Tabs -->
+                <div class="split-tabs" id="splitTabs" style="display:none;"></div>
+
                 <div class="hand-display">
                     <div class="hand-line">
-                        <span class="hand-label">Player</span>
+                        <span class="hand-label">Player <span id="handTotalBadge" class="total-badge"></span></span>
                         <span class="hand-cards" id="playerHand">—</span>
                     </div>
                     <div class="hand-line">
-                        <span class="hand-label">Dealer</span>
+                        <span class="hand-label">Dealer Up-Card</span>
                         <span class="hand-cards" id="dealerUp">—</span>
                     </div>
                 </div>
+
                 <div class="optimal-move" id="optimalMove">—</div>
-                <div class="charlie-banner" id="charlieBanner">6-Card Charlie!</div>
+
+                <div class="alert-banner" id="deviationBanner" style="display:none;"></div>
+                <div class="alert-banner" id="insuranceBanner" style="display:none;"></div>
+                <div class="charlie-banner" id="charlieBanner">6-Card Charlie! Auto-Win 1:1</div>
 
                 <h3>Expected Value (per unit bet)</h3>
                 <table class="ev-table">
@@ -73,9 +124,10 @@
                         <tr id="row-surrender"><td>Surrender</td><td class="ev-val" id="evSurrender">—</td></tr>
                     </tbody>
                 </table>
+                <div class="basic-ref" id="basicRef">Basic Strategy: —</div>
             </section>
 
-            <!-- Middle: deck composition -->
+            <!-- Middle: Remaining Deck Composition -->
             <section class="panel">
                 <h2>Remaining Deck Composition</h2>
                 <div class="chart-wrapper">
@@ -84,75 +136,142 @@
                 <div class="deck-legend" id="deckLegend"></div>
             </section>
 
-            <!-- Right: side bets + Kelly -->
+            <!-- Right: Side Bets & Kelly Bankroll -->
             <section class="panel">
-                <h2>Side Bets</h2>
-                <div class="sidebet" id="sb-anypair">
-                    <div class="sidebet-name">Any Pair</div>
-                    <div class="sidebet-ev" id="evAnyPair">—</div>
-                    <div class="light" id="lightAnyPair"></div>
-                </div>
-                <div class="sidebet" id="sb-bustit">
-                    <div class="sidebet-name">Bust It (Dealer Bust)</div>
-                    <div class="sidebet-ev" id="evBustIt">—</div>
-                    <div class="sidebet-prob" id="probBustIt">—</div>
-                    <div class="light" id="lightBustIt"></div>
+                <h2>Side Bets (+EV Detector)</h2>
+                <div class="sidebet-banner" id="bestSideBetBanner">SKIP SIDE BETS</div>
+
+                <div id="sideBetList">
+                    <div class="sidebet" id="sb-anyPair">
+                        <div>
+                            <div class="sidebet-name">Any Pair <span class="sb-pay">(25:1 / 8:1)</span></div>
+                            <div class="sidebet-sub" id="metaAnyPair">Win: — · Kelly: —</div>
+                        </div>
+                        <div class="sidebet-right">
+                            <div class="sidebet-ev" id="evAnyPair">—</div>
+                            <div class="light" id="lightAnyPair"></div>
+                        </div>
+                    </div>
+
+                    <div class="sidebet" id="sb-perfectPairs">
+                        <div>
+                            <div class="sidebet-name">Perfect Pairs <span class="sb-pay">(25/12/6)</span></div>
+                            <div class="sidebet-sub" id="metaPerfectPairs">Win: — · Kelly: —</div>
+                        </div>
+                        <div class="sidebet-right">
+                            <div class="sidebet-ev" id="evPerfectPairs">—</div>
+                            <div class="light" id="lightPerfectPairs"></div>
+                        </div>
+                    </div>
+
+                    <div class="sidebet" id="sb-bustIt">
+                        <div>
+                            <div class="sidebet-name">Bust It <span class="sb-pay">(1:1..250:1)</span></div>
+                            <div class="sidebet-sub" id="metaBustIt">Win: — · Kelly: —</div>
+                            <div class="sidebet-sub live-bust" id="liveBustIt" style="display:none;"></div>
+                        </div>
+                        <div class="sidebet-right">
+                            <div class="sidebet-ev" id="evBustIt">—</div>
+                            <div class="light" id="lightBustIt"></div>
+                        </div>
+                    </div>
+
+                    <div class="sidebet" id="sb-hot3">
+                        <div>
+                            <div class="sidebet-name">Hot 3 <span class="sb-pay">(100/20/4/2/1)</span></div>
+                            <div class="sidebet-sub" id="metaHot3">Win: — · Kelly: —</div>
+                        </div>
+                        <div class="sidebet-right">
+                            <div class="sidebet-ev" id="evHot3">—</div>
+                            <div class="light" id="lightHot3"></div>
+                        </div>
+                    </div>
+
+                    <div class="sidebet" id="sb-twentyOnePlus3">
+                        <div>
+                            <div class="sidebet-name">21+3 <span class="sb-pay">(100/40/30/10/5)</span></div>
+                            <div class="sidebet-sub" id="meta21Plus3">Win: — · Kelly: —</div>
+                        </div>
+                        <div class="sidebet-right">
+                            <div class="sidebet-ev" id="ev21Plus3">—</div>
+                            <div class="light" id="light21Plus3"></div>
+                        </div>
+                    </div>
                 </div>
 
-                <h3>Kelly Bet Sizing</h3>
+                <h3>Kelly Bet Sizing &amp; Risk</h3>
                 <div class="kelly-box">
+                    <div class="kelly-row">
+                        <label for="bankrollInput">Bankroll (€/$)</label>
+                        <input type="number" id="bankrollInput" min="0" step="50" value="1000" class="bankroll-input">
+                    </div>
                     <div class="kelly-row">
                         <label for="kellySlider">Risk appetite</label>
                         <span class="kelly-frac" id="kellyFracLabel">Quarter-Kelly (0.25)</span>
                     </div>
                     <input type="range" id="kellySlider" min="0" max="1" step="0.05" value="0.25">
                     <div class="kelly-row">
-                        <span class="kelly-label">Edge</span>
-                        <span class="kelly-val" id="edgeDisplay">0.0000</span>
+                        <label for="chkRiskAverse">Risk-Averse Plays (RA)</label>
+                        <input type="checkbox" id="chkRiskAverse">
                     </div>
                     <div class="kelly-row">
-                        <span class="kelly-label">Recommended bet</span>
-                        <span class="kelly-val" id="kellyBetDisplay">0.0000</span>
+                        <span class="kelly-label">Recommended Bet</span>
+                        <span class="kelly-val kelly-highlight" id="kellyBetDisplay">0.00% (€0.00)</span>
+                    </div>
+                    <div class="kelly-row">
+                        <span class="kelly-label">Variance / N0 / SCORE</span>
+                        <span class="kelly-val" id="kellyMetaDisplay">1.25 / ∞ / 0.00</span>
                     </div>
                 </div>
             </section>
         </div>
 
-        <!-- Bottom: card log + table hits + settings -->
+        <!-- Bottom Grid: Card Logs & Rules -->
         <div class="bottom-grid">
             <section class="panel">
-                <h2>Recent Cards</h2>
+                <h2>Recent Cards (last 20)</h2>
                 <div class="card-log" id="cardLog">—</div>
-                <h2>Table / Other Hits (last 10)</h2>
-                <div class="card-log" id="tableHitsLog">—</div>
+                <div class="logs-split">
+                    <div>
+                        <h2>Dealer Hole / Draws</h2>
+                        <div class="card-log" id="dealerDrawsLog">—</div>
+                    </div>
+                    <div>
+                        <h2>Table / Other Hits</h2>
+                        <div class="card-log" id="tableHitsLog">—</div>
+                    </div>
+                </div>
                 <div class="keymap">
-                    <span><code>1</code>→A</span>
-                    <span><code>0</code>→10</span>
-                    <span><code>-</code>→K</span>
-                    <span><code>*</code>→Q</span>
-                    <span><code>/</code>→J</span>
+                    <span><code>1</code>/<code>A</code>→A</span>
                     <span><code>2-9</code>→2–9</span>
-                    <span><code>Backspace</code>→Undo</span>
-                    <span><code>N</code>→Round End</span>
+                    <span><code>0</code>/<code>T</code>→10</span>
+                    <span><code>/</code>/<code>J</code>→J</span>
+                    <span><code>*</code>/<code>Q</code>→Q</span>
+                    <span><code>-</code>/<code>K</code>→K</span>
+                    <span><code>P</code>→Split</span>
+                    <span><code>Backspace</code>→Undo Mode</span>
+                    <span><code>U</code>→Undo Last</span>
+                    <span><code>N</code>→End Round</span>
                 </div>
             </section>
 
             <section class="panel">
-                <h2>Game Settings</h2>
+                <h2>Game Rules &amp; Configuration</h2>
                 <div class="settings-grid">
                     <label class="setting">
                         <span>Decks</span>
                         <select id="setDecks">
-                            <option>1</option><option>2</option><option>3</option>
-                            <option>4</option><option>6</option>
-                            <option>7</option><option selected>8</option>
+                            <option value="1">1</option><option value="2">2</option>
+                            <option value="3">3</option><option value="4">4</option>
+                            <option value="6">6</option><option value="7">7</option>
+                            <option value="8" selected>8</option>
                         </select>
                     </label>
                     <label class="setting">
                         <span>Soft 17</span>
                         <select id="setSoft17">
-                            <option value="h17">Hit (H17)</option>
                             <option value="s17" selected>Stand (S17)</option>
+                            <option value="h17">Hit (H17)</option>
                         </select>
                     </label>
                     <label class="setting">
@@ -163,25 +282,59 @@
                         </select>
                     </label>
                     <label class="setting">
-                        <span>European No Hole Card</span>
+                        <span>Hole Card / Peek</span>
                         <select id="setEnhc">
-                            <option value="false" selected>No</option>
-                            <option value="true">Yes (ENHC)</option>
+                            <option value="false" selected>American Peek</option>
+                            <option value="true">ENHC (No Hole Card)</option>
+                        </select>
+                    </label>
+                    <label class="setting">
+                        <span>Max Splits</span>
+                        <select id="setMaxSplits">
+                            <option value="1" selected>1 Split (2 Hands)</option>
+                            <option value="2">2 Splits (3 Hands)</option>
+                            <option value="3">3 Splits (4 Hands)</option>
+                        </select>
+                    </label>
+                    <label class="setting">
+                        <span>Split Aces Rule</span>
+                        <select id="setSplitAces">
+                            <option value="stand" selected>1 Card Only</option>
+                            <option value="hit">Can Hit Split Aces</option>
+                            <option value="rsa">Resplit Aces (RSA)</option>
+                            <option value="both">Hit + RSA</option>
                         </select>
                     </label>
                     <label class="setting">
                         <span>Late Surrender</span>
                         <select id="setSurrender">
-                            <option value="true">Yes</option>
                             <option value="false" selected>No</option>
+                            <option value="true">Yes</option>
                         </select>
                     </label>
-                    <button class="btn" id="btnReset">Reset Shoe</button>
+                    <label class="setting">
+                        <span>6-Card Charlie</span>
+                        <select id="setCharlie">
+                            <option value="true" selected>Yes (Infinite)</option>
+                            <option value="false">No (Classic)</option>
+                        </select>
+                    </label>
+                    <label class="setting">
+                        <span>Blackjack Payout</span>
+                        <select id="setBjPayout">
+                            <option value="1.5" selected>3:2 (1.5x)</option>
+                            <option value="1.2">6:5 (1.2x)</option>
+                        </select>
+                    </label>
+                    <div class="setting btn-wrap">
+                        <span>Shoe Control</span>
+                        <button class="btn" id="btnReset">Reset Shoe</button>
+                    </div>
                 </div>
             </section>
         </div>
     </div>
 
-    <script src="app.js?v=2"></script>
+    <script src="app.js?v=3"></script>
 </body>
 </html>

@@ -437,15 +437,15 @@
             else if (rl.resplitAces) saVal = 'rsa';
             $('setSplitAces').value = saVal;
 
-            // Highlight active table mode preset button
+            // Highlight active table mode button (classic vs infinite)
+            const isInf = (rl.preset === 'infinite');
             document.querySelectorAll('.preset-btn').forEach(btn => {
-                const p = btn.dataset.preset;
-                let match = false;
-                if (p === 'infinite') match = (rl.preset === 'infinite');
-                else if (p === 'classic') match = (rl.preset === 'classic' && !rl.enhc);
-                else if (p === 'sisal_eu') match = (rl.preset === 'classic' && rl.enhc);
-                btn.classList.toggle('active', match);
+                btn.classList.toggle('active', btn.dataset.preset === rl.preset);
             });
+            const sharedBtn = document.querySelector('.mode-btn[data-mode="SHARED"]');
+            if (sharedBtn) {
+                sharedBtn.textContent = isInf ? 'Base Hand / Shared' : 'My Initial Hand';
+            }
         }
     }
 

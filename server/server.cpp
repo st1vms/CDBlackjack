@@ -546,8 +546,6 @@ int main(int argc, char** argv) {
                     next = bj::Rules::infinitePreset();
                 } else if (name == "classic") {
                     next = bj::Rules::classicPreset(false, 1);
-                } else if (name == "sisal_eu") {
-                    next = bj::Rules::classicPreset(true, 3);
                 }
                 if (state->engine.setRules(next)) {
                     state->clearRoundHands(false);

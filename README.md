@@ -24,9 +24,8 @@ vanilla-JS frontend — no external runtime dependencies.
   - **Six-Card Charlie** support (auto-wins 1:1 on 6+ cards ≤ 21).
   - **Risk-Averse (RA)** certainty-equivalent option vs pure EV-Max.
 - **Dual Table Modes (Presets)** — switchable before or during a session:
-  - **Infinite BJ**: 8D, S17, NDAS, 1 Split, 6-Card Charlie, American Peek.
-  - **Classic (Evolution)**: 8D, S17, DAS, 1 Split, American Peek, no 6-Card Charlie.
-  - **Sisal / EU (ENHC)**: 8D, S17, DAS, 3 Splits, ENHC, no 6-Card Charlie.
+  - **Classic (Evolution / Sisal)**: 8D, S17, DAS, 1 Split, American Peek, no 6-Card Charlie (Side Bets: Perfect Pairs + 21+3).
+  - **Infinite Blackjack**: 8D, S17, NDAS, 1 Split, 6-Card Charlie, American Peek (Side Bets: Any Pair + Bust It + Hot 3 + 21+3).
 - **Pre-Round Advantage & Kelly Bankroll Sizing**:
   - Computes exact **pre-round shoe edge** and **hand variance** across all
     initial hands (`550` combinations) to power **Wonging (`BET +EV` vs `WONG OUT / MIN`)**,
@@ -82,3 +81,15 @@ vanilla-JS frontend — no external runtime dependencies.
 | `Backspace` | Undo last card of active mode |
 | `U` | Undo last card globally |
 | `N` | End round (clears hands, keeps depleted shoe) |
+
+---
+
+## Instructions Page & Maintenance
+
+The dashboard includes an integrated instructions page at
+[`/instructions.html`](static/instructions.html) (linked from the **Instructions**
+button in the top-right header).
+
+> **Maintenance rule:** Keep [`static/instructions.html`](static/instructions.html)
+> synchronized whenever table presets, rule defaults, keyboard shortcuts, input
+> modes, side-bet paytables, or dashboard telemetry panels are updated.

@@ -110,7 +110,7 @@ struct Rules {
         return r;
     }
 
-    static Rules classicPreset(bool enhc = false, int maxSplits = 3) {
+    static Rules classicPreset(bool enhc = false, int maxSplits = 1) {
         Rules r;
         r.preset = TablePreset::Classic;
         r.decks = 8;

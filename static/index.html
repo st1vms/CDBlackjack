@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Blackjack CD Advantage Engine</title>
-    <link rel="stylesheet" href="style.css?v=3">
+    <link rel="stylesheet" href="style.css?v=4">
 </head>
 <body>
     <div class="app">
@@ -13,13 +13,15 @@
             <div class="header-left">
                 <h1>Blackjack CD Advantage Engine</h1>
                 <div class="preset-bar" id="presetBar">
-                    <span class="preset-label">Mode:</span>
-                    <button class="preset-btn active" data-preset="infinite" title="8D, S17, NDAS, 1 Split, 6-Card Charlie, American Peek">Infinite BJ</button>
-                    <button class="preset-btn" data-preset="classic" title="8D, S17, DAS, 1 Split, Peek, No 6CC">Classic (Evolution)</button>
-                    <button class="preset-btn" data-preset="sisal_eu" title="8D, S17, DAS, 3 Splits, ENHC, No 6CC">Sisal / EU (ENHC)</button>
+                    <span class="preset-label">Table Mode:</span>
+                    <button class="preset-btn" data-preset="classic" title="8D, S17, DAS, 1 Split, Peek, No 6CC (Perfect Pairs + 21+3)">Classic (Evolution / Sisal)</button>
+                    <button class="preset-btn active" data-preset="infinite" title="8D, S17, NDAS, 1 Split, 6-Card Charlie, Peek (Any Pair + Bust It + Hot 3 + 21+3)">Infinite Blackjack</button>
                 </div>
             </div>
-            <div class="conn" id="connStatus">connecting…</div>
+            <div class="header-right">
+                <a href="instructions.html" class="nav-btn" target="_blank" rel="noopener">Instructions</a>
+                <div class="conn" id="connStatus">connecting…</div>
+            </div>
         </header>
 
         <!-- Card Input Modes & Quick Actions -->

@@ -4,18 +4,23 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Blackjack CD Advantage Engine</title>
-    <link rel="stylesheet" href="style.css?v=4">
+    <link rel="stylesheet" href="style.css?v=6">
 </head>
-<body>
+<body class="wf-stream">
     <div class="app">
-        <!-- Header & Table Mode Presets -->
+        <!-- Header, Table Mode & Workflow Toggle -->
         <header class="header">
             <div class="header-left">
                 <h1>Blackjack CD Advantage Engine</h1>
                 <div class="preset-bar" id="presetBar">
-                    <span class="preset-label">Table Mode:</span>
+                    <span class="preset-label">Table:</span>
                     <button class="preset-btn" data-preset="classic" title="8D, S17, DAS, 1 Split, Peek, No 6CC (Perfect Pairs + 21+3)">Classic (Evolution / Sisal)</button>
                     <button class="preset-btn active" data-preset="infinite" title="8D, S17, NDAS, 1 Split, 6-Card Charlie, Peek (Any Pair + Bust It + Hot 3 + 21+3)">Infinite Blackjack</button>
+                </div>
+                <div class="preset-bar" id="workflowBar">
+                    <span class="preset-label">Input:</span>
+                    <button class="wf-btn active" data-wf="stream" title="Just stream every card you see on the table and read the live CD Strategy Grid">Stream + Grid (Fast)</button>
+                    <button class="wf-btn" data-wf="hand" title="Track your exact hand, splits, and dealer up-card separately">Exact Hand</button>
                 </div>
             </div>
             <div class="header-right">
@@ -24,15 +29,23 @@
             </div>
         </header>
 
-        <!-- Card Input Modes & Quick Actions -->
+        <!-- Card Input Controls -->
         <section class="controls-bar">
-            <div class="mode-group" id="modeGroup">
-                <button class="mode-btn active" data-mode="SHARED">Base Hand / Shared</button>
-                <button class="mode-btn" data-mode="DEALER">Dealer Up-Card</button>
-                <button class="mode-btn" data-mode="MY_HIT">My Hit</button>
-                <button class="mode-btn" data-mode="DEALER_DRAW">Dealer Draw / Hole</button>
-                <button class="mode-btn" data-mode="TABLE_HIT">Table / Other Hit</button>
+            <!-- Stream Mode Banner -->
+            <div class="stream-banner" id="streamBanner">
+                <span class="stream-dot"></span>
+                <span><strong>LIVE SHOE STREAM</strong> — Type or click every card dealt at the table in one flow. No section switching needed; read your optimal move on the <strong>Live CD Strategy Grid</strong> below.</span>
             </div>
+
+            <!-- Detailed Hand Modes (shown in Exact Hand workflow) -->
+            <div class="mode-group hand-only" id="modeGroup">
+                <button class="mode-btn active" data-mode="SHARED"><kbd>B</kbd> <span id="lblSharedMode">Base Hand / Shared</span></button>
+                <button class="mode-btn" data-mode="DEALER"><kbd>D</kbd> Dealer Up-Card</button>
+                <button class="mode-btn" data-mode="MY_HIT"><kbd>H</kbd> My Hit</button>
+                <button class="mode-btn" data-mode="DEALER_DRAW"><kbd>R</kbd> Dealer Draw / Hole</button>
+                <button class="mode-btn" data-mode="TABLE_HIT"><kbd>O</kbd> Table / Other Hit</button>
+            </div>
+
             <div class="card-pad" id="cardPad">
                 <div class="card-ranks">
                     <button class="card-btn" data-card="A">A</button>
@@ -50,10 +63,14 @@
                     <button class="card-btn" data-card="K">K</button>
                 </div>
                 <div class="quick-actions">
-                    <button class="act-btn" id="btnSplitHand" disabled title="Split active pair (P)">Split (P)</button>
-                    <button class="act-btn" id="btnUndoMode" title="Undo active mode (Backspace)">Undo Mode</button>
-                    <button class="act-btn" id="btnUndoGlobal" title="Undo last card globally (U)">Undo (U)</button>
-                    <button class="act-btn act-primary" id="btnRoundEnd" title="End round, keep shoe (N)">End Round (N)</button>
+                    <button class="act-btn act-flow on hand-only" id="btnAutoFlow" title="Auto-advance: 2 player cards → Dealer Up → My Hit (F)">Auto-Flow: ON (F)</button>
+                    <button class="act-btn hand-only" id="btnNextMode" title="Next input mode (+ or Space)">Next (+)</button>
+                    <button class="act-btn hand-only" id="btnSplitHand" disabled title="Split active pair (P)">Split (P)</button>
+                    <button class="act-btn hand-only" id="btnUndoMode" title="Undo active mode (Backspace)">Undo Mode</button>
+                    <button class="act-btn" id="btnUndoGlobal" title="Undo last card (U / . / Backspace in Stream)">Undo (U / .)</button>
+                    <button class="act-btn act-primary hand-only" id="btnRoundEnd" title="End round, keep shoe (N or Enter)">End Round (N / ↵)</button>
+                    <button class="act-btn stream-only" id="btnClearCol" title="Clear pinned dealer column highlight (Esc)">Clear Col</button>
+                    <button class="act-btn act-danger stream-only" id="btnResetTop" title="Reset entire shoe">Reset Shoe</button>
                 </div>
             </div>
         </section>
@@ -88,12 +105,49 @@
         </section>
 
         <!-- Main Grid -->
-        <div class="main-grid">
-            <!-- Left: Optimal Play & Strategy -->
-            <section class="panel">
-                <h2>Optimal Play (CD Exact)</h2>
+        <div class="main-grid" id="mainGrid">
+            <!-- Stream Mode: Live CD Strategy Grid -->
+            <section class="panel panel-grid stream-only" id="panelGrid">
+                <div class="grid-header">
+                    <h2>Live CD Strategy Grid</h2>
+                    <div class="grid-badges">
+                        <span class="grid-ins neg" id="gridInsurance">INS vs A: NO (-7.69%)</span>
+                        <span class="grid-dev-count" id="gridDevCount">CD Deviations: 0</span>
+                    </div>
+                </div>
+                <div class="grid-toolbar">
+                    <div class="grid-legend">
+                        <span class="lg-chip gc-H">H Hit</span>
+                        <span class="lg-chip gc-S">S Stand</span>
+                        <span class="lg-chip gc-D">D Double</span>
+                        <span class="lg-chip gc-Ds">Ds Dbl/St</span>
+                        <span class="lg-chip gc-P">P Split</span>
+                        <span class="lg-chip gc-R">R Surr</span>
+                        <span class="lg-chip lg-dev">* Deviation vs Basic</span>
+                    </div>
+                    <div class="grid-cell-info" id="gridCellInfo">Click dealer column (2–A) to highlight</div>
+                </div>
+                <div class="grid-tables" id="gridTables">
+                    <div class="grid-block">
+                        <div class="grid-block-title">Hard Totals</div>
+                        <table class="strat-table" id="tblHard"></table>
+                    </div>
+                    <div class="grid-stack">
+                        <div class="grid-block">
+                            <div class="grid-block-title">Soft Totals</div>
+                            <table class="strat-table" id="tblSoft"></table>
+                        </div>
+                        <div class="grid-block">
+                            <div class="grid-block-title">Pairs</div>
+                            <table class="strat-table" id="tblPairs"></table>
+                        </div>
+                    </div>
+                </div>
+            </section>
 
-                <!-- Split Hand Tabs -->
+            <!-- Exact Hand Mode: Optimal Play & EVs -->
+            <section class="panel hand-only" id="panelExactHand">
+                <h2>Optimal Play (CD Exact)</h2>
                 <div class="split-tabs" id="splitTabs" style="display:none;"></div>
 
                 <div class="hand-display">
@@ -129,8 +183,8 @@
                 <div class="basic-ref" id="basicRef">Basic Strategy: —</div>
             </section>
 
-            <!-- Middle: Remaining Deck Composition -->
-            <section class="panel">
+            <!-- Deck Chart (placed in bottomGrid during Stream mode, mainGrid during Hand mode) -->
+            <section class="panel" id="panelDeck">
                 <h2>Remaining Deck Composition</h2>
                 <div class="chart-wrapper">
                     <canvas id="deckChart"></canvas>
@@ -139,7 +193,7 @@
             </section>
 
             <!-- Right: Side Bets & Kelly Bankroll -->
-            <section class="panel">
+            <section class="panel" id="panelSideKelly">
                 <h2>Side Bets (+EV Detector)</h2>
                 <div class="sidebet-banner" id="bestSideBetBanner">SKIP SIDE BETS</div>
 
@@ -228,12 +282,12 @@
             </section>
         </div>
 
-        <!-- Bottom Grid: Card Logs & Rules -->
-        <div class="bottom-grid">
-            <section class="panel">
+        <!-- Bottom Grid: Card Logs & Rules (+ Deck Chart in Stream mode) -->
+        <div class="bottom-grid" id="bottomGrid">
+            <section class="panel" id="panelLogs">
                 <h2>Recent Cards (last 20)</h2>
                 <div class="card-log" id="cardLog">—</div>
-                <div class="logs-split">
+                <div class="logs-split hand-only">
                     <div>
                         <h2>Dealer Hole / Draws</h2>
                         <div class="card-log" id="dealerDrawsLog">—</div>
@@ -250,14 +304,16 @@
                     <span><code>/</code>/<code>J</code>→J</span>
                     <span><code>*</code>/<code>Q</code>→Q</span>
                     <span><code>-</code>/<code>K</code>→K</span>
-                    <span><code>P</code>→Split</span>
-                    <span><code>Backspace</code>→Undo Mode</span>
-                    <span><code>U</code>→Undo Last</span>
-                    <span><code>N</code>→End Round</span>
+                    <span><code>U</code>/<code>.</code>→Undo</span>
+                    <span class="hand-only"><code>+</code>/<code>Space</code>→Next Mode</span>
+                    <span class="hand-only"><code>B/D/H/R/O</code>→Mode</span>
+                    <span class="hand-only"><code>P</code>→Split</span>
+                    <span class="hand-only"><code>N</code>/<code>Enter</code>→End Round</span>
+                    <span class="stream-only"><code>Esc</code>→Clear Col</span>
                 </div>
             </section>
 
-            <section class="panel">
+            <section class="panel" id="panelRules">
                 <h2>Game Rules &amp; Configuration</h2>
                 <div class="settings-grid">
                     <label class="setting">
@@ -337,6 +393,6 @@
         </div>
     </div>
 
-    <script src="app.js?v=3"></script>
+    <script src="app.js?v=5"></script>
 </body>
 </html>

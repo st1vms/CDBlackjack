@@ -67,37 +67,44 @@
 
         <!-- 2. Workflow -->
         <section class="panel docs-section" id="workflow">
-            <h2>2. Live Table Workflow</h2>
+            <h2>2. Live Table Workflows (Stream + Grid vs Exact Hand)</h2>
+            <p class="docs-lead">
+                Choose your input workflow in the top bar (<code>Input:</code>). Both workflows share the exact same live shoe state.
+            </p>
+            <h3>Workflow A — Stream + Grid (Fast, Default)</h3>
             <ol class="docs-steps">
                 <li>
-                    <strong>Pre-Round Bet Sizing &amp; Side Bets:</strong> Before cards are dealt, check <strong>Table Signal</strong> (<code>BET +EV</code> vs <code>WONG OUT / MIN</code>), <strong>Shoe Edge (Pre-Round)</strong>, and <strong>Recommended Bet</strong>. Check the <strong>Side Bets (+EV Detector)</strong> banner to see if any side bet currently has positive expected value.
+                    <strong>Pre-Round Bet Sizing &amp; Side Bets:</strong> Check <strong>Table Signal</strong> (<code>BET +EV</code> vs <code>WONG OUT / MIN</code>), <strong>Shoe Edge</strong>, <strong>Recommended Bet</strong>, and the <strong>Side Bets (+EV Detector)</strong> banner.
                 </li>
                 <li>
-                    <strong>Deal Player Cards:</strong> Select <code>My Initial Hand</code> / <code>Base Hand / Shared</code> (selected by default) and enter your first two cards.
+                    <strong>Stream Every Card in One Flow:</strong> Do not switch sections — just type or click every card you see dealt on the table (<code>1–9</code>, <code>0/T</code>, <code>//J</code>, <code>*/Q</code>, <code>-/K</code>, <code>A</code>). Every card immediately updates the count, Kelly sizing, Side Bets, and the entire 30×10 <strong>Live CD Strategy Grid</strong>.
                 </li>
                 <li>
-                    <strong>Deal Dealer Up-Card:</strong> Switch to <code>Dealer Up-Card</code> and enter the dealer's face-up card. Optimal Play, EV table, Deviation alerts, and Insurance (against an Ace) update immediately.
-                </li>
-                <li>
-                    <strong>Play Your Hand:</strong> Follow <strong>Optimal Play (CD Exact)</strong>. If you hit, switch to <code>My Hit</code> and record each card you draw.
-                </li>
-                <li>
-                    <strong>Record Revealed Dealer &amp; Table Cards:</strong> Switch to <code>Dealer Draw / Hole</code> for the dealer's revealed hole card and hits, and <code>Table / Other Hit</code> for other players' draws. Both deplete the shoe accurately without modifying your hand.
-                </li>
-                <li>
-                    <strong>End the Round:</strong> Press <code>N</code> or click <strong>End Round (N)</strong>. This clears the active hands and switches input back to the initial hand mode while keeping all dealt cards removed from the shoe.
-                </li>
-                <li>
-                    <strong>Shuffle / New Shoe:</strong> Click <strong>Reset Shoe</strong> whenever the dealer starts a fresh shoe.
+                    <strong>Read Your Action on the Grid:</strong> Find your hand row (<em>Hard Totals</em>, <em>Soft Totals</em>, or <em>Pairs</em>) and the dealer's column (<code>2–A</code>). Click any dealer column header (<code>2–A</code>) to highlight and lock that single column (press <code>Esc</code> or click <strong>Clear Col</strong> to unlock). Cells with a white border and <code>*</code> indicate a live <strong>CD Deviation</strong> from Basic Strategy; check the top-right pill for live <strong>Insurance vs A</strong> EV.
                 </li>
             </ol>
+            <h3>Workflow B — Exact Hand Mode (Detailed Multi-Card / Splits / 6-Card Charlie)</h3>
+            <ol class="docs-steps">
+                <li>
+                    <strong>Deal Player &amp; Dealer Cards (Zero-Mouse Auto-Flow):</strong> With <strong>Auto-Flow: ON</strong> (default), type your 2 initial cards — input mode advances automatically to <code>Dealer Up-Card</code> after your 2nd card, and to <code>My Hit</code> after the dealer up-card.
+                </li>
+                <li>
+                    <strong>Play Your Hand &amp; Splits:</strong> Follow <strong>Optimal Play (CD Exact)</strong>. Enter hit cards in <code>My Hit</code>, press <code>P</code> to split pairs (<code>Tab</code> / <code>←</code> / <code>→</code> switches split hands), then press <code>+</code> / <code>Space</code> (or <code>R</code>/<code>O</code>) to log <code>Dealer Draw / Hole</code> and <code>Table / Other Hit</code>.
+                </li>
+                <li>
+                    <strong>End Round / Reset Shoe:</strong> Press <code>N</code> or <code>Enter</code> to end the round (clears hands, preserves shoe). Click <strong>Reset Shoe</strong> on shuffle.
+                </li>
+            </ol>
+            <p class="docs-note">
+                <strong>Speed Tip:</strong> For maximum speed in <em>Stream + Grid</em> mode when you only need main-game EV/count, <code>0</code>/<code>T</code> can be used for any 10-value card (use <code>J/Q/K</code> when tracking exact <code>21+3</code> straights or pairs). Switch to <em>Exact Hand</em> whenever you hold a 4–5 card hand in Infinite Blackjack (for 6-Card Charlie precision) or want interactive post-split hand tracking.
+            </p>
         </section>
 
         <!-- 3. Input & Shortcuts -->
         <section class="panel docs-section" id="shortcuts">
             <h2>3. Card Input &amp; Keyboard Shortcuts</h2>
             <p class="docs-lead">
-                Enter cards using either the clickable rank buttons above the stats bar, a numeric keypad, or letter keys. Card shortcuts automatically pause while typing inside the <code>Bankroll (€/$)</code> field.
+                Enter cards using the clickable rank buttons, a numeric keypad, or unshifted letter keys. Card shortcuts automatically pause while typing inside <code>Bankroll (€/$)</code> or rule dropdowns.
             </p>
             <table class="ev-table docs-table">
                 <thead>
@@ -111,10 +118,14 @@
                     <tr><td><code>/</code> or <code>J</code></td><td>Jack (<code>J</code>)</td><td>Hi-Lo <code>-1</code></td></tr>
                     <tr><td><code>*</code> or <code>Q</code></td><td>Queen (<code>Q</code>)</td><td>Hi-Lo <code>-1</code></td></tr>
                     <tr><td><code>-</code> or <code>K</code></td><td>King (<code>K</code>)</td><td>Hi-Lo <code>-1</code></td></tr>
-                    <tr><td><code>P</code></td><td>Split Pair</td><td>Splits active 2-card pair when allowed by rules</td></tr>
-                    <tr><td><code>Backspace</code></td><td>Undo Active Mode</td><td>Removes the most recent card of the currently selected input mode</td></tr>
-                    <tr><td><code>U</code></td><td>Undo Last (Global)</td><td>Removes the most recent card across all modes chronologically</td></tr>
-                    <tr><td><code>N</code></td><td>End Round</td><td>Clears round hands &amp; resets mode to initial hand; preserves shoe</td></tr>
+                    <tr><td><code>U</code> / <code>.</code> / <code>,</code> / <code>Backspace</code></td><td>Undo Card</td><td>Global undo in Stream mode; active-mode undo for <code>Backspace</code> in Exact Hand mode</td></tr>
+                    <tr><td><code>Esc</code></td><td>Clear Pinned Column</td><td>Clears locked dealer column highlight in the Strategy Grid</td></tr>
+                    <tr><td><code>+</code> or <code>Space</code></td><td>Next Input Mode <em>(Exact Hand)</em></td><td>Cycles modes (<code>Shift</code>+<code>+</code>/<code>Space</code> goes back)</td></tr>
+                    <tr><td><code>B</code> / <code>D</code> / <code>H</code> / <code>R</code> / <code>O</code></td><td>Jump to Mode <em>(Exact Hand)</em></td><td><code>B</code> Base · <code>D</code> Dealer Up · <code>H</code> My Hit · <code>R</code> Dealer Draw · <code>O</code> Table/Other</td></tr>
+                    <tr><td><code>F</code></td><td>Toggle Auto-Flow <em>(Exact Hand)</em></td><td>Automatically advances 2 player cards → Dealer Up → My Hit</td></tr>
+                    <tr><td><code>P</code></td><td>Split Pair <em>(Exact Hand)</em></td><td>Splits active 2-card pair when allowed by rules</td></tr>
+                    <tr><td><code>Tab</code> / <code>←</code> / <code>→</code></td><td>Switch Split Hand / Mode <em>(Exact Hand)</em></td><td>Cycles split tabs (<code>H1</code>/<code>H2</code>) when split is active; <code>←</code>/<code>→</code> step modes otherwise</td></tr>
+                    <tr><td><code>N</code> or <code>Enter</code></td><td>End Round <em>(Exact Hand)</em></td><td>Clears round hands &amp; resets mode to initial hand; preserves shoe</td></tr>
                 </tbody>
             </table>
         </section>
@@ -126,7 +137,7 @@
                 When the engine recommends <code>SPLIT</code> on a pair, press <code>P</code> or click <strong>Split (P)</strong>:
             </p>
             <ul>
-                <li>Split hand tabs (<code>H1</code>, <code>H2</code>, ...) appear above the Player hand display. Click a tab to select which split hand receives cards entered in <code>My Hit</code>.</li>
+                <li>Split hand tabs (<code>H1</code>, <code>H2</code>, ...) appear above the Player hand display. Click a tab or press <code>Tab</code> / <code>←</code> / <code>→</code> to select which split hand receives cards entered in <code>My Hit</code>.</li>
                 <li>Post-split evaluations automatically disable <code>3:2</code> natural Blackjack payouts (21 pays <code>1:1</code>), enforce <code>DAS/NDAS</code>, enforce the <strong>Split Aces</strong> rule (1 card per Ace unless hitting/resplitting Aces is enabled), and respect <code>Max Splits</code>.</li>
             </ul>
         </section>

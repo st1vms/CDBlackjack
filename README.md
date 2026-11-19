@@ -37,11 +37,9 @@ vanilla-JS frontend — no external runtime dependencies.
   - **Infinite Mode**: Any Pair (`25:1 / 8:1`), Bust It (`1:1..250:1`), Hot 3 (`100/20/4/2/1`), 21+3 (`100/40/30/10/5`).
   - **Classic Mode**: Perfect Pairs (`25/12/6`), 21+3 (`100/40/30/10/5`).
   - Highlights the best active side bet and recommends exact Kelly sizing whenever `EV > 0`.
-- **Interactive Split Hands & Chronological Undo**:
-  - Split pairs into `Hand 1`, `Hand 2`, ... (`P` or Split button) and track hits
-    on each split hand independently.
-  - Five input modes (`SHARED`, `DEALER`, `MY_HIT`, `DEALER_DRAW`, `TABLE_HIT`)
-    with chronological global undo (`U`) and per-mode undo (`Backspace`).
+- **Two Input Workflows (shared live shoe)**:
+  - **Stream + Grid (Fast, Default)**: Type every dealt card into one stream with zero section switching and read your optimal move directly from the live **30×10 Composition-Dependent Strategy Grid** (Hard / Soft / Pairs vs `2..A`, highlighting live CD deviations `*`, Insurance vs Ace, and lockable dealer columns).
+  - **Exact Hand Mode**: Tracks your hand, splits (`Hand 1`, `Hand 2`, ...), and dealer up-card with **Auto-Flow** (`2 player cards → Dealer Up → My Hit`) and chronological undo (`U` / `Backspace`).
 
 ---
 
@@ -78,9 +76,13 @@ vanilla-JS frontend — no external runtime dependencies.
 | `*` or `Q` | Queen (`Q`) |
 | `-` or `K` | King (`K`) |
 | `P` | Split active pair |
+| `B` / `D` / `H` / `R` / `O` | Jump directly to Base / Dealer Up / My Hit / Dealer Draw / Table Hit |
+| `+` or `Space` | Advance to next input mode (`Shift` steps back) |
+| `F` | Toggle Auto-Flow (2 player cards → Dealer Up → My Hit) |
+| `Tab` / `←` / `→` | Switch split hands (or step modes when not split) |
 | `Backspace` | Undo last card of active mode |
-| `U` | Undo last card globally |
-| `N` | End round (clears hands, keeps depleted shoe) |
+| `U` or `.` / `,` | Undo last card globally |
+| `N` or `Enter` | End round (clears hands, keeps depleted shoe) |
 
 ---
 

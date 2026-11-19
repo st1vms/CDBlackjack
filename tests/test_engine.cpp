@@ -277,6 +277,115 @@ int main() {
         checkNear(ev.surrender, -0.5, 1e-9, "Surrender EV = -0.5");
     }
 
+    // 11. Live 30x10 Strategy Grid check
+    {
+        CdEngine eng(Rules::infinitePreset());
+        StrategyGrid g = eng.strategyGrid(false, 0.01);
+        check(g.hard.size() == 12 && g.soft.size() == 8 && g.pairs.size() == 10,
+              "Grid has 12 hard, 8 soft, 10 pair rows");
+        // Hard 11 is row 4 (<=7,8,9,10,11), Dealer 6 is col 4 (2,3,4,5,6)
+        check(g.hard[4].label == "11" && g.hard[4].cells[4].code == "D",
+              "Grid 11 vs 6 -> D");
+        // Hard 16 is row 9, Dealer 10 is col 8
+        check(g.hard[9].label == "16" && g.hard[9].cells[8].code == "H",
+              "Fresh Grid 16 vs 10 -> H");
+        // Soft A,7 is soft[5], Dealer 4 is col 2 -> Ds
+        check(g.soft[5].label == "A,7" && g.soft[5].cells[2].code == "Ds",
+              "Grid A,7 vs 4 -> Ds");
+        // Pair 8,8 is pairs[6], Dealer 10 is col 8 -> P in Peek
+        check(g.pairs[6].label == "8,8" && g.pairs[6].cells[8].code == "P",
+              "Grid 8,8 vs 10 Peek -> P");
+
+        // Deplete low cards -> 16 vs 10 flips to S* (deviation) & Insurance goes +EV
+        for (int i = 0; i < 16; ++i) {
+            eng.recordCard(R_2);
+            eng.recordCard(R_3);
+            eng.recordCard(R_4);
+            eng.recordCard(R_5);
+            eng.recordCard(R_6);
+        }
+        StrategyGrid gRich = eng.strategyGrid(false, 0.01);
+        check(gRich.hard[9].cells[8].code == "S" && gRich.hard[9].cells[8].isDeviation,
+              "High-count Grid 16 vs 10 flips to S deviation");
+        check(gRich.takeInsurance && gRich.insuranceEv > 0.0,
+              "High-count Grid flags Insurance +EV");
+        check(gRich.deviationCount > 0, "Grid tracks active CD deviation count");
+
+        // ENHC Grid 8,8 vs 10 -> H
+        CdEngine enhcEng(Rules::classicPreset(true, 3));
+        StrategyGrid gEnhc = enhcEng.strategyGrid(false, 0.01);
+        check(gEnhc.pairs[6].cells[8].code == "H", "Grid 8,8 vs 10 ENHC -> H");
+    }
+
+    // 12. 8-Deck Deviations, Insurance Boundary, and Skewed 8D Side Bets
+    {
+        // 6,6 NDAS Basic Strategy fix: 6,6 vs 2 = Hit, 6,6 vs 6 = Split (not a deviation!)
+        CdEngine infEng(Rules::infinitePreset());
+        StrategyGrid gInf = infEng.strategyGrid(false, 0.01);
+        check(gInf.pairs[4].label == "6,6" && gInf.pairs[4].cells[4].code == "P" &&
+                  !gInf.pairs[4].cells[4].isDeviation,
+              "8D NDAS 6,6 vs 6 is Split in both CD and Basic Strategy");
+        check(gInf.pairs[4].cells[0].code == "H" && !gInf.pairs[4].cells[0].isDeviation,
+              "8D NDAS 6,6 vs 2 is Hit in both CD and Basic Strategy");
+
+        // Illustrious 18 & Fab 4 crossovers in 8D
+        auto checkFlips = [](const char* name, Rules r, Hand h, Rank up, int lowSets, Action exp) {
+            CdEngine eng(r);
+            recordRemoved(eng, h, up);
+            for (int k = 0; k < lowSets; ++k) {
+                for (Rank lr : {R_2, R_3, R_4, R_5, R_6}) eng.recordCard(lr);
+            }
+            EvResult ev = eng.evaluate(h, up);
+            check(ev.best == exp && ev.isDeviation, name);
+        };
+        Rules rCls = Rules::classicPreset(false, 1);
+        checkFlips("8D I18 15 vs 10 -> Stand", rCls, {R_10, R_5}, R_10, 8, Action::Stand);
+        checkFlips("8D I18 10,10 vs 5 -> Split", rCls, {R_10, R_10}, R_5, 8, Action::Split);
+        checkFlips("8D I18 10,10 vs 6 -> Split", rCls, {R_10, R_10}, R_6, 8, Action::Split);
+        checkFlips("8D I18 10 vs 10 -> Double", rCls, {R_6, R_4}, R_10, 10, Action::Double);
+        checkFlips("8D I18 12 vs 3 -> Stand", rCls, {R_10, R_2}, R_3, 5, Action::Stand);
+        checkFlips("8D I18 12 vs 2 -> Stand", rCls, {R_10, R_2}, R_2, 11, Action::Stand);
+        checkFlips("8D I18 11 vs A -> Double", rCls, {R_6, R_5}, R_ACE, 3, Action::Double);
+        checkFlips("8D I18 9 vs 2 -> Double", rCls, {R_6, R_3}, R_2, 4, Action::Double);
+        checkFlips("8D I18 10 vs A -> Double", rCls, {R_6, R_4}, R_ACE, 8, Action::Double);
+        checkFlips("8D I18 9 vs 7 -> Double", rCls, {R_6, R_3}, R_7, 7, Action::Double);
+        checkFlips("8D I18 16 vs 9 -> Stand", rCls, {R_10, R_6}, R_9, 7, Action::Stand);
+
+        Rules rLs = Rules::classicPreset(false, 1);
+        rLs.lateSurrender = true;
+        checkFlips("8D Fab4 14 vs 10 -> Surrender", rLs, {R_10, R_4}, R_10, 7, Action::Surrender);
+        checkFlips("8D Fab4 15 vs 9 -> Surrender", rLs, {R_10, R_5}, R_9, 4, Action::Surrender);
+
+        // 8D Insurance exact 1/3 boundary (128/387 < 1/3 -> NO, 128/383 > 1/3 -> TAKE)
+        CdEngine insEng(Rules::infinitePreset());
+        const Rank nonTens[8] = {R_2, R_3, R_4, R_5, R_6, R_7, R_8, R_9};
+        for (int i = 0; i < 29; ++i) insEng.recordCard(nonTens[i % 8]);
+        auto gBelow = insEng.strategyGrid(false, 0.01);
+        check(!gBelow.takeInsurance && gBelow.insuranceEv < 0.0, "8D Ins 128/387 < 1/3 -> NO");
+        for (int i = 29; i < 33; ++i) insEng.recordCard(nonTens[i % 8]);
+        auto gAbove = insEng.strategyGrid(false, 0.01);
+        check(gAbove.takeInsurance && gAbove.insuranceEv > 0.0, "8D Ins 128/383 > 1/3 -> TAKE");
+
+        // 8D Bust It +EV on depleted A,7,8,9 shoe (matches MC 2M ~ +0.129)
+        CdEngine bustEng(Rules::infinitePreset());
+        for (Rank r : {R_ACE, R_7, R_8, R_9}) {
+            for (int k = 0; k < 28; ++k) bustEng.recordCard(r);
+        }
+        auto sbBust = bustEng.sideBets(R_NONE, 0.25);
+        check(sbBust.bustIt.profitable && sbBust.bustIt.kellyUnits > 0.0,
+              "8D Bust It detects +EV on A/7/8/9-depleted shoe");
+        checkNear(sbBust.bustIt.ev, 0.12617, 0.002, "8D Bust It skewed EV = +12.62%");
+
+        // 8D Any Pair / Perfect Pairs +EV on rank-concentrated 8D shoe
+        CdEngine pairEng(Rules::classicPreset(false, 1));
+        for (int r = R_ACE; r <= R_Q; ++r) {
+            for (int k = 0; k < 28; ++k) pairEng.recordCard(static_cast<Rank>(r));
+        }
+        auto sbPair = pairEng.sideBets(R_NONE, 0.25);
+        check(sbPair.perfectPairs.profitable && sbPair.perfectPairs.kellyUnits > 0.0,
+              "8D Perfect Pairs detects +EV on rank-skewed shoe");
+    }
+
     std::cout << "All " << g_passed << " verification checks passed!\n";
     return 0;
 }

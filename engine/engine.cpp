@@ -745,7 +745,7 @@ Action CdEngine::basicStrategyAction(const Hand& playerHand, Rank dealerUp,
                 split = (up >= 2 && up <= 7);
                 break;
             case 6:
-                split = (up >= 2 && up <= (rules_.doubleAfterSplit ? 6 : 5));
+                split = (up >= (rules_.doubleAfterSplit ? 2 : 3) && up <= 6);
                 break;
             case 4:
                 split = rules_.doubleAfterSplit && (up == 5 || up == 6);
@@ -1355,6 +1355,191 @@ SideBetResults CdEngine::sideBets(Rank dealerUp, double kellyFrac) const {
     cachedSideBetDealer_ = dealerUp;
     cachedSideBets_ = sb;
     return sb;
+}
+
+// ---------------------------------------------------------------------------
+// Live 30x10 Composition-Dependent Strategy Grid
+// ---------------------------------------------------------------------------
+StrategyGrid CdEngine::strategyGrid(bool riskAverse, double riskBetFraction) const {
+    if (cachedGridVersion_ == stateVersion_ && cachedGridRiskAverse_ == riskAverse) {
+        return cachedGrid_;
+    }
+
+    StrategyGrid grid{};
+    Counts c = toValueCounts(deck_);
+    int rem = deck_.totalRemaining();
+
+    if (rem > 0) {
+        grid.dealerBjProb = static_cast<double>(c[10]) / rem;
+        grid.insuranceEv = 3.0 * grid.dealerBjProb - 1.0;
+        grid.takeInsurance = (grid.insuranceEv > 0.0);
+    }
+
+    static constexpr std::array<Rank, 10> kDealerCols = {
+        R_2, R_3, R_4, R_5, R_6, R_7, R_8, R_9, R_10, R_ACE
+    };
+
+    const bool noDealerBj = !rules_.europeanNoHoleCard;
+    std::array<DealerDist, 10> dByCol{};
+    std::array<std::array<DealerDist, 11>, 10> dColAfter1{};
+    for (size_t col = 0; col < 10; ++col) {
+        int upVal = cardVal(kDealerCols[col]);
+        dByCol[col] = exactDealerDist(upVal, c, rem,
+                                      rules_.dealerHitsSoft17, noDealerBj, false);
+        if (rem > 1) {
+            for (int v = 1; v <= 10; ++v) {
+                if (c[v] <= 0) continue;
+                c[v]--;
+                dColAfter1[col][v] = exactDealerDist(upVal, c, rem - 1,
+                                                     rules_.dealerHitsSoft17, noDealerBj, false);
+                c[v]++;
+            }
+        }
+    }
+
+    const double riskFrac = std::clamp(riskBetFraction, 0.0025, 0.25);
+
+    auto evalCell = [&](const Hand& h, size_t col) -> GridCell {
+        GridCell cell{};
+        Rank upRank = kDealerCols[col];
+        int upVal = cardVal(upRank);
+        const DealerDist& dCol = dByCol[col];
+        auto ht = handTotal(h);
+
+        EvVar evStand = standEvVar(ht.total, 2, false, dCol, rules_);
+        FastMap<EvVar> hm(512);
+        FastMap<DealerDist> dummy(16);
+        std::array<int, 11> drawn{};
+        EvVar evHit = hitEvVar(ht.total, ht.isSoft, 2, upVal, c, rem, rules_, noDealerBj,
+                               false, &dCol, hm, dummy, drawn);
+
+        EvVar evDbl{};
+        if (rem <= 1) {
+            evDbl = doubleEvVar(ht.total, ht.isSoft, 2, upVal, c, rem, rules_, noDealerBj,
+                                false, &dCol, dummy, drawn);
+        } else {
+            for (int v = 1; v <= 10; ++v) {
+                int n = c[v];
+                if (n <= 0) continue;
+                double p = static_cast<double>(n) / rem;
+                bool ns = ht.isSoft;
+                int nt = addCardTotal(ht.total, ns, v);
+                EvVar s = (nt > 21)
+                    ? EvVar{-1.0, 1.0}
+                    : standEvVar(nt, 3, false, dColAfter1[col][v], rules_);
+                evDbl.ev += p * (2.0 * s.ev);
+                evDbl.ex2 += p * (4.0 * s.ex2);
+            }
+        }
+
+        EvVar evSplit{-std::numeric_limits<double>::infinity(), 0.0};
+        if (isPair(h) && rules_.maxSplits >= 1) {
+            evSplit = splitEvVar(cardVal(h[0]), upVal, c, rem, rules_, noDealerBj,
+                                 rules_.maxSplits, false);
+        }
+
+        EvVar evSurr{-std::numeric_limits<double>::infinity(), 0.0};
+        if (rules_.lateSurrender && (!rules_.europeanNoHoleCard || upRank != R_ACE)) {
+            if (rules_.europeanNoHoleCard && upVal == 10 && rem > 0) {
+                double pDbj = static_cast<double>(c[1]) / rem;
+                evSurr.ev = -0.5 - 0.5 * pDbj;
+                evSurr.ex2 = 0.25 + 0.75 * pDbj;
+            } else {
+                evSurr.ev = -0.5;
+                evSurr.ex2 = 0.25;
+            }
+        }
+
+        struct Cand { Action a; EvVar v; };
+        Cand cands[5] = {
+            {Action::Stand, evStand},
+            {Action::Hit, evHit},
+            {Action::Double, evDbl},
+            {Action::Split, evSplit},
+            {Action::Surrender, evSurr}
+        };
+
+        double bestCe = -std::numeric_limits<double>::infinity();
+        for (const auto& cand : cands) {
+            if (!std::isfinite(cand.v.ev)) continue;
+            double var = std::max(0.0, cand.v.ex2 - cand.v.ev * cand.v.ev);
+            double ce = riskAverse ? (cand.v.ev - 0.5 * riskFrac * var) : cand.v.ev;
+            if (ce > bestCe) {
+                bestCe = ce;
+                cell.best = cand.a;
+                cell.bestEv = cand.v.ev;
+            }
+        }
+
+        // Format compact strategy code including 3+ card / non-surrender fallback
+        if (cell.best == Action::Double) {
+            cell.code = (evStand.ev > evHit.ev) ? "Ds" : "D";
+        } else if (cell.best == Action::Surrender) {
+            Action fb = Action::Hit;
+            double fbVal = evHit.ev;
+            if (evStand.ev > fbVal) { fb = Action::Stand; fbVal = evStand.ev; }
+            if (std::isfinite(evSplit.ev) && evSplit.ev > fbVal) { fb = Action::Split; }
+            cell.code = (fb == Action::Split) ? "Rp" : (fb == Action::Stand ? "Rs" : "Rh");
+        } else if (cell.best == Action::Split) {
+            cell.code = "P";
+        } else if (cell.best == Action::Stand) {
+            cell.code = "S";
+        } else {
+            cell.code = "H";
+        }
+
+        cell.basic = basicStrategyAction(h, upRank);
+        if (cell.best != Action::None && cell.basic != Action::None && cell.best != cell.basic) {
+            double basicEv = -std::numeric_limits<double>::infinity();
+            for (const auto& cand : cands) {
+                if (cand.a == cell.basic) { basicEv = cand.v.ev; break; }
+            }
+            if (std::isfinite(basicEv) && cell.bestEv > basicEv + 1e-6) {
+                cell.isDeviation = true;
+                cell.evGain = cell.bestEv - basicEv;
+                ++grid.deviationCount;
+            }
+        }
+        return cell;
+    };
+
+    struct RowDef { const char* label; Rank r1; Rank r2; };
+    static const RowDef kHardRows[12] = {
+        {"<=7", R_2, R_5}, {"8", R_6, R_2}, {"9", R_7, R_2}, {"10", R_6, R_4},
+        {"11", R_6, R_5}, {"12", R_10, R_2}, {"13", R_10, R_3}, {"14", R_10, R_4},
+        {"15", R_10, R_5}, {"16", R_10, R_6}, {"17", R_10, R_7}, {"18+", R_10, R_8}
+    };
+    static const RowDef kSoftRows[8] = {
+        {"A,2", R_ACE, R_2}, {"A,3", R_ACE, R_3}, {"A,4", R_ACE, R_4}, {"A,5", R_ACE, R_5},
+        {"A,6", R_ACE, R_6}, {"A,7", R_ACE, R_7}, {"A,8", R_ACE, R_8}, {"A,9", R_ACE, R_9}
+    };
+    static const RowDef kPairRows[10] = {
+        {"2,2", R_2, R_2}, {"3,3", R_3, R_3}, {"4,4", R_4, R_4}, {"5,5", R_5, R_5},
+        {"6,6", R_6, R_6}, {"7,7", R_7, R_7}, {"8,8", R_8, R_8}, {"9,9", R_9, R_9},
+        {"10,10", R_10, R_10}, {"A,A", R_ACE, R_ACE}
+    };
+
+    auto buildGroup = [&](const RowDef* defs, size_t count, std::vector<GridRow>& out) {
+        out.reserve(count);
+        for (size_t i = 0; i < count; ++i) {
+            GridRow row;
+            row.label = defs[i].label;
+            Hand h{defs[i].r1, defs[i].r2};
+            for (size_t col = 0; col < 10; ++col) {
+                row.cells[col] = evalCell(h, col);
+            }
+            out.push_back(std::move(row));
+        }
+    };
+
+    buildGroup(kHardRows, 12, grid.hard);
+    buildGroup(kSoftRows, 8, grid.soft);
+    buildGroup(kPairRows, 10, grid.pairs);
+
+    cachedGridVersion_ = stateVersion_;
+    cachedGridRiskAverse_ = riskAverse;
+    cachedGrid_ = grid;
+    return grid;
 }
 
 // ---------------------------------------------------------------------------

@@ -295,6 +295,33 @@ struct PreRoundMetrics {
 };
 
 // ---------------------------------------------------------------------------
+// Live CD Strategy Matrix (Hard / Soft / Pairs vs Dealer 2..A)
+// ---------------------------------------------------------------------------
+struct GridCell {
+    std::string code;          // "H", "S", "D", "Ds", "P", "Rh", "Rs", "Rp"
+    Action best = Action::None;
+    double bestEv = 0.0;
+    bool isDeviation = false;  // differs from static Basic Strategy
+    double evGain = 0.0;       // EV gained over Basic Strategy
+    Action basic = Action::None;
+};
+
+struct GridRow {
+    std::string label;
+    std::array<GridCell, 10> cells{};  // Dealer 2..10, A
+};
+
+struct StrategyGrid {
+    std::vector<GridRow> hard;   // <=7, 8..17, 18+
+    std::vector<GridRow> soft;   // A,2 .. A,9
+    std::vector<GridRow> pairs;  // 2,2 .. A,A
+    double insuranceEv = 0.0;    // live EV of Insurance vs Ace
+    double dealerBjProb = 0.0;   // live P(10) in remaining shoe
+    bool takeInsurance = false;
+    int deviationCount = 0;
+};
+
+// ---------------------------------------------------------------------------
 // Full telemetry snapshot pushed to the UI
 // ---------------------------------------------------------------------------
 struct Telemetry {
@@ -351,6 +378,9 @@ public:
     // Exact pre-round side-bet EVs and variances (cached per shoe state).
     SideBetResults sideBets(Rank dealerUp, double kellyFraction) const;
 
+    // Live 30x10 Composition-Dependent Strategy Matrix for the current shoe.
+    StrategyGrid strategyGrid(bool riskAverse = false, double riskBetFraction = 0.01) const;
+
     // Build full telemetry snapshot.
     Telemetry telemetry(const Hand& playerHand, Rank dealerUp,
                         double kellyFraction = 0.25,
@@ -383,6 +413,10 @@ private:
     mutable uint64_t cachedSideBetVersion_ = 0;
     mutable Rank cachedSideBetDealer_ = R_NONE;
     mutable SideBetResults cachedSideBets_{};
+
+    mutable uint64_t cachedGridVersion_ = 0;
+    mutable bool cachedGridRiskAverse_ = false;
+    mutable StrategyGrid cachedGrid_{};
 
     void bumpVersion() { ++stateVersion_; }
 };

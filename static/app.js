@@ -14,7 +14,25 @@
     };
 
     const LABELS = ['A', '2', '3', '4', '5', '6', '7', '8', '9', '10', 'J', 'Q', 'K'];
+    const MODE_ORDER = ['SHARED', 'DEALER', 'MY_HIT', 'DEALER_DRAW', 'TABLE_HIT'];
+    const DIRECT_MODE_KEYS = {
+        'b': 'SHARED', 'B': 'SHARED',
+        'd': 'DEALER', 'D': 'DEALER',
+        'h': 'MY_HIT', 'H': 'MY_HIT',
+        'r': 'DEALER_DRAW', 'R': 'DEALER_DRAW',
+        'o': 'TABLE_HIT', 'O': 'TABLE_HIT'
+    };
+
+    let workflow = localStorage.getItem('bj_workflow') || 'stream';
+    let pinnedCol = null;
+    let lastGridData = null;
     let activeMode = 'SHARED';
+    let autoFlow = localStorage.getItem('bj_autoflow') !== 'false';
+    let prevSharedCount = 0;
+    let prevDealerUp = '';
+    let lastSplitState = { active: false, activeIdx: 0, count: 0 };
+
+    const DEALER_COLS = ['2', '3', '4', '5', '6', '7', '8', '9', '10', 'A'];
 
     const $ = (id) => document.getElementById(id);
     const rcDisplay = $('rcDisplay');
@@ -61,6 +79,19 @@
     const dealerDrawsLog = $('dealerDrawsLog');
     const tableHitsLog = $('tableHitsLog');
     const btnSplitHand = $('btnSplitHand');
+    const btnAutoFlow = $('btnAutoFlow');
+    const btnNextMode = $('btnNextMode');
+    const mainGrid = $('mainGrid');
+    const bottomGrid = $('bottomGrid');
+    const panelDeck = $('panelDeck');
+    const panelSideKelly = $('panelSideKelly');
+    const panelLogs = $('panelLogs');
+    const gridInsurance = $('gridInsurance');
+    const gridDevCount = $('gridDevCount');
+    const gridCellInfo = $('gridCellInfo');
+    const tblHard = $('tblHard');
+    const tblSoft = $('tblSoft');
+    const tblPairs = $('tblPairs');
 
     // --- Canvas chart ---
     const canvas = $('deckChart');
@@ -238,6 +269,104 @@
         });
     }
 
+    function stepMode(delta) {
+        const idx = MODE_ORDER.indexOf(activeMode);
+        const cur = idx >= 0 ? idx : 0;
+        const next = (cur + delta + MODE_ORDER.length) % MODE_ORDER.length;
+        setMode(MODE_ORDER[next]);
+    }
+
+    function renderAutoFlowBtn() {
+        if (!btnAutoFlow) return;
+        btnAutoFlow.textContent = autoFlow ? 'Auto-Flow: ON (F)' : 'Auto-Flow: OFF (F)';
+        btnAutoFlow.classList.toggle('on', autoFlow);
+    }
+
+    function toggleAutoFlow() {
+        autoFlow = !autoFlow;
+        localStorage.setItem('bj_autoflow', String(autoFlow));
+        renderAutoFlowBtn();
+    }
+
+    function setWorkflow(wf) {
+        workflow = (wf === 'hand') ? 'hand' : 'stream';
+        localStorage.setItem('bj_workflow', workflow);
+        document.body.className = (workflow === 'stream') ? 'wf-stream' : 'wf-hand';
+        document.querySelectorAll('.wf-btn').forEach(b => {
+            b.classList.toggle('active', b.dataset.wf === workflow);
+        });
+        if (workflow === 'stream') {
+            bottomGrid.insertBefore(panelDeck, panelLogs);
+        } else {
+            mainGrid.insertBefore(panelDeck, panelSideKelly);
+        }
+        requestAnimationFrame(resizeCanvas);
+    }
+
+    function setPinnedCol(col) {
+        pinnedCol = col;
+        if (lastGridData) renderGrid(lastGridData);
+        if (pinnedCol === null) {
+            gridCellInfo.textContent = 'Click dealer column (2–A) to highlight';
+        } else {
+            gridCellInfo.textContent = `Locked column: Dealer ${DEALER_COLS[pinnedCol]} (Esc to clear)`;
+        }
+    }
+
+    function renderGridTable(tableEl, rows) {
+        if (!tableEl || !Array.isArray(rows)) return;
+        let html = '<thead><tr><th></th>';
+        for (let c = 0; c < 10; c++) {
+            const pCls = (pinnedCol === c) ? ' col-pinned' : '';
+            html += `<th class="col-hdr${pCls}" data-col="${c}">${DEALER_COLS[c]}</th>`;
+        }
+        html += '</tr></thead><tbody>';
+        for (const row of rows) {
+            html += `<tr><th class="row-hdr">${row.l}</th>`;
+            for (let c = 0; c < 10; c++) {
+                const cell = row.c[c];
+                const devCls = cell.d ? ' is-dev' : '';
+                const pinCls = (pinnedCol === c) ? ' col-pinned' : (pinnedCol !== null ? ' col-dim' : '');
+                const label = cell.a + (cell.d ? '*' : '');
+                const gainStr = cell.d ? ` | Basic: ${cell.b} (+${(cell.g * 100).toFixed(2)}% EV)` : '';
+                const tip = `${row.l} vs ${DEALER_COLS[c]} → ${cell.a} (EV ${cell.ev.toFixed(4)}${gainStr})`;
+                html += `<td class="cell gc-${cell.a}${devCls}${pinCls}" data-col="${c}" data-tip="${tip}" title="${tip}">${label}</td>`;
+            }
+            html += '</tr>';
+        }
+        html += '</tbody>';
+        tableEl.innerHTML = html;
+
+        tableEl.querySelectorAll('th.col-hdr').forEach(th => {
+            th.addEventListener('click', () => {
+                const c = parseInt(th.dataset.col, 10);
+                setPinnedCol(pinnedCol === c ? null : c);
+            });
+        });
+        tableEl.querySelectorAll('td.cell').forEach(td => {
+            td.addEventListener('mouseenter', () => {
+                gridCellInfo.textContent = td.dataset.tip;
+            });
+        });
+    }
+
+    function renderGrid(grid) {
+        if (!grid) return;
+        lastGridData = grid;
+        const bjPct = (grid.dealerBjProb * 100).toFixed(1);
+        gridInsurance.className = 'grid-ins ' + (grid.takeInsurance ? 'pos' : 'neg');
+        gridInsurance.textContent = grid.takeInsurance
+            ? `INS vs A: TAKE +EV (${fmtPct(grid.insuranceEv, 2)} | BJ ${bjPct}%)`
+            : `INS vs A: NO (${fmtPct(grid.insuranceEv, 2)} | BJ ${bjPct}%)`;
+
+        gridDevCount.className = 'grid-dev-count' + (grid.deviationCount > 0 ? ' has-dev' : '');
+        gridDevCount.textContent = `CD Deviations: ${grid.deviationCount}`;
+
+        renderGridTable(tblHard, grid.hard);
+        renderGridTable(tblSoft, grid.soft);
+        renderGridTable(tblPairs, grid.pairs);
+    }
+
     // --- Main render ---
     function render(t) {
         // Top stats
@@ -260,8 +389,34 @@
         wongBox.classList.toggle('wong-in', !!pr.wongIn);
         wongBox.classList.toggle('wong-out', !pr.wongIn);
 
-        // Split hands tabs
+        // Split hands tabs & Auto-Flow transitions
         const sp = t.split || {};
+        lastSplitState = {
+            active: !!sp.active,
+            activeIdx: sp.activeIdx || 0,
+            count: Array.isArray(sp.hands) ? sp.hands.length : 0
+        };
+
+        const sharedCount = typeof t.sharedCount === 'number' ? t.sharedCount : 0;
+        const myHitCount = typeof t.myHitCount === 'number' ? t.myHitCount : 0;
+        const dealerUpNow = t.dealerUp || '';
+
+        if (autoFlow) {
+            if (activeMode === 'SHARED' && sharedCount >= 2 && prevSharedCount < 2) {
+                setMode(dealerUpNow ? 'MY_HIT' : 'DEALER');
+            } else if (activeMode === 'DEALER' && dealerUpNow !== '' && prevDealerUp === '') {
+                setMode('MY_HIT');
+            } else if (sharedCount < 2 && prevSharedCount >= 2 &&
+                       (activeMode === 'DEALER' || (activeMode === 'MY_HIT' && myHitCount === 0 && !sp.active))) {
+                setMode('SHARED');
+            } else if (dealerUpNow === '' && prevDealerUp !== '' &&
+                       activeMode === 'MY_HIT' && myHitCount === 0 && !sp.active && sharedCount >= 2) {
+                setMode('DEALER');
+            }
+        }
+        prevSharedCount = sharedCount;
+        prevDealerUp = dealerUpNow;
+
         btnSplitHand.disabled = !sp.canSplit;
         if (sp.active && Array.isArray(sp.hands) && sp.hands.length > 0) {
             splitTabs.style.display = 'flex';
@@ -420,6 +575,9 @@
         renderCardChips(dealerDrawsLog, t.dealerDraws);
         renderCardChips(tableHitsLog, t.tableHits);
 
+        // Live CD Strategy Grid
+        if (t.grid) renderGrid(t.grid);
+
         // Sync rule controls & preset buttons from server state
         if (t.rules) {
             const rl = t.rules;
@@ -442,14 +600,24 @@
             document.querySelectorAll('.preset-btn').forEach(btn => {
                 btn.classList.toggle('active', btn.dataset.preset === rl.preset);
             });
-            const sharedBtn = document.querySelector('.mode-btn[data-mode="SHARED"]');
-            if (sharedBtn) {
-                sharedBtn.textContent = isInf ? 'Base Hand / Shared' : 'My Initial Hand';
+            const lblShared = $('lblSharedMode');
+            if (lblShared) {
+                lblShared.textContent = isInf ? 'Base Hand / Shared' : 'My Initial Hand';
             }
         }
     }
 
     // --- Event Listeners ---
+    // Blur clicked buttons immediately so Space/Enter never re-triggers them.
+    document.addEventListener('click', (e) => {
+        const btn = e.target && e.target.closest ? e.target.closest('button') : null;
+        if (btn) btn.blur();
+    });
+
+    document.querySelectorAll('.wf-btn').forEach(btn => {
+        btn.addEventListener('click', () => setWorkflow(btn.dataset.wf));
+    });
+
     document.querySelectorAll('.preset-btn').forEach(btn => {
         btn.addEventListener('click', () => {
             send({ type: 'preset', name: btn.dataset.preset });
@@ -463,13 +631,22 @@
 
     document.querySelectorAll('.card-btn').forEach(btn => {
         btn.addEventListener('click', () => {
-            send({ type: 'card_input', mode: activeMode, value: btn.dataset.card });
+            const targetMode = (workflow === 'stream') ? 'STREAM' : activeMode;
+            send({ type: 'card_input', mode: targetMode, value: btn.dataset.card });
         });
     });
 
+    btnAutoFlow.addEventListener('click', toggleAutoFlow);
+    btnNextMode.addEventListener('click', () => stepMode(1));
     btnSplitHand.addEventListener('click', () => send({ type: 'split_hand' }));
     $('btnUndoMode').addEventListener('click', () => send({ type: 'undo', mode: activeMode }));
     $('btnUndoGlobal').addEventListener('click', () => send({ type: 'undo' }));
+    $('btnClearCol').addEventListener('click', () => setPinnedCol(null));
+    $('btnResetTop').addEventListener('click', () => {
+        send({ type: 'reset' });
+        setMode('SHARED');
+        setPinnedCol(null);
+    });
     $('btnRoundEnd').addEventListener('click', () => {
         send({ type: 'round_end' });
         setMode('SHARED');
@@ -486,6 +663,9 @@
         bankrollInput.value = v;
         localStorage.setItem('bj_bankroll', String(v));
         send({ type: 'kelly', bankroll: v });
+    });
+    bankrollInput.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') bankrollInput.blur();
     });
 
     chkRiskAverse.addEventListener('change', () => {
@@ -519,40 +699,80 @@
     $('btnReset').addEventListener('click', () => {
         send({ type: 'reset' });
         setMode('SHARED');
+        setPinnedCol(null);
     });
 
     window.addEventListener('keydown', (event) => {
-        if (event.target && (event.target.tagName === 'INPUT' || event.target.tagName === 'TEXTAREA')) {
+        if (event.target && (event.target.tagName === 'INPUT' || event.target.tagName === 'TEXTAREA' || event.target.tagName === 'SELECT')) {
             return;
         }
         const key = event.key;
-        if (key === 'Backspace') {
-            event.preventDefault();
-            send({ type: 'undo', mode: activeMode });
+        const code = event.code;
+
+        if (key === 'Escape') {
+            setPinnedCol(null);
             return;
         }
-        if (key === 'u' || key === 'U') {
+        if (key === 'Backspace') {
+            event.preventDefault();
+            send({ type: 'undo', mode: (workflow === 'stream') ? '' : activeMode });
+            return;
+        }
+        if (key === 'u' || key === 'U' || key === '.' || key === ',' || code === 'NumpadDecimal') {
             event.preventDefault();
             send({ type: 'undo' });
             return;
         }
-        if (key === 'n' || key === 'N') {
-            event.preventDefault();
-            send({ type: 'round_end' });
-            setMode('SHARED');
-            return;
-        }
-        if (key === 'p' || key === 'P') {
-            event.preventDefault();
-            send({ type: 'split_hand' });
-            return;
-        }
         if (KEY_MAP[key] !== undefined) {
             event.preventDefault();
-            send({ type: 'card_input', mode: activeMode, value: KEY_MAP[key] });
+            const targetMode = (workflow === 'stream') ? 'STREAM' : activeMode;
+            send({ type: 'card_input', mode: targetMode, value: KEY_MAP[key] });
+            return;
+        }
+
+        if (workflow === 'hand') {
+            if (DIRECT_MODE_KEYS[key]) {
+                event.preventDefault();
+                setMode(DIRECT_MODE_KEYS[key]);
+                return;
+            }
+            if (key === '+' || code === 'NumpadAdd' || key === ' ') {
+                event.preventDefault();
+                stepMode(event.shiftKey ? -1 : 1);
+                return;
+            }
+            if (key === 'Tab' || key === 'ArrowRight' || key === 'ArrowLeft') {
+                event.preventDefault();
+                if (lastSplitState.active && lastSplitState.count > 1) {
+                    const delta = (key === 'ArrowLeft' || (key === 'Tab' && event.shiftKey)) ? -1 : 1;
+                    const nextIdx = (lastSplitState.activeIdx + delta + lastSplitState.count) % lastSplitState.count;
+                    send({ type: 'split_select', index: nextIdx });
+                } else if (key === 'ArrowRight' || key === 'ArrowLeft') {
+                    stepMode(key === 'ArrowLeft' ? -1 : 1);
+                }
+                return;
+            }
+            if (key === 'f' || key === 'F') {
+                event.preventDefault();
+                toggleAutoFlow();
+                return;
+            }
+            if (key === 'n' || key === 'N' || key === 'Enter' || code === 'NumpadEnter') {
+                event.preventDefault();
+                send({ type: 'round_end' });
+                setMode('SHARED');
+                return;
+            }
+            if (key === 'p' || key === 'P') {
+                event.preventDefault();
+                send({ type: 'split_hand' });
+                return;
+            }
         }
     });
 
+    setWorkflow(workflow);
+    renderAutoFlowBtn();
     connect();
     resizeCanvas();
 })();

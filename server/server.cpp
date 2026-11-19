@@ -78,6 +78,27 @@ std::string sideBetJson(const bj::SideBetMetrics& m, double bankroll) {
     return out;
 }
 
+std::string gridRowsJson(const std::vector<bj::GridRow>& rows) {
+    std::string out = "[";
+    for (size_t i = 0; i < rows.size(); ++i) {
+        if (i) out += ",";
+        out += "{\"l\":\"" + jsonEscape(rows[i].label) + "\",\"c\":[";
+        for (size_t col = 0; col < 10; ++col) {
+            if (col) out += ",";
+            const auto& cell = rows[i].cells[col];
+            out += "{\"a\":\"" + jsonEscape(cell.code) + "\"";
+            out += ",\"d\":" + std::string(cell.isDeviation ? "true" : "false");
+            out += ",\"b\":\"" + std::string(bj::actionName(cell.basic)) + "\"";
+            out += ",\"ev\":" + jsonNum(cell.bestEv, 4);
+            out += ",\"g\":" + jsonNum(cell.evGain, 4);
+            out += "}";
+        }
+        out += "]}";
+    }
+    out += "]";
+    return out;
+}
+
 // Minimal safe JSON value scanner for flat command objects.
 bool jsonGetValueRaw(const std::string& json, const std::string& key,
                      std::string& out, bool& isString) {
@@ -204,7 +225,9 @@ struct SessionState {
         if (clearLogNonTable) {
             actionLog.erase(
                 std::remove_if(actionLog.begin(), actionLog.end(),
-                               [](const CardAction& a) { return a.mode != "TABLE_HIT"; }),
+                               [](const CardAction& a) {
+                                   return a.mode != "TABLE_HIT" && a.mode != "STREAM";
+                               }),
                 actionLog.end());
         }
     }
@@ -291,6 +314,8 @@ std::string buildTelemetryJson(const SessionState& st) {
     opts.riskAverse = st.riskAverse;
 
     bj::Telemetry t = st.engine.telemetry(hand, st.dealerUp, st.kellyFraction, opts);
+    bj::StrategyGrid grid = st.engine.strategyGrid(
+        st.riskAverse, std::max(0.01, t.preRound.kellyBetUnits));
     const bj::Rules& r = st.engine.rules();
 
     std::string deckArr;
@@ -322,7 +347,7 @@ std::string buildTelemetryJson(const SessionState& st) {
     splitHandsJson += "]";
 
     std::string out;
-    out.reserve(3072);
+    out.reserve(14336);
     out += "{\"rc\":" + std::to_string(t.runningCount);
     out += ",\"tc\":" + jsonNum(t.trueCount, 2);
     out += ",\"flooredTc\":" + std::to_string(t.flooredTrueCount);
@@ -418,6 +443,17 @@ std::string buildTelemetryJson(const SessionState& st) {
     out += ",\"charlie\":" + std::string(t.charlie ? "true" : "false");
     out += ",\"playerHand\":\"" + jsonEscape(t.playerHand) + "\"";
     out += ",\"dealerUp\":\"" + jsonEscape(t.dealerUp) + "\"";
+    out += ",\"sharedCount\":" + std::to_string(st.sharedHand.size());
+    out += ",\"myHitCount\":" + std::to_string(st.myHits.size());
+    out += ",\"grid\":{";
+    out += "\"insuranceEv\":" + jsonNum(grid.insuranceEv);
+    out += ",\"dealerBjProb\":" + jsonNum(grid.dealerBjProb);
+    out += ",\"takeInsurance\":" + std::string(grid.takeInsurance ? "true" : "false");
+    out += ",\"deviationCount\":" + std::to_string(grid.deviationCount);
+    out += ",\"hard\":" + gridRowsJson(grid.hard);
+    out += ",\"soft\":" + gridRowsJson(grid.soft);
+    out += ",\"pairs\":" + gridRowsJson(grid.pairs);
+    out += "}";
     out += ",\"recentCards\":" + recent;
     out += ",\"dealerDraws\":" + rankListJson(st.dealerDraws, 12);
     out += ",\"tableHits\":" + rankListJson(st.tableHits, 12);

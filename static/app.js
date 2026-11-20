@@ -1,4 +1,4 @@
-// app.js — CD Blackjack Advantage Dashboard frontend.
+// app.js — CD Blackjack Advantage Dashboard frontend (Play-All + Live Deviations).
 (function () {
     'use strict';
 
@@ -26,11 +26,20 @@
     let workflow = localStorage.getItem('bj_workflow') || 'stream';
     let pinnedCol = null;
     let lastGridData = null;
+    let gridPreDeal = localStorage.getItem('bj_grid_predeal') === 'true';
     let activeMode = 'SHARED';
     let autoFlow = localStorage.getItem('bj_autoflow') !== 'false';
     let prevSharedCount = 0;
     let prevDealerUp = '';
     let lastSplitState = { active: false, activeIdx: 0, count: 0 };
+
+    // 7-seat table map: index 0 = Seat 1 (rightmost / first dealt), index 6 = Seat 7 (leftmost / last dealt).
+    // 0 = neutral (empty), 1 = player (green), 2 = other player (blue).
+    let seats = [1, 0, 0, 0, 0, 0, 0];
+    const savedSeatsStr = localStorage.getItem('bj_seats');
+    if (savedSeatsStr && /^[012]{7}$/.test(savedSeatsStr)) {
+        seats = savedSeatsStr.split('').map(ch => parseInt(ch, 10));
+    }
 
     const DEALER_COLS = ['2', '3', '4', '5', '6', '7', '8', '9', '10', 'A'];
 
@@ -38,11 +47,13 @@
     const rcDisplay = $('rcDisplay');
     const tcDisplay = $('tcDisplay');
     const decksDisplay = $('decksDisplay');
+    const penPlayedDisplay = $('penPlayedDisplay');
     const cardsDisplay = $('cardsDisplay');
     const densityDisplay = $('densityDisplay');
     const shoeEdgeDisplay = $('shoeEdgeDisplay');
     const wongBox = $('wongBox');
     const wongDisplay = $('wongDisplay');
+    const signalBetSub = $('signalBetSub');
 
     const splitTabs = $('splitTabs');
     const handTotalBadge = $('handTotalBadge');
@@ -65,10 +76,17 @@
     const rowSplit = $('row-split');
     const rowSurrender = $('row-surrender');
 
+    const playAllMetaDisplay = $('playAllMetaDisplay');
+    const seatPaceDisplay = $('seatPaceDisplay');
+    const seatSummary = $('seatSummary');
+    const seatHintBadge = $('seatHintBadge');
     const bestSideBetBanner = $('bestSideBetBanner');
     const connStatus = $('connStatus');
     const deckLegend = $('deckLegend');
     const bankrollInput = $('bankrollInput');
+    const minBetInput = $('minBetInput');
+    const maxBetInput = $('maxBetInput');
+    const penetrationSelect = $('penetrationSelect');
     const kellySlider = $('kellySlider');
     const kellyFracLabel = $('kellyFracLabel');
     const chkRiskAverse = $('chkRiskAverse');
@@ -81,6 +99,7 @@
     const btnSplitHand = $('btnSplitHand');
     const btnAutoFlow = $('btnAutoFlow');
     const btnNextMode = $('btnNextMode');
+    const btnGridPreDeal = $('btnGridPreDeal');
     const mainGrid = $('mainGrid');
     const bottomGrid = $('bottomGrid');
     const panelDeck = $('panelDeck');
@@ -89,6 +108,7 @@
     const gridInsurance = $('gridInsurance');
     const gridDevCount = $('gridDevCount');
     const gridCellInfo = $('gridCellInfo');
+    const activeDevsBox = $('activeDevsBox');
     const tblHard = $('tblHard');
     const tblSoft = $('tblSoft');
     const tblPairs = $('tblPairs');
@@ -178,13 +198,36 @@
             connStatus.textContent = 'connected';
             connStatus.className = 'conn ok';
             if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
-            const savedBankroll = parseFloat(localStorage.getItem('bj_bankroll'));
-            if (isFinite(savedBankroll) && savedBankroll >= 0) {
-                bankrollInput.value = savedBankroll;
-                send({ type: 'kelly', bankroll: savedBankroll });
-            } else {
-                send({ type: 'ping' });
+            const initPayload = { type: 'kelly' };
+            let hasSaved = false;
+            const savedBr = parseFloat(localStorage.getItem('bj_bankroll'));
+            if (isFinite(savedBr) && savedBr >= 0) {
+                bankrollInput.value = savedBr;
+                initPayload.bankroll = savedBr;
+                hasSaved = true;
             }
+            const savedMin = parseFloat(localStorage.getItem('bj_minbet'));
+            if (isFinite(savedMin) && savedMin > 0) {
+                minBetInput.value = savedMin;
+                initPayload.minBet = savedMin;
+                hasSaved = true;
+            }
+            const savedMax = parseFloat(localStorage.getItem('bj_maxbet'));
+            if (isFinite(savedMax) && savedMax > 0) {
+                maxBetInput.value = savedMax;
+                initPayload.maxBet = savedMax;
+                hasSaved = true;
+            }
+            const savedPen = parseFloat(localStorage.getItem('bj_penetration'));
+            if (isFinite(savedPen) && savedPen >= 0.25 && savedPen <= 0.90) {
+                penetrationSelect.value = savedPen.toFixed(2);
+                initPayload.penetration = savedPen;
+                hasSaved = true;
+            }
+            send({ type: 'grid_mode', preDeal: gridPreDeal });
+            send({ type: 'seats', state: seats.join('') });
+            if (hasSaved) send(initPayload);
+            else send({ type: 'ping' });
         };
         ws.onmessage = (e) => {
             try {
@@ -226,6 +269,14 @@
         return (p >= 0 ? '+' : '') + p.toFixed(digits === undefined ? 2 : digits) + '%';
     }
 
+    function escHtml(s) {
+        return String(s || '')
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;');
+    }
+
     function setEv(el, v) {
         if (v === null || v === undefined || !isFinite(v)) {
             el.textContent = '—';
@@ -255,10 +306,10 @@
     }
 
     function kellyLabel(f) {
-        if (f <= 0.01) return 'No bet (0)';
+        if (f <= 0.01) return 'Flat Min (0)';
         if (Math.abs(f - 0.25) < 0.01) return 'Quarter-Kelly (0.25)';
-        if (Math.abs(f - 0.5) < 0.01) return 'Half-Kelly (0.5)';
-        if (Math.abs(f - 1.0) < 0.01) return 'Full-Kelly (1.0)';
+        if (Math.abs(f - 0.5) < 0.01) return 'Half-Kelly (0.50)';
+        if (Math.abs(f - 1.0) < 0.01) return 'Full-Kelly (1.00)';
         return f.toFixed(2);
     }
 
@@ -288,10 +339,33 @@
         renderAutoFlowBtn();
     }
 
+    function renderGridModeBtn() {
+        if (!btnGridPreDeal) return;
+        btnGridPreDeal.textContent = gridPreDeal ? 'Mode: Pre-Deal' : 'Mode: Post-Deal';
+        btnGridPreDeal.classList.toggle('predeal', gridPreDeal);
+    }
+
+    function renderSeatButtons() {
+        document.querySelectorAll('.seat-btn').forEach(btn => {
+            const seatNum = parseInt(btn.dataset.seat, 10);
+            const state = seats[seatNum - 1] || 0;
+            btn.classList.toggle('seat-player', state === 1);
+            btn.classList.toggle('seat-other', state === 2);
+        });
+    }
+
+    function sendSeats() {
+        const s = seats.join('');
+        localStorage.setItem('bj_seats', s);
+        renderSeatButtons();
+        send({ type: 'seats', state: s });
+    }
+
     function setWorkflow(wf) {
         workflow = (wf === 'hand') ? 'hand' : 'stream';
         localStorage.setItem('bj_workflow', workflow);
-        document.body.className = (workflow === 'stream') ? 'wf-stream' : 'wf-hand';
+        document.body.classList.toggle('wf-stream', workflow === 'stream');
+        document.body.classList.toggle('wf-hand', workflow === 'hand');
         document.querySelectorAll('.wf-btn').forEach(b => {
             b.classList.toggle('active', b.dataset.wf === workflow);
         });
@@ -325,12 +399,16 @@
             html += `<tr><th class="row-hdr">${row.l}</th>`;
             for (let c = 0; c < 10; c++) {
                 const cell = row.c[c];
-                const devCls = cell.d ? ' is-dev' : '';
+                const devCls = cell.d ? (cell.ra ? ' is-dev is-ra' : ' is-dev') : '';
                 const pinCls = (pinnedCol === c) ? ' col-pinned' : (pinnedCol !== null ? ' col-dim' : '');
                 const label = cell.a + (cell.d ? '*' : '');
-                const gainStr = cell.d ? ` | Basic: ${cell.b} (+${(cell.g * 100).toFixed(2)}% EV)` : '';
-                const tip = `${row.l} vs ${DEALER_COLS[c]} → ${cell.a} (EV ${cell.ev.toFixed(4)}${gainStr})`;
-                html += `<td class="cell gc-${cell.a}${devCls}${pinCls}" data-col="${c}" data-tip="${tip}" title="${tip}">${label}</td>`;
+                const hsStr = (cell.hs !== null && cell.hs !== undefined && isFinite(cell.hs))
+                    ? ` | Δ(S-H): ${cell.hs >= 0 ? '+' : ''}${(cell.hs * 100).toFixed(2)}%`
+                    : '';
+                const gainStr = cell.d ? ` | Basic: ${cell.b} (+${(cell.g * 100).toFixed(2)}% ${cell.ra ? 'CE' : 'EV'})` : '';
+                const noteStr = cell.n ? ` — ${cell.n}` : '';
+                const tip = `${row.l} vs ${DEALER_COLS[c]} → ${cell.a} (EV ${cell.ev.toFixed(4)}${hsStr}${gainStr})${noteStr}`;
+                html += `<td class="cell gc-${cell.a}${devCls}${pinCls}" data-col="${c}" data-tip="${escHtml(tip)}" title="${escHtml(tip)}">${label}</td>`;
             }
             html += '</tr>';
         }
@@ -350,18 +428,46 @@
         });
     }
 
+    function renderActiveDevs(devs) {
+        if (!activeDevsBox) return;
+        if (!Array.isArray(devs) || devs.length === 0) {
+            activeDevsBox.style.display = 'none';
+            activeDevsBox.innerHTML = '';
+            return;
+        }
+        const shown = devs.slice(0, 12);
+        const chips = shown.map((d) => {
+            const cls = d.hand === 'INS'
+                ? 'dev-chip dev-ins'
+                : (d.ra ? 'dev-chip dev-ra' : 'dev-chip');
+            const gainTxt = `+${(d.gain * 100).toFixed(2)}%`;
+            const tip = d.note || `${d.hand} vs ${d.dealer}: ${d.basic} → ${d.cd}`;
+            return `<span class="${cls}" title="${escHtml(tip)}"><strong>${escHtml(d.hand)}v${escHtml(d.dealer)}</strong> ${escHtml(d.basic)}→<b>${escHtml(d.cd)}</b> <em>${gainTxt}</em></span>`;
+        }).join('');
+        const extra = devs.length > shown.length
+            ? `<span class="dev-more">+${devs.length - shown.length} more</span>`
+            : '';
+        activeDevsBox.style.display = 'flex';
+        activeDevsBox.innerHTML = `<span class="dev-title">Active:</span>${chips}${extra}`;
+    }
+
     function renderGrid(grid) {
         if (!grid) return;
         lastGridData = grid;
+        gridPreDeal = !!grid.preDeal;
+        renderGridModeBtn();
+
         const bjPct = (grid.dealerBjProb * 100).toFixed(1);
         gridInsurance.className = 'grid-ins ' + (grid.takeInsurance ? 'pos' : 'neg');
         gridInsurance.textContent = grid.takeInsurance
             ? `INS vs A: TAKE +EV (${fmtPct(grid.insuranceEv, 2)} | BJ ${bjPct}%)`
             : `INS vs A: NO (${fmtPct(grid.insuranceEv, 2)} | BJ ${bjPct}%)`;
 
-        gridDevCount.className = 'grid-dev-count' + (grid.deviationCount > 0 ? ' has-dev' : '');
-        gridDevCount.textContent = `CD Deviations: ${grid.deviationCount}`;
+        const totalDevs = grid.deviationCount + (grid.takeInsurance ? 1 : 0);
+        gridDevCount.className = 'grid-dev-count' + (totalDevs > 0 ? ' has-dev' : '');
+        gridDevCount.textContent = `CD Deviations: ${totalDevs}`;
 
+        renderActiveDevs(grid.activeDeviations);
         renderGridTable(tblHard, grid.hard);
         renderGridTable(tblSoft, grid.soft);
         renderGridTable(tblPairs, grid.pairs);
@@ -378,6 +484,9 @@
         tcDisplay.style.color = t.tc > 0 ? 'var(--green)' : (t.tc < 0 ? 'var(--red)' : 'var(--text)');
 
         decksDisplay.textContent = fmt(t.decksRemaining, 2);
+        if (penPlayedDisplay) {
+            penPlayedDisplay.textContent = `${fmt(t.penetrationPlayed, 1)}% dealt`;
+        }
         cardsDisplay.textContent = t.totalRemaining;
         densityDisplay.textContent = `10s: ${fmt(t.tenDensity, 1)}% · As: ${fmt(t.aceDensity, 1)}%`;
 
@@ -388,6 +497,18 @@
         wongDisplay.textContent = pr.betSignal || '—';
         wongBox.classList.toggle('wong-in', !!pr.wongIn);
         wongBox.classList.toggle('wong-out', !pr.wongIn);
+        const actSeats = Math.max(1, pr.activePlayerSeats || 1);
+        const othSeats = pr.activeOtherSeats || 0;
+        const recPerSeat = isFinite(pr.recommendedBetPerSeat) ? pr.recommendedBetPerSeat
+            : (isFinite(pr.recommendedBet) ? pr.recommendedBet : 0);
+        const recTotal = isFinite(pr.recommendedTotalBet) ? pr.recommendedTotalBet : (actSeats * recPerSeat);
+        const recU = isFinite(pr.recommendedUnits) ? pr.recommendedUnits : 1;
+
+        if (signalBetSub) {
+            signalBetSub.textContent = (actSeats > 1)
+                ? `${actSeats}× €${recPerSeat.toFixed(2)} = €${recTotal.toFixed(2)} (${recU.toFixed(1)}x/s)`
+                : `€${recPerSeat.toFixed(2)} (${recU.toFixed(1)}x min)`;
+        }
 
         // Split hands tabs & Auto-Flow transitions
         const sp = t.split || {};
@@ -466,11 +587,12 @@
         // Deviation banner
         if (t.isDeviation && t.deviationNote) {
             deviationBanner.style.display = 'block';
-            deviationBanner.className = 'alert-banner dev';
-            deviationBanner.textContent = `${t.deviationNote} (${fmtPct(t.deviationGain, 2)} EV)`;
+            deviationBanner.className = 'alert-banner ' + (t.isRiskAverseDeviation ? 'ra' : 'dev');
+            const metric = t.isRiskAverseDeviation ? 'CE' : 'EV';
+            deviationBanner.textContent = `${t.deviationNote} (${fmtPct(t.deviationGain, 2)} ${metric})`;
         } else if (t.deviationNote) {
             deviationBanner.style.display = 'block';
-            deviationBanner.className = 'alert-banner dev';
+            deviationBanner.className = 'alert-banner ra';
             deviationBanner.textContent = t.deviationNote;
         } else {
             deviationBanner.style.display = 'none';
@@ -483,13 +605,15 @@
             const bjPct = (ins.dealerBjProb * 100).toFixed(1);
             if (ins.evenMoneyAvailable) {
                 insuranceBanner.className = 'alert-banner ' + (ins.takeEvenMoney ? 'pos' : 'neg');
+                const raTag = (ins.takeEvenMoney && !ins.evPositive) ? ' [RA]' : '';
                 insuranceBanner.textContent = ins.takeEvenMoney
-                    ? `TAKE EVEN MONEY (Dealer BJ ${bjPct}% > 33.3% | Ins EV ${fmtPct(ins.ev, 2)})`
-                    : `DECLINE EVEN MONEY (Dealer BJ ${bjPct}% <= 33.3% | Ins EV ${fmtPct(ins.ev, 2)})`;
+                    ? `TAKE EVEN MONEY${raTag} (Dealer BJ ${bjPct}% | Ins EV ${fmtPct(ins.ev, 2)})`
+                    : `DECLINE EVEN MONEY (Dealer BJ ${bjPct}% | Ins EV ${fmtPct(ins.ev, 2)})`;
             } else {
                 insuranceBanner.className = 'alert-banner ' + (ins.take ? 'pos' : 'neg');
+                const raTag = (ins.take && !ins.evPositive) ? ' [RA]' : '';
                 insuranceBanner.textContent = ins.take
-                    ? `TAKE INSURANCE +EV (Dealer BJ ${bjPct}% | EV ${fmtPct(ins.ev, 2)})`
+                    ? `TAKE INSURANCE${raTag} (Dealer BJ ${bjPct}% | EV ${fmtPct(ins.ev, 2)})`
                     : `NO INSURANCE (Dealer BJ ${bjPct}% | EV ${fmtPct(ins.ev, 2)})`;
             }
         } else {
@@ -507,13 +631,88 @@
         [rowHit, rowStand, rowDouble, rowSplit, rowSurrender].forEach(r => r.classList.remove('best-row'));
         const bestMap = { Hit: rowHit, Stand: rowStand, Double: rowDouble, Split: rowSplit, Surrender: rowSurrender };
         if (bestMap[t.best]) bestMap[t.best].classList.add('best-row');
-        basicRef.textContent = `Static Basic Strategy: ${t.basicStrategy || '—'}`;
+        basicRef.textContent = `Exact Fresh-Shoe Basic Strategy: ${t.basicStrategy || '—'}`;
 
         // Deck chart
         if (Array.isArray(t.deck)) {
             deckData = LABELS.map((_, i) => t.deck[i] || 0);
             drawChart();
             deckLegend.innerHTML = LABELS.map((l, i) => `<span>${l}: ${deckData[i]}</span>`).join('');
+        }
+
+        // Play-All Kelly section
+        const pa = t.playAll || {};
+
+        kellySlider.value = t.kellyFraction;
+        kellyFracLabel.textContent = kellyLabel(t.kellyFraction);
+        chkRiskAverse.checked = !!t.riskAverse;
+        if (document.activeElement !== bankrollInput && isFinite(t.bankroll)) {
+            bankrollInput.value = Math.round(t.bankroll * 100) / 100;
+        }
+        if (document.activeElement !== minBetInput && isFinite(t.minBet)) {
+            minBetInput.value = Math.round(t.minBet * 100) / 100;
+        }
+        if (document.activeElement !== maxBetInput && isFinite(t.maxBet)) {
+            maxBetInput.value = Math.round(t.maxBet * 100) / 100;
+        }
+        if (penetrationSelect && isFinite(t.penetration)) {
+            const pStr = t.penetration.toFixed(2);
+            if ([...penetrationSelect.options].some(o => o.value === pStr)) {
+                penetrationSelect.value = pStr;
+            }
+        }
+
+        const rawKellyPct = (pr.kellyBetUnits || 0) * 100;
+        if (actSeats > 1) {
+            kellyBetDisplay.textContent = pr.wongIn
+                ? `${actSeats}× €${recPerSeat.toFixed(2)} = €${recTotal.toFixed(2)} (K ${rawKellyPct.toFixed(2)}%/s)`
+                : `${actSeats}× €${recPerSeat.toFixed(2)} = €${recTotal.toFixed(2)} (min)`;
+        } else {
+            kellyBetDisplay.textContent = pr.wongIn
+                ? `€${recPerSeat.toFixed(2)} (${recU.toFixed(1)}x | K ${rawKellyPct.toFixed(2)}%)`
+                : `€${recPerSeat.toFixed(2)} (1.0x min)`;
+        }
+        kellyBetDisplay.style.color = pr.wongIn ? 'var(--green)' : 'var(--muted)';
+
+        if (seatPaceDisplay) {
+            const rho = isFinite(pr.multiHandCorr) ? pr.multiHandCorr : 0.37;
+            const cpr = isFinite(pa.cardsPerRound) ? pa.cardsPerRound : 5.4;
+            const rps = pa.roundsPerShoe || 0;
+            seatPaceDisplay.textContent = `${actSeats}+${othSeats} · ρ ${rho.toFixed(2)} · ${cpr.toFixed(1)} c/rd (${rps} rds)`;
+        }
+
+        if (playAllMetaDisplay) {
+            const ev100 = isFinite(pa.evPer100Hands) ? pa.evPer100Hands : 0;
+            const rorPct = isFinite(pa.riskOfRuin) ? pa.riskOfRuin * 100 : 100;
+            const evShoe = isFinite(pa.evPerShoe) ? pa.evPerShoe : 0;
+            const sharePct = isFinite(pa.playerSharePct) ? pa.playerSharePct * 100 : 100;
+            playAllMetaDisplay.textContent = `${ev100 >= 0 ? '+' : ''}€${ev100.toFixed(2)} / 100 · RoR ${rorPct.toFixed(1)}%`;
+            playAllMetaDisplay.style.color = ev100 > 0 ? 'var(--green)' : 'var(--red)';
+            playAllMetaDisplay.title = `EV/Shoe: ${evShoe >= 0 ? '+' : ''}€${evShoe.toFixed(2)} | Share: ${sharePct.toFixed(0)}% | Avg Bet: €${fmt(pa.avgBet, 2)}`;
+        }
+
+        const n0Str = (pr.n0 !== null && isFinite(pr.n0)) ? Math.round(pr.n0).toLocaleString() : '∞';
+        kellyMetaDisplay.textContent = `${fmt(pr.variance, 2)} / ${n0Str} / ${fmt(pr.score, 1)}`;
+
+        // 7-Seat Bar Sync & Hint
+        if (Array.isArray(t.seats) && t.seats.length === 7) {
+            seats = t.seats.map(v => (v === 1 ? 1 : (v === 2 ? 2 : 0)));
+            renderSeatButtons();
+        }
+        if (seatSummary) {
+            const myRaw = seats.filter(v => v === 1).length;
+            const othRaw = seats.filter(v => v === 2).length;
+            const myLbl = (myRaw === 0) ? '0 (1 eff.)' : String(myRaw);
+            seatSummary.textContent = `You: ${myLbl} · Others: ${othRaw}`;
+        }
+        if (seatHintBadge) {
+            const hint = pr.seatHint || '';
+            seatHintBadge.textContent = hint || '—';
+            let shCls = 'seat-hint-badge';
+            if (!pr.wongIn && actSeats > 1) shCls += ' sh-warn';
+            else if (pr.wongIn && pr.suggestedSeats > actSeats) shCls += ' sh-pos';
+            else if (pr.wongIn && actSeats >= 2) shCls += ' sh-pos';
+            seatHintBadge.className = shCls;
         }
 
         // Side Bets
@@ -556,20 +755,6 @@
             liveBustEl.style.display = 'none';
         }
 
-        // Kelly section
-        kellySlider.value = t.kellyFraction;
-        kellyFracLabel.textContent = kellyLabel(t.kellyFraction);
-        chkRiskAverse.checked = !!t.riskAverse;
-        if (document.activeElement !== bankrollInput && isFinite(t.bankroll)) {
-            bankrollInput.value = Math.round(t.bankroll * 100) / 100;
-        }
-        const betPct = (pr.kellyBetUnits || 0) * 100;
-        const betAmt = pr.kellyBetAmount || 0;
-        kellyBetDisplay.textContent = `${betPct.toFixed(2)}% (€${betAmt.toFixed(2)})`;
-        kellyBetDisplay.style.color = betPct > 0 ? 'var(--green)' : 'var(--muted)';
-        const n0Str = (pr.n0 !== null && isFinite(pr.n0)) ? Math.round(pr.n0).toLocaleString() : '∞';
-        kellyMetaDisplay.textContent = `${fmt(pr.variance, 2)} / ${n0Str} / ${fmt(pr.score, 3)}`;
-
         // Card logs
         renderCardChips(cardLog, t.recentCards);
         renderCardChips(dealerDrawsLog, t.dealerDraws);
@@ -595,8 +780,8 @@
             else if (rl.resplitAces) saVal = 'rsa';
             $('setSplitAces').value = saVal;
 
-            // Highlight active table mode button (classic vs infinite)
             const isInf = (rl.preset === 'infinite');
+            document.body.classList.toggle('preset-infinite', isInf);
             document.querySelectorAll('.preset-btn').forEach(btn => {
                 btn.classList.toggle('active', btn.dataset.preset === rl.preset);
             });
@@ -608,7 +793,6 @@
     }
 
     // --- Event Listeners ---
-    // Blur clicked buttons immediately so Space/Enter never re-triggers them.
     document.addEventListener('click', (e) => {
         const btn = e.target && e.target.closest ? e.target.closest('button') : null;
         if (btn) btn.blur();
@@ -620,7 +804,10 @@
 
     document.querySelectorAll('.preset-btn').forEach(btn => {
         btn.addEventListener('click', () => {
-            send({ type: 'preset', name: btn.dataset.preset });
+            const p = btn.dataset.preset;
+            send({ type: 'preset', name: p });
+            const defPen = p === 'land6d' ? 0.75 : (p === 'doubledeck' ? 0.65 : 0.50);
+            localStorage.setItem('bj_penetration', String(defPen));
             setMode('SHARED');
         });
     });
@@ -633,6 +820,23 @@
         btn.addEventListener('click', () => {
             const targetMode = (workflow === 'stream') ? 'STREAM' : activeMode;
             send({ type: 'card_input', mode: targetMode, value: btn.dataset.card });
+        });
+    });
+
+    // 7-Seat Table Position Buttons (reverse 7 -> 1):
+    // Left-click neutral -> Green (player = 1); Right-click neutral -> Blue (other = 2);
+    // Clicking any colored seat (left or right) -> Neutral (empty = 0).
+    document.querySelectorAll('.seat-btn').forEach(btn => {
+        const idx = parseInt(btn.dataset.seat, 10) - 1;
+        btn.addEventListener('click', (e) => {
+            e.preventDefault();
+            seats[idx] = (seats[idx] === 0) ? 1 : 0;
+            sendSeats();
+        });
+        btn.addEventListener('contextmenu', (e) => {
+            e.preventDefault();
+            seats[idx] = (seats[idx] === 0) ? 2 : 0;
+            sendSeats();
         });
     });
 
@@ -652,21 +856,47 @@
         setMode('SHARED');
     });
 
+    if (btnGridPreDeal) {
+        btnGridPreDeal.addEventListener('click', () => {
+            gridPreDeal = !gridPreDeal;
+            localStorage.setItem('bj_grid_predeal', String(gridPreDeal));
+            renderGridModeBtn();
+            send({ type: 'grid_mode', preDeal: gridPreDeal });
+        });
+    }
+
     kellySlider.addEventListener('input', () => {
         const f = parseFloat(kellySlider.value);
         kellyFracLabel.textContent = kellyLabel(f);
         send({ type: 'kelly', fraction: f });
     });
 
-    bankrollInput.addEventListener('change', () => {
-        const v = Math.max(0, parseFloat(bankrollInput.value) || 0);
-        bankrollInput.value = v;
-        localStorage.setItem('bj_bankroll', String(v));
-        send({ type: 'kelly', bankroll: v });
-    });
-    bankrollInput.addEventListener('keydown', (e) => {
-        if (e.key === 'Enter') bankrollInput.blur();
-    });
+    function bindNumericInput(el, storageKey, payloadKey, minVal) {
+        if (!el) return;
+        el.addEventListener('change', () => {
+            const v = Math.max(minVal, parseFloat(el.value) || minVal);
+            el.value = v;
+            localStorage.setItem(storageKey, String(v));
+            const obj = { type: 'kelly' };
+            obj[payloadKey] = v;
+            send(obj);
+        });
+        el.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter') el.blur();
+        });
+    }
+    bindNumericInput(bankrollInput, 'bj_bankroll', 'bankroll', 0);
+    bindNumericInput(minBetInput, 'bj_minbet', 'minBet', 0.5);
+    bindNumericInput(maxBetInput, 'bj_maxbet', 'maxBet', 1);
+
+    if (penetrationSelect) {
+        penetrationSelect.addEventListener('change', (e) => {
+            if (e.target && e.target.blur) e.target.blur();
+            const p = parseFloat(penetrationSelect.value);
+            localStorage.setItem('bj_penetration', String(p));
+            send({ type: 'kelly', penetration: p });
+        });
+    }
 
     chkRiskAverse.addEventListener('change', () => {
         send({ type: 'kelly', riskAverse: chkRiskAverse.checked });
@@ -773,6 +1003,8 @@
 
     setWorkflow(workflow);
     renderAutoFlowBtn();
+    renderGridModeBtn();
+    renderSeatButtons();
     connect();
     resizeCanvas();
 })();

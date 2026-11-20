@@ -13,7 +13,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Instructions — Blackjack CD Advantage Engine</title>
-    <link rel="stylesheet" href="style.css?v=4">
+    <link rel="stylesheet" href="style.css?v=9">
 </head>
 <body>
     <div class="app docs-app">
@@ -27,60 +27,92 @@
         </header>
 
         <nav class="docs-toc panel" aria-label="Contents">
-            <a href="#modes">1. Table Modes &amp; Rules</a>
-            <a href="#workflow">2. Live Table Workflow</a>
-            <a href="#shortcuts">3. Card Input &amp; Shortcuts</a>
-            <a href="#splits">4. Splitting Hands</a>
-            <a href="#telemetry">5. Telemetry, Kelly &amp; Deviations</a>
-            <a href="#sidebets">6. Side Bets (+EV Detector)</a>
-            <a href="#maintenance">7. Update Checklist</a>
+            <a href="#modes">1. Table Presets &amp; Rules</a>
+            <a href="#seats">2. 7-Seat Table Position &amp; Multi-Hand Kelly</a>
+            <a href="#workflow">3. Live Table Workflows</a>
+            <a href="#shortcuts">4. Card Input &amp; Shortcuts</a>
+            <a href="#splits">5. Splitting Hands</a>
+            <a href="#telemetry">6. Play-All Kelly, Deviations &amp; Profitability</a>
+            <a href="#sidebets">7. Side Bets (+EV Detector)</a>
+            <a href="#maintenance">8. Update Checklist</a>
         </nav>
 
         <!-- 1. Table Modes -->
         <section class="panel docs-section" id="modes">
-            <h2>1. Table Modes &amp; Rule Configuration</h2>
+            <h2>1. Table Presets &amp; Rule Configuration</h2>
             <p class="docs-lead">
-                Before starting a shoe, pick the table mode in the top bar matching your casino table:
+                Before starting a shoe, pick the table preset in the top bar matching your casino table (each preset sets matching rules and default cut-card penetration):
             </p>
             <div class="docs-grid-2">
                 <div class="docs-card">
-                    <h3>Classic (Evolution / Sisal)</h3>
+                    <h3>Infinite (Evo 8D)</h3>
                     <ul>
-                        <li><strong>Default rules:</strong> 8 decks, Stand on Soft 17 (<code>S17</code>), Double After Split (<code>DAS</code>), 1 Split, American Peek, Blackjack pays <code>3:2</code>, no 6-Card Charlie.</li>
-                        <li><strong>Input label:</strong> initial hand mode reads <code>My Initial Hand</code>.</li>
+                        <li><strong>Default rules:</strong> 8 decks, <code>S17</code>, No Double After Split (<code>NDAS</code>), 1 Split, <strong>6-Card Charlie</strong> (6+ cards ≤ 21 auto-win <code>1:1</code>), American Peek, <code>3:2</code> BJ, <code>50%</code> penetration.</li>
+                        <li><strong>Active Side Bets:</strong> <em>Any Pair</em> (25:1 / 8:1), <em>Bust It</em> (1:1..250:1 w/ BJ push), <em>Hot 3</em> (100/20/4/2/1), and <em>21+3</em>.</li>
+                    </ul>
+                </div>
+                <div class="docs-card">
+                    <h3>Classic (Evo / Sisal 8D)</h3>
+                    <ul>
+                        <li><strong>Default rules:</strong> 8 decks, <code>S17</code>, Double After Split (<code>DAS</code>), 1 Split, American Peek, <code>3:2</code> BJ, no 6-Card Charlie, <code>50%</code> penetration.</li>
                         <li><strong>Active Side Bets:</strong> <em>Perfect Pairs</em> (25/12/6) and <em>21+3</em> (100/40/30/10/5).</li>
                     </ul>
                 </div>
                 <div class="docs-card">
-                    <h3>Infinite Blackjack</h3>
+                    <h3>Land 6D (75% Pen)</h3>
                     <ul>
-                        <li><strong>Default rules:</strong> 8 decks, <code>S17</code>, No Double After Split (<code>NDAS</code>), 1 Split, <strong>6-Card Charlie</strong> (6+ cards ≤ 21 auto-win <code>1:1</code>), American Peek, Blackjack pays <code>3:2</code>.</li>
-                        <li><strong>Input label:</strong> initial hand mode reads <code>Base Hand / Shared</code>.</li>
-                        <li><strong>Active Side Bets:</strong> <em>Any Pair</em> (25:1 / 8:1), <em>Bust It</em> (1:1..250:1), <em>Hot 3</em> (100/20/4/2/1), and <em>21+3</em>.</li>
+                        <li><strong>Default rules:</strong> 6 decks, <code>S17</code>, <code>DAS</code>, 3 Splits (4 hands), <strong>Late Surrender</strong>, American Peek, <code>3:2</code> BJ, <code>75%</code> penetration.</li>
+                        <li><strong>Active Side Bets:</strong> <em>Perfect Pairs</em> and <em>21+3</em>.</li>
+                    </ul>
+                </div>
+                <div class="docs-card">
+                    <h3>Double Deck (2D)</h3>
+                    <ul>
+                        <li><strong>Default rules:</strong> 2 decks, <code>H17</code>, <code>DAS</code>, 3 Splits, American Peek, <code>3:2</code> BJ, <code>65%</code> penetration.</li>
+                        <li><strong>Active Side Bets:</strong> <em>Perfect Pairs</em> and <em>21+3</em>.</li>
                     </ul>
                 </div>
             </div>
             <p class="docs-note">
-                <strong>Customizing individual rules:</strong> Use <strong>Game Rules &amp; Configuration</strong> at the bottom right to override <code>Decks</code>, <code>Soft 17</code> (S17/H17), <code>DAS/NDAS</code>, <code>American Peek / ENHC</code>, <code>Max Splits</code> (1–3), <code>Split Aces Rule</code> (1-card / Hit / RSA), <code>Late Surrender</code>, <code>6-Card Charlie</code>, and <code>Blackjack Payout</code> (3:2 / 6:5). Changing any rule other than <code>Decks</code> preserves the current shoe composition; changing <code>Decks</code> resets the shoe.
+                <strong>Customizing individual rules:</strong> Use <strong>Game Rules &amp; Configuration</strong> at the bottom right to override <code>Decks</code> (1–8), <code>Soft 17</code> (S17/H17), <code>DAS/NDAS</code>, <code>American Peek / ENHC</code>, <code>Max Splits</code> (1–3), <code>Split Aces Rule</code> (1-card / Hit / RSA / Both), <code>Late Surrender</code>, <code>6-Card Charlie</code>, and <code>Blackjack Payout</code> (3:2 / 6:5). The engine automatically recomputes the exact fresh-shoe Total-Dependent Basic Strategy for any custom rule combination.
             </p>
         </section>
 
-        <!-- 2. Workflow -->
+        <!-- 2. 7-Seat Position & Multi-Hand Kelly -->
+        <section class="panel docs-section" id="seats">
+            <h2>2. 7-Seat Table Position &amp; Multi-Hand Kelly (Seated Tables)</h2>
+            <p class="docs-lead">
+                In all seated presets (<strong>Classic</strong>, <strong>Land 6D</strong>, and <strong>Double Deck</strong>), a <strong>Seats (7←1)</strong> bar appears directly below the card pad (hidden in Infinite mode):
+            </p>
+            <ul>
+                <li><strong>Seat Layout (Reverse Order <code>7 → 1</code>):</strong> Button <code>7</code> represents the leftmost seat (3rd base, dealt last) and button <code>1</code> represents the rightmost seat (1st base, dealt first).</li>
+                <li><strong>Controls:</strong>
+                    <strong>Left-click</strong> a neutral seat → marks it as <strong>Your Seat (Green)</strong>;
+                    <strong>Right-click</strong> a neutral seat → marks it as an <strong>Other Player's Seat (Blue)</strong>;
+                    <strong>Click (left or right)</strong> any colored seat again → resets it to <strong>Empty (Neutral)</strong>.
+                </li>
+                <li><strong>Exact Multi-Hand Covariance Kelly (Schlesinger 73% Rule):</strong> Playing <code>k</code> simultaneous green seats against the same dealer introduces exact shared-dealer covariance (<code>Cov ≈ 0.48–0.49</code>, correlation <code>ρ ≈ 0.37</code>, computed live from the exact shoe). The engine scales each seat's Kelly bet by <code>1 / (1 + (k - 1)ρ)</code> (~<code>73%</code> per seat for 2 hands, ~<code>57%</code> for 3 hands), capturing <strong>+46% EV/round (2 seats)</strong> to <strong>+72% EV/round (3 seats)</strong> at the exact same Risk of Ruin on <code>+EV</code> shoes — and warns you to drop back to 1 seat on <code>-EV</code> shoes.</li>
+                <li><strong>Table Crowding &amp; Optimal Seat Spreading:</strong> Marking other players' blue seats updates <code>cards/round = 2.7 × (1 + totalSeats)</code>, <code>rounds/shoe</code>, <code>EV/shoe</code>, and your shoe capture share (<code>k / (k + m)</code>). Heads-up (<code>0</code> blue seats), spreading to 2 seats eats <code>+50%</code> more cards/round for <code>+46%</code> EV/round (best only when table-max capped or rounds/hour-limited); with <code>1+</code> other players (blue seats), spreading to 2–3 seats increases <strong>both</strong> EV/round and EV/shoe by capturing a larger share of positive counts before the cut card.</li>
+                <li><strong>Single Live CD Strategy Grid:</strong> By Doob's Optional Stopping Theorem, seat number and unrevealed cards behind you do not change single-hand EV; every active green seat uses the exact same live <strong>CD Strategy Grid</strong> updated from all cards seen so far (regardless of card entry order).</li>
+            </ul>
+        </section>
+
+        <!-- 3. Workflow -->
         <section class="panel docs-section" id="workflow">
-            <h2>2. Live Table Workflows (Stream + Grid vs Exact Hand)</h2>
+            <h2>3. Live Table Workflows (Stream + Grid vs Exact Hand)</h2>
             <p class="docs-lead">
                 Choose your input workflow in the top bar (<code>Input:</code>). Both workflows share the exact same live shoe state.
             </p>
             <h3>Workflow A — Stream + Grid (Fast, Default)</h3>
             <ol class="docs-steps">
                 <li>
-                    <strong>Pre-Round Bet Sizing &amp; Side Bets:</strong> Check <strong>Table Signal</strong> (<code>BET +EV</code> vs <code>WONG OUT / MIN</code>), <strong>Shoe Edge</strong>, <strong>Recommended Bet</strong>, and the <strong>Side Bets (+EV Detector)</strong> banner.
+                    <strong>Pre-Round Bet Sizing:</strong> Configure your bankroll, min/max bet, penetration, and Kelly risk appetite in <strong>Play-All Kelly</strong>, then size each round using <strong>Play-All Signal</strong> (<code>MIN BET (-EV)</code> vs <code>BET +EV</code>) and <strong>Play-All Bet</strong>.
                 </li>
                 <li>
-                    <strong>Stream Every Card in One Flow:</strong> Do not switch sections — just type or click every card you see dealt on the table (<code>1–9</code>, <code>0/T</code>, <code>//J</code>, <code>*/Q</code>, <code>-/K</code>, <code>A</code>). Every card immediately updates the count, Kelly sizing, Side Bets, and the entire 30×10 <strong>Live CD Strategy Grid</strong>.
+                    <strong>Stream Every Card in One Flow:</strong> Type or click every card dealt on the table (<code>1–9</code>, <code>0/T</code>, <code>//J</code>, <code>*/Q</code>, <code>-/K</code>, <code>A</code>). Every card immediately updates the exact count, Kelly bet, Side Bets, Live Active Deviations bar, and the 30×10 <strong>Live CD Strategy Grid</strong>.
                 </li>
                 <li>
-                    <strong>Read Your Action on the Grid:</strong> Find your hand row (<em>Hard Totals</em>, <em>Soft Totals</em>, or <em>Pairs</em>) and the dealer's column (<code>2–A</code>). Click any dealer column header (<code>2–A</code>) to highlight and lock that single column (press <code>Esc</code> or click <strong>Clear Col</strong> to unlock). Cells with a white border and <code>*</code> indicate a live <strong>CD Deviation</strong> from Basic Strategy; check the top-right pill for live <strong>Insurance vs A</strong> EV.
+                    <strong>Read Optimal Moves &amp; Active Deviations:</strong> Check the <strong>Active Deviations</strong> strip above the grid for every live play departing from Basic Strategy (sorted by EV gain, with Insurance #1 first when +EV). Click any dealer column (<code>2–A</code>) to lock it (<code>Esc</code> to clear). Use <strong>Mode: Post-Deal / Pre-Deal</strong> to switch between evaluating the deck as-is (after streaming your hand) vs previewing next-hand deviations before dealing.
                 </li>
             </ol>
             <h3>Workflow B — Exact Hand Mode (Detailed Multi-Card / Splits / 6-Card Charlie)</h3>
@@ -96,15 +128,15 @@
                 </li>
             </ol>
             <p class="docs-note">
-                <strong>Speed Tip:</strong> For maximum speed in <em>Stream + Grid</em> mode when you only need main-game EV/count, <code>0</code>/<code>T</code> can be used for any 10-value card (use <code>J/Q/K</code> when tracking exact <code>21+3</code> straights or pairs). Switch to <em>Exact Hand</em> whenever you hold a 4–5 card hand in Infinite Blackjack (for 6-Card Charlie precision) or want interactive post-split hand tracking.
+                <strong>Speed Tip:</strong> For maximum speed in <em>Stream + Grid</em> mode when tracking only the main game, <code>0</code>/<code>T</code> works for any 10-value card (enter exact <code>J/Q/K</code> when tracking <code>21+3</code> straights or exact pairs). Switch to <em>Exact Hand</em> on 4–5 card hands in Infinite Blackjack (for exact 6-Card Charlie precision) or multi-hand splits.
             </p>
         </section>
 
-        <!-- 3. Input & Shortcuts -->
+        <!-- 4. Input & Shortcuts -->
         <section class="panel docs-section" id="shortcuts">
-            <h2>3. Card Input &amp; Keyboard Shortcuts</h2>
+            <h2>4. Card Input &amp; Keyboard Shortcuts</h2>
             <p class="docs-lead">
-                Enter cards using the clickable rank buttons, a numeric keypad, or unshifted letter keys. Card shortcuts automatically pause while typing inside <code>Bankroll (€/$)</code> or rule dropdowns.
+                Enter cards using the clickable rank buttons, a numeric keypad, or unshifted letter keys. Card shortcuts automatically pause while typing inside numeric inputs or rule dropdowns.
             </p>
             <table class="ev-table docs-table">
                 <thead>
@@ -130,52 +162,52 @@
             </table>
         </section>
 
-        <!-- 4. Splits -->
+        <!-- 5. Splits -->
         <section class="panel docs-section" id="splits">
-            <h2>4. Playing Split Hands</h2>
+            <h2>5. Playing Split Hands</h2>
             <p>
                 When the engine recommends <code>SPLIT</code> on a pair, press <code>P</code> or click <strong>Split (P)</strong>:
             </p>
             <ul>
                 <li>Split hand tabs (<code>H1</code>, <code>H2</code>, ...) appear above the Player hand display. Click a tab or press <code>Tab</code> / <code>←</code> / <code>→</code> to select which split hand receives cards entered in <code>My Hit</code>.</li>
-                <li>Post-split evaluations automatically disable <code>3:2</code> natural Blackjack payouts (21 pays <code>1:1</code>), enforce <code>DAS/NDAS</code>, enforce the <strong>Split Aces</strong> rule (1 card per Ace unless hitting/resplitting Aces is enabled), and respect <code>Max Splits</code>.</li>
+                <li>Post-split evaluations automatically disable <code>3:2</code> natural Blackjack payouts (21 pays <code>1:1</code>), enforce <code>DAS/NDAS</code>, enforce the <strong>Split Aces</strong> rule (1 card per Ace unless hitting/resplitting Aces is enabled), respect <code>Max Splits</code>, and include exact shared-dealer split covariance for variance &amp; Risk-Averse plays.</li>
             </ul>
         </section>
 
-        <!-- 5. Telemetry & Kelly -->
+        <!-- 6. Telemetry & Play-All Kelly -->
         <section class="panel docs-section" id="telemetry">
-            <h2>5. Telemetry, Deviations &amp; Kelly Sizing</h2>
+            <h2>6. Play-All Kelly, Deviations &amp; Profitability</h2>
             <ul>
-                <li><strong>Running &amp; Floored True Count:</strong> Hi-Lo running count normalized by remaining decks (52-card units) and floored to an integer (<code>floor(RC / decksRemaining)</code>).</li>
-                <li><strong>Exact CD Optimal Play:</strong> Evaluates the exact combinatorial EV of <code>Hit</code>, <code>Stand</code>, <code>Double</code>, <code>Split</code>, and <code>Surrender</code> using the live remaining shoe. In <strong>American Peek</strong>, in-round decisions against dealer <code>A</code> or <code>10</code> condition on the dealer having no Blackjack; in <strong>ENHC</strong>, dealer Blackjack risk on doubles and splits is included.</li>
-                <li><strong>Deviation Banner:</strong> Highlights whenever exact CD play beats static Basic Strategy (including <em>Illustrious 18</em> and <em>Fab 4</em> spots).</li>
-                <li><strong>Insurance / Even Money:</strong> Shown whenever the dealer up-card is an <code>A</code>; positive EV occurs when remaining 10-value density exceeds <code>33.33%</code>.</li>
-                <li><strong>Pre-Round Shoe Edge &amp; Kelly:</strong> Evaluates exact pre-round shoe EV and variance across all 550 initial hand combinations. Enter your <code>Bankroll (€/$)</code> (saved in browser <code>localStorage</code>) and choose your <code>Risk appetite</code> fraction (default Quarter-Kelly <code>0.25</code>) to see recommended bet percentage and amount, plus <code>N0</code> and <code>SCORE</code>.</li>
-                <li><strong>Risk-Averse Plays (RA):</strong> When enabled, compares actions by certainty equivalent (<code>EV − 0.5 × f × Var</code>), avoiding marginal high-variance doubles or splits until the edge justifies the extra variance.</li>
+                <li><strong>Exact CD Optimal Play:</strong> Evaluates the exact combinatorial EV and variance of <code>Hit</code>, <code>Stand</code>, <code>Double</code>, <code>Split</code>, and <code>Surrender</code> using the live remaining shoe, including exact <strong>American Peek Bayesian hole-card conditioning</strong> (when dealer shows <code>A</code>/<code>10</code> and has no BJ) and exact shared-dealer split covariance.</li>
+                <li><strong>Complete Verified Deviations &amp; Hit-Bust Precision:</strong> Compares live CD play against the exact fresh-shoe Total-Dependent Basic Strategy for your active rules, surfacing <em>Illustrious 18</em> (#1–#18), <em>Fab 4</em> (#1–#4), expanded Hard, Hit-Bust (<code>12–16</code> vs <code>2–A</code>), Soft, Pair, Surrender, ENHC, 6-Card Charlie, 3+ card fallback shifts (<code>Rh → Rs</code>), and Risk-Averse overrides in the live <strong>Active Deviations</strong> bar. Hover any grid cell to inspect its exact <code>Δ(S−H)</code> Stand-vs-Hit EV margin.</li>
+                <li><strong>Insurance / Even Money:</strong> Shown whenever the dealer up-card is an <code>A</code>; pure +EV when remaining 10-value density exceeds <code>33.33%</code> (and Risk-Averse accounts for Insurance's variance reduction).</li>
+                <li><strong>Play-All Multi-Hand Kelly Bet Sizing:</strong> Enter your <code>Bankroll (€/$)</code>, table <code>Min Bet</code>, <code>Max Bet</code>, <code>Cut-Card Penetration</code>, <code>Risk appetite</code> (Fractional Kelly), and active seats. On negative/neutral shoes (<code>edge ≤ 0</code>), Play-All recommends <code>Min Bet (1.0x)</code> on 1 seat; on positive shoes (<code>edge &gt; 0</code>), it ramps using exact shared-dealer correlated fractional Kelly clamped to <code>[Min Bet, Max Bet]</code> per seat.</li>
+                <li><strong>Shoe Metrics (<code>EV / 100 · RoR</code>):</strong> Displays expected <code>EV / 100 rounds</code>, infinite-horizon <code>Risk of Ruin (RoR)</code>, and (on hover) <code>EV / shoe</code>, shoe capture share, and average bet for your current rules, penetration, table seats, bankroll, and bet limits.</li>
+                <li><strong>Risk-Averse Plays (RA):</strong> Compares actions by certainty equivalent (<code>EV − 0.5 × marginalRiskFrac × Var</code>) using your actual active correlated Play-All exposure, avoiding marginal high-variance doubles or splits until the edge justifies the extra variance.</li>
             </ul>
         </section>
 
-        <!-- 6. Side Bets -->
+        <!-- 7. Side Bets -->
         <section class="panel docs-section" id="sidebets">
-            <h2>6. Side Bets (+EV Detector)</h2>
+            <h2>7. Side Bets (+EV Detector)</h2>
             <p>
-                Side-bet EVs and exact variances are computed pre-round from the current shoe composition (using exact Bayesian suit probabilities when suits are unobserved):
+                Side-bet EVs and exact variances are computed pre-round from the current shoe composition (using exact Bayesian suit probabilities for fast rank-only tracking):
             </p>
             <ul>
-                <li><strong>Perfect Pairs (Classic):</strong> Perfect <code>25:1</code>, Colored <code>12:1</code>, Mixed <code>6:1</code> (fresh 8D RTP: <code>95.90%</code>).</li>
+                <li><strong>Perfect Pairs (Classic / Land / 2D):</strong> Perfect <code>25:1</code>, Colored <code>12:1</code>, Mixed <code>6:1</code> (fresh 8D RTP: <code>95.90%</code>).</li>
                 <li><strong>Any Pair (Infinite):</strong> Suited <code>25:1</code>, Unsuited <code>8:1</code> (fresh 8D RTP: <code>95.90%</code>).</li>
-                <li><strong>Bust It (Infinite):</strong> Dealer busts with 3 cards <code>1:1</code>, 4 cards <code>2:1</code>, 5 cards <code>9:1</code>, 6 cards <code>50:1</code>, 7 cards <code>100:1</code>, 8+ cards <code>250:1</code> (fresh 8D RTP: <code>93.82%</code>). Once the dealer up-card is entered, a live conditional bust probability is also displayed for reference.</li>
+                <li><strong>Bust It (Infinite):</strong> Dealer busts with 3 cards <code>1:1</code>, 4 cards <code>2:1</code>, 5 cards <code>9:1</code>, 6 cards <code>50:1</code>, 7 cards <code>100:1</code>, 8+ cards <code>250:1</code>, plus exact Evolution <strong>Player-Blackjack automatic push</strong> rule (fresh 8D RTP: <code>94.12%</code>). Once the dealer up-card is entered, a live conditional bust probability is also displayed for reference.</li>
                 <li><strong>Hot 3 (Infinite):</strong> <code>7-7-7</code> <code>100:1</code>, 21 suited <code>20:1</code>, 21 unsuited <code>4:1</code>, total 20 <code>2:1</code>, total 19 <code>1:1</code> (fresh 8D RTP: <code>94.60%</code>).</li>
-                <li><strong>21+3 (Both Modes):</strong> Suited Trips <code>100:1</code>, Straight Flush <code>40:1</code>, Three of a Kind <code>30:1</code>, Straight <code>10:1</code>, Flush <code>5:1</code> (fresh 8D RTP: <code>96.30%</code>).</li>
+                <li><strong>21+3 (All Modes):</strong> Suited Trips <code>100:1</code>, Straight Flush <code>40:1</code>, Three of a Kind <code>30:1</code>, Straight <code>10:1</code>, Flush <code>5:1</code> (fresh 8D RTP: <code>96.30%</code>).</li>
             </ul>
             <p class="docs-note">
-                Whenever any applicable side bet crosses above <code>0.00%</code> EV, the top Side Bets banner switches to green (<code>BET NOW (+EV)</code>) and displays the optimal side bet and its variance-adjusted Kelly stake.
+                Whenever any applicable side bet crosses above <code>0.00%</code> EV, the Side Bets banner switches to green (<code>BET NOW (+EV)</code>) and displays the optimal side bet and its variance-adjusted Kelly stake.
             </p>
         </section>
 
-        <!-- 7. Maintenance -->
+        <!-- 8. Maintenance -->
         <section class="panel docs-section" id="maintenance">
-            <h2>7. Documentation Maintenance Policy</h2>
+            <h2>8. Documentation Maintenance Policy</h2>
             <p class="docs-note">
                 This page (<code>static/instructions.html</code>) is maintained alongside the codebase. Whenever an update modifies table presets, rule defaults, side-bet paytables, keyboard shortcuts, input modes, or telemetry panels, update the corresponding section above before completing the change.
             </p>

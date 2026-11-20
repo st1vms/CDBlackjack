@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 #
-# build.sh — Build the Infinite Blackjack CD Telemetry app.
+# build.sh — Build and verify the Blackjack CD Advantage Engine app.
 #
 # Usage:
-#   ./build.sh              # Build with g++ (fast, no CMake needed)
-#   ./build.sh test         # Build and run the engine math/strategy test suite
+#   ./build.sh              # Build server with g++ (fast, no CMake needed)
+#   ./build.sh test         # Build and run exhaustive math & deviation suite
+#   ./build.sh sim          # Build and run multi-threaded profitability & crossover simulator
 #   ./build.sh cmake        # Build with CMake (alternative)
 #   ./build.sh run          # Build (if needed) and start the server
 #   ./build.sh run 9000     # Build and start on port 9000
@@ -24,7 +25,7 @@ CXXFLAGS="-std=c++17 -O2 -I engine -I third_party"
 LDFLAGS="-pthread"
 
 usage() {
-    sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 do_build() {
@@ -60,6 +61,13 @@ do_test() {
     "$BUILD_DIR/test_engine"
 }
 
+do_sim() {
+    echo "==> Building and running sim_profitability with $CXX ..."
+    mkdir -p "$BUILD_DIR"
+    $CXX -std=c++17 -O2 -Wall -Wextra -pthread -I engine -o "$BUILD_DIR/sim_profitability" tests/sim_profitability.cpp engine/engine.cpp
+    "$BUILD_DIR/sim_profitability"
+}
+
 do_clean() {
     echo "==> Removing $BUILD_DIR ..."
     rm -rf "$BUILD_DIR"
@@ -72,6 +80,9 @@ case "${1:-build}" in
         ;;
     test)
         do_test
+        ;;
+    sim)
+        do_sim
         ;;
     cmake)
         do_build_cmake

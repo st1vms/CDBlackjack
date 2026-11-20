@@ -4,9 +4,9 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Blackjack CD Advantage Engine</title>
-    <link rel="stylesheet" href="style.css?v=6">
+    <link rel="stylesheet" href="style.css?v=9">
 </head>
-<body class="wf-stream">
+<body class="wf-stream preset-infinite">
     <div class="app">
         <!-- Header, Table Mode & Workflow Toggle -->
         <header class="header">
@@ -14,8 +14,10 @@
                 <h1>Blackjack CD Advantage Engine</h1>
                 <div class="preset-bar" id="presetBar">
                     <span class="preset-label">Table:</span>
-                    <button class="preset-btn" data-preset="classic" title="8D, S17, DAS, 1 Split, Peek, No 6CC (Perfect Pairs + 21+3)">Classic (Evolution / Sisal)</button>
-                    <button class="preset-btn active" data-preset="infinite" title="8D, S17, NDAS, 1 Split, 6-Card Charlie, Peek (Any Pair + Bust It + Hot 3 + 21+3)">Infinite Blackjack</button>
+                    <button class="preset-btn active" data-preset="infinite" title="8D, S17, NDAS, 1 Split, 6-Card Charlie, Peek, 50% Pen (Any Pair + Bust It + Hot 3 + 21+3)">Infinite (Evo 8D)</button>
+                    <button class="preset-btn" data-preset="classic" title="8D, S17, DAS, 1 Split, Peek, 50% Pen (Perfect Pairs + 21+3)">Classic (Evo/Sisal 8D)</button>
+                    <button class="preset-btn" data-preset="land6d" title="6D, S17, DAS, 3 Splits, Late Surrender, Peek, 75% Pen">Land 6D (75% Pen)</button>
+                    <button class="preset-btn" data-preset="doubledeck" title="2D, H17, DAS, 3 Splits, Peek, 65% Pen">Double Deck (2D)</button>
                 </div>
                 <div class="preset-bar" id="workflowBar">
                     <span class="preset-label">Input:</span>
@@ -34,7 +36,7 @@
             <!-- Stream Mode Banner -->
             <div class="stream-banner" id="streamBanner">
                 <span class="stream-dot"></span>
-                <span><strong>LIVE SHOE STREAM</strong> — Type or click every card dealt at the table in one flow. No section switching needed; read your optimal move on the <strong>Live CD Strategy Grid</strong> below.</span>
+                <span><strong>LIVE SHOE STREAM</strong> — Type or click every card dealt at the table in one flow. Read your optimal move and active deviations on the <strong>Live CD Strategy Grid</strong> below.</span>
             </div>
 
             <!-- Detailed Hand Modes (shown in Exact Hand workflow) -->
@@ -73,6 +75,30 @@
                     <button class="act-btn act-danger stream-only" id="btnResetTop" title="Reset entire shoe">Reset Shoe</button>
                 </div>
             </div>
+
+            <!-- 7-Seat Table Position Bar (Seated / Classic tables only; reverse order 7 → 1) -->
+            <div class="seat-bar seated-only" id="seatBar">
+                <div class="seat-bar-left">
+                    <span class="seat-bar-label" title="Seat 7 = leftmost (3rd base, dealt last), Seat 1 = rightmost (1st base, dealt first). Left-click = Your Seat (Green), Right-click = Other Player (Blue), Click colored seat again = Empty.">Seats (7←1):</span>
+                    <div class="seat-buttons" id="seatButtons">
+                        <button type="button" class="seat-btn" data-seat="7" title="Seat 7 (Leftmost / Last dealt) — L-click: You (Green), R-click: Other (Blue), Click again: Empty">7</button>
+                        <button type="button" class="seat-btn" data-seat="6" title="Seat 6 — L-click: You (Green), R-click: Other (Blue), Click again: Empty">6</button>
+                        <button type="button" class="seat-btn" data-seat="5" title="Seat 5 — L-click: You (Green), R-click: Other (Blue), Click again: Empty">5</button>
+                        <button type="button" class="seat-btn" data-seat="4" title="Seat 4 — L-click: You (Green), R-click: Other (Blue), Click again: Empty">4</button>
+                        <button type="button" class="seat-btn" data-seat="3" title="Seat 3 — L-click: You (Green), R-click: Other (Blue), Click again: Empty">3</button>
+                        <button type="button" class="seat-btn" data-seat="2" title="Seat 2 — L-click: You (Green), R-click: Other (Blue), Click again: Empty">2</button>
+                        <button type="button" class="seat-btn seat-player" data-seat="1" title="Seat 1 (Rightmost / First dealt) — L-click: You (Green), R-click: Other (Blue), Click again: Empty">1</button>
+                    </div>
+                    <span class="seat-legend">
+                        <span class="sl-dot sl-green"></span>L: You
+                        <span class="sl-dot sl-blue"></span>R: Other
+                    </span>
+                </div>
+                <div class="seat-bar-right">
+                    <span class="seat-summary" id="seatSummary">You: 1 · Others: 0</span>
+                    <span class="seat-hint-badge" id="seatHintBadge">-EV: 1 seat optimal</span>
+                </div>
+            </div>
         </section>
 
         <!-- Top Stats Row -->
@@ -88,6 +114,7 @@
             <div class="stat-box">
                 <div class="stat-label">Decks Left</div>
                 <div class="stat-value" id="decksDisplay">8.00</div>
+                <div class="stat-sub-line" id="penPlayedDisplay">0.0% dealt</div>
             </div>
             <div class="stat-box">
                 <div class="stat-label">Cards Left</div>
@@ -96,11 +123,12 @@
             </div>
             <div class="stat-box">
                 <div class="stat-label">Shoe Edge (Pre-Round)</div>
-                <div class="stat-value" id="shoeEdgeDisplay">-0.49%</div>
+                <div class="stat-value" id="shoeEdgeDisplay">-0.46%</div>
             </div>
             <div class="stat-box signal-box" id="wongBox">
-                <div class="stat-label">Table Signal</div>
-                <div class="stat-value signal-val" id="wongDisplay">WONG OUT</div>
+                <div class="stat-label">Play-All Signal</div>
+                <div class="stat-value signal-val" id="wongDisplay">MIN BET (-EV)</div>
+                <div class="stat-sub-line" id="signalBetSub">€5.00 (1.0x min)</div>
             </div>
         </section>
 
@@ -111,6 +139,7 @@
                 <div class="grid-header">
                     <h2>Live CD Strategy Grid</h2>
                     <div class="grid-badges">
+                        <button class="grid-mode-btn" id="btnGridPreDeal" title="Post-Deal evaluates current deck as-is (after typing your hand). Pre-Deal hypothetically removes each cell's hand &amp; dealer up-card to preview next-round deviations.">Mode: Post-Deal</button>
                         <span class="grid-ins neg" id="gridInsurance">INS vs A: NO (-7.69%)</span>
                         <span class="grid-dev-count" id="gridDevCount">CD Deviations: 0</span>
                     </div>
@@ -127,6 +156,7 @@
                     </div>
                     <div class="grid-cell-info" id="gridCellInfo">Click dealer column (2–A) to highlight</div>
                 </div>
+                <div class="active-devs-box" id="activeDevsBox" style="display:none;"></div>
                 <div class="grid-tables" id="gridTables">
                     <div class="grid-block">
                         <div class="grid-block-title">Hard Totals</div>
@@ -192,9 +222,64 @@
                 <div class="deck-legend" id="deckLegend"></div>
             </section>
 
-            <!-- Right: Side Bets & Kelly Bankroll -->
+            <!-- Right: Side Bets & Play-All Kelly Bankroll -->
             <section class="panel" id="panelSideKelly">
-                <h2>Side Bets (+EV Detector)</h2>
+                <h2>Play-All Kelly</h2>
+                <div class="kelly-box">
+                    <div class="kelly-grid-3">
+                        <label class="kelly-field">
+                            <span>Bankroll (€/$)</span>
+                            <input type="number" id="bankrollInput" min="0" step="1" value="5000" class="bankroll-input">
+                        </label>
+                        <label class="kelly-field">
+                            <span>Min Bet</span>
+                            <input type="number" id="minBetInput" min="0.5" step="0.5" value="5" class="bankroll-input">
+                        </label>
+                        <label class="kelly-field">
+                            <span>Max Bet</span>
+                            <input type="number" id="maxBetInput" min="1" step="1" value="100" class="bankroll-input">
+                        </label>
+                    </div>
+                    <div class="kelly-row">
+                        <label for="penetrationSelect">Cut-Card Penetration</label>
+                        <select id="penetrationSelect" class="pen-select">
+                            <option value="0.50" selected>50% (Evolution Live)</option>
+                            <option value="0.60">60%</option>
+                            <option value="0.65">65% (Double Deck)</option>
+                            <option value="0.70">70%</option>
+                            <option value="0.75">75% (Land Shoe)</option>
+                            <option value="0.80">80% (Deep Land)</option>
+                            <option value="0.85">85%</option>
+                        </select>
+                    </div>
+                    <div class="kelly-row">
+                        <label for="kellySlider">Risk appetite</label>
+                        <span class="kelly-frac" id="kellyFracLabel">Quarter-Kelly (0.25)</span>
+                    </div>
+                    <input type="range" id="kellySlider" min="0" max="1" step="0.05" value="0.25">
+                    <div class="kelly-row">
+                        <label for="chkRiskAverse">Risk-Averse Plays (RA)</label>
+                        <input type="checkbox" id="chkRiskAverse">
+                    </div>
+                    <div class="kelly-row">
+                        <span class="kelly-label">Play-All Bet</span>
+                        <span class="kelly-val kelly-highlight" id="kellyBetDisplay">€5.00 (1.0x min)</span>
+                    </div>
+                    <div class="kelly-row seated-only">
+                        <span class="kelly-label">Table Seats / Pace</span>
+                        <span class="kelly-val" id="seatPaceDisplay">1+0 · ρ 0.37 · 5.4 c/rd</span>
+                    </div>
+                    <div class="kelly-row">
+                        <span class="kelly-label">Shoe EV / 100 · RoR</span>
+                        <span class="kelly-val" id="playAllMetaDisplay">—</span>
+                    </div>
+                    <div class="kelly-row">
+                        <span class="kelly-label">Instant Var / N0 / SCORE</span>
+                        <span class="kelly-val" id="kellyMetaDisplay">1.27 / ∞ / 0.0</span>
+                    </div>
+                </div>
+
+                <h3>Side Bets (+EV Detector)</h3>
                 <div class="sidebet-banner" id="bestSideBetBanner">SKIP SIDE BETS</div>
 
                 <div id="sideBetList">
@@ -222,7 +307,7 @@
 
                     <div class="sidebet" id="sb-bustIt">
                         <div>
-                            <div class="sidebet-name">Bust It <span class="sb-pay">(1:1..250:1)</span></div>
+                            <div class="sidebet-name">Bust It <span class="sb-pay">(1:1..250:1 · BJ Push)</span></div>
                             <div class="sidebet-sub" id="metaBustIt">Win: — · Kelly: —</div>
                             <div class="sidebet-sub live-bust" id="liveBustIt" style="display:none;"></div>
                         </div>
@@ -252,31 +337,6 @@
                             <div class="sidebet-ev" id="ev21Plus3">—</div>
                             <div class="light" id="light21Plus3"></div>
                         </div>
-                    </div>
-                </div>
-
-                <h3>Kelly Bet Sizing &amp; Risk</h3>
-                <div class="kelly-box">
-                    <div class="kelly-row">
-                        <label for="bankrollInput">Bankroll (€/$)</label>
-                        <input type="number" id="bankrollInput" min="0" step="50" value="1000" class="bankroll-input">
-                    </div>
-                    <div class="kelly-row">
-                        <label for="kellySlider">Risk appetite</label>
-                        <span class="kelly-frac" id="kellyFracLabel">Quarter-Kelly (0.25)</span>
-                    </div>
-                    <input type="range" id="kellySlider" min="0" max="1" step="0.05" value="0.25">
-                    <div class="kelly-row">
-                        <label for="chkRiskAverse">Risk-Averse Plays (RA)</label>
-                        <input type="checkbox" id="chkRiskAverse">
-                    </div>
-                    <div class="kelly-row">
-                        <span class="kelly-label">Recommended Bet</span>
-                        <span class="kelly-val kelly-highlight" id="kellyBetDisplay">0.00% (€0.00)</span>
-                    </div>
-                    <div class="kelly-row">
-                        <span class="kelly-label">Variance / N0 / SCORE</span>
-                        <span class="kelly-val" id="kellyMetaDisplay">1.25 / ∞ / 0.00</span>
                     </div>
                 </div>
             </section>
@@ -393,6 +453,6 @@
         </div>
     </div>
 
-    <script src="app.js?v=5"></script>
+    <script src="app.js?v=9"></script>
 </body>
 </html>

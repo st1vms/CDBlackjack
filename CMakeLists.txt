@@ -26,8 +26,6 @@ target_include_directories(blackjack_cd PRIVATE
     ${CMAKE_SOURCE_DIR}/third_party
 )
 
-# cpp-httplib is header-only; no extra link libs needed on most platforms.
-# On some systems you may need to link pthread.
 find_package(Threads REQUIRED)
 target_link_libraries(blackjack_cd PRIVATE Threads::Threads)
 
@@ -39,7 +37,13 @@ add_executable(test_engine
 target_include_directories(test_engine PRIVATE ${CMAKE_SOURCE_DIR}/engine)
 add_test(NAME test_engine COMMAND test_engine)
 
-# Convenience target to copy static/ next to the binary (optional).
+add_executable(sim_profitability
+    tests/sim_profitability.cpp
+    engine/engine.cpp
+)
+target_include_directories(sim_profitability PRIVATE ${CMAKE_SOURCE_DIR}/engine)
+target_link_libraries(sim_profitability PRIVATE Threads::Threads)
+
 add_custom_command(TARGET blackjack_cd POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E echo "Build complete. Run:"
     COMMAND ${CMAKE_COMMAND} -E echo "  cd ${CMAKE_SOURCE_DIR} && ./build/blackjack_cd [port]"

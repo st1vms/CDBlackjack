@@ -1,12 +1,13 @@
 // server.cpp — HTTP + WebSocket server bridging the web UI to the CD engine.
 //
-// - Serves the static/ directory (index.html, style.css, app.js).
+// - Serves the static/ directory (index.html, style.css, app.js, instructions.html).
 // - Exposes a WebSocket endpoint (/ws) for bidirectional JSON telemetry.
 // - Maintains a synchronized SessionState for single-user real-time table play.
 
 #include <httplib.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <memory>
@@ -88,12 +89,33 @@ std::string gridRowsJson(const std::vector<bj::GridRow>& rows) {
             const auto& cell = rows[i].cells[col];
             out += "{\"a\":\"" + jsonEscape(cell.code) + "\"";
             out += ",\"d\":" + std::string(cell.isDeviation ? "true" : "false");
-            out += ",\"b\":\"" + std::string(bj::actionName(cell.basic)) + "\"";
+            out += ",\"ra\":" + std::string(cell.isRiskAverseDev ? "true" : "false");
+            out += ",\"b\":\"" + jsonEscape(cell.basicCode.empty() ? bj::actionName(cell.basic) : cell.basicCode) + "\"";
             out += ",\"ev\":" + jsonNum(cell.bestEv, 4);
+            out += ",\"hs\":" + jsonNum(cell.hitStandMargin, 4);
             out += ",\"g\":" + jsonNum(cell.evGain, 4);
+            out += ",\"n\":\"" + jsonEscape(cell.note) + "\"";
             out += "}";
         }
         out += "]}";
+    }
+    out += "]";
+    return out;
+}
+
+std::string activeDevsJson(const std::vector<bj::ActiveDeviation>& devs) {
+    std::string out = "[";
+    for (size_t i = 0; i < devs.size(); ++i) {
+        if (i) out += ",";
+        const auto& d = devs[i];
+        out += "{\"hand\":\"" + jsonEscape(d.hand) + "\"";
+        out += ",\"dealer\":\"" + jsonEscape(d.dealer) + "\"";
+        out += ",\"cd\":\"" + jsonEscape(d.cdCode) + "\"";
+        out += ",\"basic\":\"" + jsonEscape(d.basicCode) + "\"";
+        out += ",\"gain\":" + jsonNum(d.evGain, 4);
+        out += ",\"note\":\"" + jsonEscape(d.note) + "\"";
+        out += ",\"ra\":" + std::string(d.isRiskAverse ? "true" : "false");
+        out += "}";
     }
     out += "]";
     return out;
@@ -207,9 +229,28 @@ struct SessionState {
 
     std::vector<CardAction> actionLog;
 
-    double kellyFraction = 0.25;
-    double bankroll = 1000.0;
+    bj::BettingConfig betting{5000.0, 0.25, 5.0, 100.0, 0.50, 1, 0};
+    // 7-seat table map: index 0 = Seat 1 (rightmost / first dealt), index 6 = Seat 7 (leftmost / last dealt).
+    // 0 = neutral (empty), 1 = player (green), 2 = other player (blue).
+    std::array<int, 7> seats{1, 0, 0, 0, 0, 0, 0};
     bool riskAverse = false;
+    bool gridPreDeal = false;  // false = Post-Deal (Streamed), true = Pre-Deal (Next Hand)
+
+    void syncSeatsToBetting() {
+        if (engine.rules().preset == bj::TablePreset::Infinite) {
+            betting.playerSeats = 1;
+            betting.otherSeats = 0;
+            return;
+        }
+        int myCount = 0;
+        int otherCount = 0;
+        for (int s : seats) {
+            if (s == 1) ++myCount;
+            else if (s == 2) ++otherCount;
+        }
+        betting.playerSeats = std::max(1, myCount);
+        betting.otherSeats = std::clamp(otherCount, 0, 7 - betting.playerSeats);
+    }
 
     void clearRoundHands(bool clearLogNonTable) {
         sharedHand.clear();
@@ -312,11 +353,13 @@ std::string buildTelemetryJson(const SessionState& st) {
     opts.splitOriginRank = st.splitOriginRank;
     opts.splitsUsed = st.splitsUsed;
     opts.riskAverse = st.riskAverse;
+    opts.riskBetFraction = 0.0;  // engine fills actual Play-All betFraction
 
-    bj::Telemetry t = st.engine.telemetry(hand, st.dealerUp, st.kellyFraction, opts);
-    bj::StrategyGrid grid = st.engine.strategyGrid(
-        st.riskAverse, std::max(0.01, t.preRound.kellyBetUnits));
+    bj::Telemetry t = st.engine.telemetry(hand, st.dealerUp, st.betting, opts);
+    double effRiskFrac = std::max(0.0025, t.preRound.marginalRiskFrac);
+    bj::StrategyGrid grid = st.engine.strategyGrid(st.riskAverse, effRiskFrac, st.gridPreDeal);
     const bj::Rules& r = st.engine.rules();
+    const double bankroll = st.betting.bankroll;
 
     std::string deckArr;
     for (int k = bj::R_ACE; k < bj::R_COUNT; ++k) {
@@ -347,12 +390,13 @@ std::string buildTelemetryJson(const SessionState& st) {
     splitHandsJson += "]";
 
     std::string out;
-    out.reserve(14336);
+    out.reserve(24576);
     out += "{\"rc\":" + std::to_string(t.runningCount);
     out += ",\"tc\":" + jsonNum(t.trueCount, 2);
     out += ",\"flooredTc\":" + std::to_string(t.flooredTrueCount);
     out += ",\"decksRemaining\":" + jsonNum(t.decksRemaining, 2);
     out += ",\"totalRemaining\":" + std::to_string(t.totalRemaining);
+    out += ",\"penetrationPlayed\":" + jsonNum(t.penetrationPlayed * 100.0, 1);
     out += ",\"tenDensity\":" + jsonNum(t.tenDensity * 100.0, 2);
     out += ",\"aceDensity\":" + jsonNum(t.aceDensity * 100.0, 2);
     out += ",\"deck\":[" + deckArr + "]";
@@ -370,6 +414,7 @@ std::string buildTelemetryJson(const SessionState& st) {
     out += ",\"evMaxBestEv\":" + jsonNum(t.ev.evMaxBestEv);
     out += ",\"basicStrategy\":\"" + std::string(bj::actionName(t.ev.basicStrategy)) + "\"";
     out += ",\"isDeviation\":" + std::string(t.ev.isDeviation ? "true" : "false");
+    out += ",\"isRiskAverseDeviation\":" + std::string(t.ev.isRiskAverseDeviation ? "true" : "false");
     out += ",\"deviationGain\":" + jsonNum(t.ev.deviationGain);
     out += ",\"deviationNote\":\"" + jsonEscape(t.ev.deviationNote) + "\"";
 
@@ -378,6 +423,7 @@ std::string buildTelemetryJson(const SessionState& st) {
     out += ",\"ev\":" + jsonNum(t.ev.insuranceEv);
     out += ",\"dealerBjProb\":" + jsonNum(t.ev.dealerBjProb);
     out += ",\"take\":" + std::string(t.ev.takeInsurance ? "true" : "false");
+    out += ",\"evPositive\":" + std::string(t.ev.insuranceEvPositive ? "true" : "false");
     out += ",\"evenMoneyAvailable\":" + std::string(t.ev.evenMoneyAvailable ? "true" : "false");
     out += ",\"takeEvenMoney\":" + std::string(t.ev.takeEvenMoney ? "true" : "false");
     out += "}";
@@ -386,36 +432,83 @@ std::string buildTelemetryJson(const SessionState& st) {
     out += "\"edge\":" + jsonNum(t.preRound.edge);
     out += ",\"variance\":" + jsonNum(t.preRound.variance, 4);
     out += ",\"stdDev\":" + jsonNum(t.preRound.stdDev, 4);
+    out += ",\"multiHandCov\":" + jsonNum(t.preRound.multiHandCov, 4);
+    out += ",\"multiHandCorr\":" + jsonNum(t.preRound.multiHandCorr, 4);
+    out += ",\"activePlayerSeats\":" + std::to_string(t.preRound.activePlayerSeats);
+    out += ",\"activeOtherSeats\":" + std::to_string(t.preRound.activeOtherSeats);
     out += ",\"kellyBetUnits\":" + jsonNum(t.preRound.kellyBetUnits);
-    out += ",\"kellyBetAmount\":" + jsonNum(t.preRound.kellyBetUnits * st.bankroll, 2);
+    out += ",\"kellyBetAmount\":" + jsonNum(t.preRound.kellyBetUnits * bankroll, 2);
+    out += ",\"recommendedBet\":" + jsonNum(t.preRound.recommendedBet, 2);
+    out += ",\"recommendedBetPerSeat\":" + jsonNum(t.preRound.recommendedBetPerSeat, 2);
+    out += ",\"recommendedTotalBet\":" + jsonNum(t.preRound.recommendedTotalBet, 2);
+    out += ",\"recommendedUnits\":" + jsonNum(t.preRound.recommendedUnits, 2);
+    out += ",\"betFraction\":" + jsonNum(t.preRound.betFraction, 5);
+    out += ",\"marginalRiskFrac\":" + jsonNum(t.preRound.marginalRiskFrac, 5);
+    out += ",\"spread\":" + jsonNum(t.preRound.spread, 1);
     out += ",\"n0\":" + jsonNum(t.preRound.n0, 0);
-    out += ",\"score\":" + jsonNum(t.preRound.score, 4);
+    out += ",\"score\":" + jsonNum(t.preRound.score, 2);
+    out += ",\"suggestedSeats\":" + std::to_string(t.preRound.suggestedSeats);
+    out += ",\"multiHandGainPct\":" + jsonNum(t.preRound.multiHandGainPct, 4);
+    out += ",\"seatHint\":\"" + jsonEscape(t.preRound.seatHint) + "\"";
     out += ",\"wongIn\":" + std::string(t.preRound.wongIn ? "true" : "false");
     out += ",\"betSignal\":\"" + jsonEscape(t.preRound.betSignal) + "\"";
     out += "}";
 
+    out += ",\"playAll\":{";
+    out += "\"profitable\":" + std::string(t.playAll.profitable ? "true" : "false");
+    out += ",\"baseEdge\":" + jsonNum(t.playAll.baseEdge, 5);
+    out += ",\"evPerHand\":" + jsonNum(t.playAll.evPerHand, 4);
+    out += ",\"evPer100Hands\":" + jsonNum(t.playAll.evPer100Hands, 2);
+    out += ",\"evPerShoe\":" + jsonNum(t.playAll.evPerShoe, 2);
+    out += ",\"avgBet\":" + jsonNum(t.playAll.avgBet, 2);
+    out += ",\"iba\":" + jsonNum(t.playAll.iba, 5);
+    out += ",\"sdPerHand\":" + jsonNum(t.playAll.sdPerHand, 2);
+    out += ",\"shoeN0\":" + jsonNum(t.playAll.shoeN0, 0);
+    out += ",\"shoeScore\":" + jsonNum(t.playAll.shoeScore, 2);
+    out += ",\"riskOfRuin\":" + jsonNum(t.playAll.riskOfRuin, 4);
+    out += ",\"positiveCountFreq\":" + jsonNum(t.playAll.positiveCountFreq, 4);
+    out += ",\"cardsPerRound\":" + jsonNum(t.playAll.cardsPerRound, 1);
+    out += ",\"roundsPerShoe\":" + std::to_string(t.playAll.roundsPerShoe);
+    out += ",\"playerSharePct\":" + jsonNum(t.playAll.playerSharePct, 4);
+    out += ",\"multiHandCorr\":" + jsonNum(t.playAll.multiHandCorr, 4);
+    out += ",\"minProfitableSpread\":" + std::to_string(t.playAll.minProfitableSpread);
+    out += ",\"verdict\":\"" + jsonEscape(t.playAll.verdict) + "\"";
+    out += ",\"advice\":\"" + jsonEscape(t.playAll.advice) + "\"";
+    out += "}";
+
+    out += ",\"seats\":[";
+    for (size_t i = 0; i < 7; ++i) {
+        if (i) out += ",";
+        out += std::to_string(st.seats[i]);
+    }
+    out += "]";
+
     out += ",\"sideBets\":{";
-    out += "\"anyPair\":" + sideBetJson(t.sideBets.anyPair, st.bankroll);
-    out += ",\"perfectPairs\":" + sideBetJson(t.sideBets.perfectPairs, st.bankroll);
-    out += ",\"bustIt\":" + sideBetJson(t.sideBets.bustIt, st.bankroll);
-    out += ",\"hot3\":" + sideBetJson(t.sideBets.hot3, st.bankroll);
-    out += ",\"twentyOnePlus3\":" + sideBetJson(t.sideBets.twentyOnePlus3, st.bankroll);
+    out += "\"anyPair\":" + sideBetJson(t.sideBets.anyPair, bankroll);
+    out += ",\"perfectPairs\":" + sideBetJson(t.sideBets.perfectPairs, bankroll);
+    out += ",\"bustIt\":" + sideBetJson(t.sideBets.bustIt, bankroll);
+    out += ",\"hot3\":" + sideBetJson(t.sideBets.hot3, bankroll);
+    out += ",\"twentyOnePlus3\":" + sideBetJson(t.sideBets.twentyOnePlus3, bankroll);
     out += ",\"liveDealerBustProb\":" + jsonNum(t.sideBets.liveDealerBustProb);
     out += ",\"liveBustItEv\":" + jsonNum(t.sideBets.liveBustItEv);
     out += ",\"bestId\":\"" + jsonEscape(t.sideBets.bestSideBetId) + "\"";
     out += ",\"bestName\":\"" + jsonEscape(t.sideBets.bestSideBetName) + "\"";
     out += ",\"bestEv\":" + jsonNum(t.sideBets.bestSideBetEv);
     out += ",\"bestKelly\":" + jsonNum(t.sideBets.bestSideBetKelly);
-    out += ",\"bestKellyAmount\":" + jsonNum(t.sideBets.bestSideBetKelly * st.bankroll, 2);
+    out += ",\"bestKellyAmount\":" + jsonNum(t.sideBets.bestSideBetKelly * bankroll, 2);
     out += ",\"anyProfitable\":" + std::string(t.sideBets.anySideBetProfitable ? "true" : "false");
     out += "}";
 
-    out += ",\"kellyFraction\":" + jsonNum(st.kellyFraction, 2);
-    out += ",\"bankroll\":" + jsonNum(st.bankroll, 2);
+    out += ",\"kellyFraction\":" + jsonNum(st.betting.kellyFraction, 2);
+    out += ",\"bankroll\":" + jsonNum(st.betting.bankroll, 2);
+    out += ",\"minBet\":" + jsonNum(st.betting.minBet, 2);
+    out += ",\"maxBet\":" + jsonNum(st.betting.maxBet, 2);
+    out += ",\"penetration\":" + jsonNum(st.betting.penetration, 2);
     out += ",\"riskAverse\":" + std::string(st.riskAverse ? "true" : "false");
+    out += ",\"gridPreDeal\":" + std::string(st.gridPreDeal ? "true" : "false");
 
     out += ",\"rules\":{";
-    out += "\"preset\":\"" + std::string(r.preset == bj::TablePreset::Infinite ? "infinite" : "classic") + "\"";
+    out += "\"preset\":\"" + std::string(bj::presetName(r.preset)) + "\"";
     out += ",\"decks\":" + std::to_string(r.decks);
     out += ",\"h17\":" + std::string(r.dealerHitsSoft17 ? "true" : "false");
     out += ",\"das\":" + std::string(r.doubleAfterSplit ? "true" : "false");
@@ -449,7 +542,9 @@ std::string buildTelemetryJson(const SessionState& st) {
     out += "\"insuranceEv\":" + jsonNum(grid.insuranceEv);
     out += ",\"dealerBjProb\":" + jsonNum(grid.dealerBjProb);
     out += ",\"takeInsurance\":" + std::string(grid.takeInsurance ? "true" : "false");
+    out += ",\"preDeal\":" + std::string(grid.preDealMode ? "true" : "false");
     out += ",\"deviationCount\":" + std::to_string(grid.deviationCount);
+    out += ",\"activeDeviations\":" + activeDevsJson(grid.activeDeviations);
     out += ",\"hard\":" + gridRowsJson(grid.hard);
     out += ",\"soft\":" + gridRowsJson(grid.soft);
     out += ",\"pairs\":" + gridRowsJson(grid.pairs);
@@ -582,17 +677,40 @@ int main(int argc, char** argv) {
                     next = bj::Rules::infinitePreset();
                 } else if (name == "classic") {
                     next = bj::Rules::classicPreset(false, 1);
+                } else if (name == "land6d") {
+                    next = bj::Rules::landSixDeckPreset();
+                } else if (name == "doubledeck") {
+                    next = bj::Rules::doubleDeckPreset();
                 }
+                state->betting.penetration = bj::defaultPenetrationForPreset(next.preset);
                 if (state->engine.setRules(next)) {
                     state->clearRoundHands(false);
                     state->tableHits.clear();
                     state->actionLog.clear();
                 }
+                state->syncSeatsToBetting();
+            } else if (type == "seats") {
+                std::string seatStr;
+                if (jsonGetString(msg, "state", seatStr) && seatStr.size() == 7) {
+                    for (size_t i = 0; i < 7; ++i) {
+                        char ch = seatStr[i];
+                        state->seats[i] = (ch == '1') ? 1 : ((ch == '2') ? 2 : 0);
+                    }
+                    state->syncSeatsToBetting();
+                }
+            } else if (type == "grid_mode") {
+                bool preDeal = false;
+                if (jsonGetBool(msg, "preDeal", preDeal)) {
+                    state->gridPreDeal = preDeal;
+                }
             } else if (type == "settings") {
                 bj::Rules rules = state->engine.rules();
                 std::string preset;
                 if (jsonGetString(msg, "preset", preset)) {
-                    rules.preset = (preset == "classic") ? bj::TablePreset::Classic : bj::TablePreset::Infinite;
+                    if (preset == "classic") rules.preset = bj::TablePreset::Classic;
+                    else if (preset == "land6d") rules.preset = bj::TablePreset::LandSixDeck;
+                    else if (preset == "doubledeck") rules.preset = bj::TablePreset::DoubleDeck;
+                    else rules.preset = bj::TablePreset::Infinite;
                 }
                 int decks = rules.decks;
                 if (jsonGetInt(msg, "decks", decks)) {
@@ -615,22 +733,43 @@ int main(int argc, char** argv) {
                     rules.blackjackPayout = (bjp < 1.35) ? 1.2 : 1.5;
                 }
                 if (jsonGetBool(msg, "riskAverse", b)) state->riskAverse = b;
-                double br = state->bankroll;
-                if (jsonGetDouble(msg, "bankroll", br) && br >= 0.0) state->bankroll = br;
+                double dval = 0.0;
+                if (jsonGetDouble(msg, "bankroll", dval) && dval >= 0.0) state->betting.bankroll = dval;
+                if (jsonGetDouble(msg, "minBet", dval) && dval >= 0.0) state->betting.minBet = dval;
+                if (jsonGetDouble(msg, "maxBet", dval) && dval >= 0.0) {
+                    state->betting.maxBet = std::max(state->betting.minBet, dval);
+                }
+                if (jsonGetDouble(msg, "penetration", dval)) {
+                    state->betting.penetration = std::clamp(dval, 0.25, 0.90);
+                }
 
                 if (state->engine.setRules(rules)) {
                     state->clearRoundHands(false);
                     state->tableHits.clear();
                     state->actionLog.clear();
                 }
+                state->syncSeatsToBetting();
             } else if (type == "kelly") {
                 double f;
                 if (jsonGetDouble(msg, "fraction", f)) {
-                    state->kellyFraction = std::clamp(f, 0.0, 1.0);
+                    state->betting.kellyFraction = std::clamp(f, 0.0, 1.0);
                 }
                 double br;
                 if (jsonGetDouble(msg, "bankroll", br) && br >= 0.0) {
-                    state->bankroll = br;
+                    state->betting.bankroll = br;
+                }
+                double minB;
+                if (jsonGetDouble(msg, "minBet", minB) && minB >= 0.0) {
+                    state->betting.minBet = minB;
+                    if (state->betting.maxBet < minB) state->betting.maxBet = minB;
+                }
+                double maxB;
+                if (jsonGetDouble(msg, "maxBet", maxB) && maxB >= 0.0) {
+                    state->betting.maxBet = std::max(state->betting.minBet, maxB);
+                }
+                double pen;
+                if (jsonGetDouble(msg, "penetration", pen)) {
+                    state->betting.penetration = std::clamp(pen, 0.25, 0.90);
                 }
                 bool ra;
                 if (jsonGetBool(msg, "riskAverse", ra)) {

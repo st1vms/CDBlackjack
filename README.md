@@ -1,11 +1,12 @@
 # Blackjack CD Advantage Engine
 
 A real-time, **Composition-Dependent (CD)** blackjack strategy engine and web
-dashboard supporting both **Infinite Blackjack** (Evolution-style) and
-**Classic Live Blackjack** (Evolution / Sisal / ENHC). Type or click cards as
-they are dealt at the table and the engine computes exact combinatorial EVs,
-optimal play, Insurance/Even Money, pre-round shoe edge, side-bet +EV moments,
-and Kelly bet sizing.
+dashboard supporting **Evolution Infinite Blackjack**, **Classic Live Blackjack
+(Evolution / Sisal)**, **Land-Based 6D/8D Shoes**, and **Single/Double Deck**
+games. Type or click cards as they are dealt at the table and the engine
+computes exact combinatorial EVs & variances, optimal play & live deviations,
+Insurance/Even Money, pre-round shoe edge, Play-All Kelly bet sizing &
+profitability analysis, and side-bet `+EV` moments.
 
 Built in C++17 with a header-only HTTP/WebSocket server (`cpp-httplib`) and a
 vanilla-JS frontend — no external runtime dependencies.
@@ -15,41 +16,61 @@ vanilla-JS frontend — no external runtime dependencies.
 ## Features
 
 - **Exact Composition-Dependent (CD) Engine** — evaluates optimal play
-  (Hit / Stand / Double / Split / Surrender) and exact variance from the true
+  (`Hit / Stand / Double / Split / Surrender`) and exact variance from the true
   remaining shoe composition (`A..K`), including:
-  - Proper **American Peek** conditioning (dealer has no Blackjack when asking
-    player action vs `A`/`10`) vs **ENHC** (loses doubles/splits to dealer BJ).
+  - Exact **American Peek Bayesian hole-card conditioning** (conditioning both
+    dealer outcomes and player draw probabilities on the dealer not holding BJ)
+    vs **ENHC** (losing doubles/splits to dealer BJ).
   - Exact **Split** rules (`1..3` splits, no 3:2 BJ after split, split Aces
-    1-card rule / configurable Hit/RSA, DAS/NDAS).
-  - **Six-Card Charlie** support (auto-wins 1:1 on 6+ cards ≤ 21).
-  - **Risk-Averse (RA)** certainty-equivalent option vs pure EV-Max.
-- **Dual Table Modes (Presets)** — switchable before or during a session:
-  - **Classic (Evolution / Sisal)**: 8D, S17, DAS, 1 Split, American Peek, no 6-Card Charlie (Side Bets: Perfect Pairs + 21+3).
-  - **Infinite Blackjack**: 8D, S17, NDAS, 1 Split, 6-Card Charlie, American Peek (Side Bets: Any Pair + Bust It + Hot 3 + 21+3).
-- **Pre-Round Advantage & Kelly Bankroll Sizing**:
-  - Computes exact **pre-round shoe edge** and **hand variance** across all
-    initial hands (`550` combinations) to power **Wonging (`BET +EV` vs `WONG OUT / MIN`)**,
-    **Kelly bet sizing** in both `%` and currency (`€/$`), **N0**, and **SCORE**.
-  - **Insurance / Even Money** exact CD detector when dealer shows Ace (`P(10) > 1/3`).
-  - **Basic Strategy & Illustrious 18 / Fab 4** deviation banner highlighting
-    when exact CD play beats static Basic Strategy.
-- **Side Bets `+EV` Detector** (mode-aware):
-  - **Infinite Mode**: Any Pair (`25:1 / 8:1`), Bust It (`1:1..250:1`), Hot 3 (`100/20/4/2/1`), 21+3 (`100/40/30/10/5`).
-  - **Classic Mode**: Perfect Pairs (`25/12/6`), 21+3 (`100/40/30/10/5`).
-  - Highlights the best active side bet and recommends exact Kelly sizing whenever `EV > 0`.
-- **Two Input Workflows (shared live shoe)**:
-  - **Stream + Grid (Fast, Default)**: Type every dealt card into one stream with zero section switching and read your optimal move directly from the live **30×10 Composition-Dependent Strategy Grid** (Hard / Soft / Pairs vs `2..A`, highlighting live CD deviations `*`, Insurance vs Ace, and lockable dealer columns).
-  - **Exact Hand Mode**: Tracks your hand, splits (`Hand 1`, `Hand 2`, ...), and dealer up-card with **Auto-Flow** (`2 player cards → Dealer Up → My Hit`) and chronological undo (`U` / `Backspace`).
+    1-card / Hit / RSA, DAS/NDAS) with **exact shared-dealer split covariance**.
+  - **Six-Card Charlie** support (auto-wins 1:1 on 6+ cards ≤ 21, including
+    exact 6CC multi-card Basic Strategy).
+  - **Risk-Averse (RA)** certainty-equivalent plays and RA Insurance/Even Money
+    using your actual active Play-All bet fraction of bankroll.
+- **Four Table Presets** — switchable before or during a session:
+  - **Infinite (Evo 8D)**: 8D, S17, NDAS, 1 Split, 6-Card Charlie, Peek, 50% pen (Any Pair + Bust It w/ BJ push + Hot 3 + 21+3).
+  - **Classic (Evo/Sisal 8D)**: 8D, S17, DAS, 1 Split, Peek, 50% pen (Perfect Pairs + 21+3).
+  - **Land 6D (75% Pen)**: 6D, S17, DAS, 3 Splits, Late Surrender, Peek, 75% pen.
+  - **Double Deck (2D)**: 2D, H17, DAS, 3 Splits, Peek, 65% pen.
+- **Play-All Multi-Hand Kelly Sizing, 7-Seat Bar & Shoe Profitability Check**:
+  - Computes exact **pre-round shoe edge**, **single-hand variance**, and
+    **shared-dealer multi-hand covariance (`ρ`)** across all 550 initial hands
+    (including Insurance variance/covariance), clamping Play-All bets cleanly to
+    `[Min Bet, Max Bet]` per seat with exact Schlesinger `SCORE = 1,000,000 / N0`.
+  - **7-Seat Table Position Bar (`7 ← 1`)** in Classic / Land 6D / Double Deck
+    presets (left-click = Your Seat green, right-click = Other Player blue, click
+    again = neutral) drives exact **Multi-Hand Covariance Kelly** (`Cov ≈ 0.49`,
+    `ρ ≈ 0.37` — the exact 73% rule, `+46% EV/rd` on 2 seats / `+72% EV/rd` on
+    3 seats at equal RoR) and **Schlesinger table-crowding analysis**
+    (`cards/round`, `rounds/shoe`, `EV/shoe`, and optimal seat-spreading hints).
+  - Live **Play-All Kelly** telemetry shows expected `EV / 100 rounds`, `EV / shoe`,
+    `Risk of Ruin`, table pace (`cards/round`, `rounds/shoe`), and instantaneous
+    `Var / N0 / SCORE`.
+- **Complete Deviation Detection & Hit-Bust Zone Verification**:
+  - Computes exact rule-aware fresh-shoe Total-Dependent Basic Strategy for any
+    rule combination (`1–8D`, `S17/H17`, `DAS/NDAS`, `Peek/ENHC`, `LS`, `6CC`,
+    `6:5/3:2`) so live deviations have zero false positives.
+  - Highlights **Illustrious 18 (#1–#18)**, **Fab 4 (#1–#4)**, full **Hit-Bust
+    (`12–16` vs `2–A`)**, expanded Hard, Soft, Pair, Surrender, ENHC, 6-Card
+    Charlie, 3+ card fallback (`Rh → Rs`), and Risk-Averse deviations in both the
+    **Live Active Deviations** bar and the 30×10 **Live CD Strategy Grid**
+    (`Post-Deal` / `Pre-Deal` modes, with exact `Δ(S−H)` margin tooltips).
+- **Side Bets `+EV` Detector** (fast rank-only input with exact Bayesian suit probabilities):
+  - **Infinite Mode**: Any Pair (`25:1 / 8:1`, 95.90% RTP), Bust It (`1:1..250:1` with exact Player-BJ Push rule, 94.12% RTP), Hot 3 (`100/20/4/2/1`, 94.60% RTP), 21+3 (`100/40/30/10/5`, 96.30% RTP).
+  - **Classic / Land / 2D Modes**: Perfect Pairs (`25/12/6`, 95.90% RTP), 21+3 (96.30% RTP).
 
 ---
 
 ## Quick Start
 
 ```bash
-# 1. Run mathematical verification suite
+# 1. Run exhaustive mathematical & deviation verification suite
 ./build.sh test
 
-# 2. Build and start the server (http://localhost:8080)
+# 2. Run multi-threaded real-shoe profitability & empirical crossover simulator
+./build.sh sim
+
+# 3. Build and start the server (http://localhost:8080)
 ./build.sh run
 ```
 
@@ -58,6 +79,7 @@ vanilla-JS frontend — no external runtime dependencies.
 ```bash
 ./build.sh          # compile -> build/blackjack_cd
 ./build.sh test     # compile and run tests/test_engine.cpp
+./build.sh sim      # compile and run tests/sim_profitability.cpp
 ./build.sh cmake    # build with CMake + CTest
 ./build.sh run 9000 # build (if needed) and start on port 9000
 ./build.sh clean    # delete build/
@@ -80,8 +102,9 @@ vanilla-JS frontend — no external runtime dependencies.
 | `+` or `Space` | Advance to next input mode (`Shift` steps back) |
 | `F` | Toggle Auto-Flow (2 player cards → Dealer Up → My Hit) |
 | `Tab` / `←` / `→` | Switch split hands (or step modes when not split) |
-| `Backspace` | Undo last card of active mode |
+| `Backspace` | Undo last card (global in Stream, active mode in Exact Hand) |
 | `U` or `.` / `,` | Undo last card globally |
+| `Esc` | Clear pinned dealer column highlight in Strategy Grid |
 | `N` or `Enter` | End round (clears hands, keeps depleted shoe) |
 
 ---

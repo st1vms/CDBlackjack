@@ -3,8 +3,8 @@
 //
 // Computes exact Combinatorial Expected Value (EV) and Variance for every legal
 // move (Hit, Stand, Double, Split, Surrender) and Insurance given the exact
-// remaining deck composition, supporting both Classic (Evolution/Sisal) and
-// Infinite Blackjack rule variants.
+// remaining deck composition, supporting Evolution Infinite Blackjack, Classic
+// Live Blackjack (Evolution/Sisal), Land-Based 6D/8D, and 1D/2D variants.
 //
 // All EVs are expressed in units of the base bet (a 1:1 win = +1.0).
 
@@ -77,9 +77,31 @@ inline int hiLoTag(Rank r) {
 // Table presets & configurable rules
 // ---------------------------------------------------------------------------
 enum class TablePreset : int {
-    Infinite = 0,  // Evolution Infinite Blackjack (8D, S17, NDAS, 1 split, 6CC, Peek)
-    Classic = 1    // Classic Live Blackjack (Evolution/Sisal: 8D, S17, DAS, no 6CC)
+    Infinite = 0,    // Evolution Infinite Blackjack (8D, S17, NDAS, 1 split, 6CC, Peek)
+    Classic = 1,     // Classic Live Blackjack (Evolution/Sisal: 8D, S17, DAS, 1 split, Peek)
+    LandSixDeck = 2, // Land-Based 6D Shoe (6D, S17, DAS, 3 splits, LS, Peek)
+    DoubleDeck = 3   // Double Deck (2D, H17, DAS, 3 splits, Peek)
 };
+
+inline const char* presetName(TablePreset p) {
+    switch (p) {
+        case TablePreset::Infinite: return "infinite";
+        case TablePreset::Classic: return "classic";
+        case TablePreset::LandSixDeck: return "land6d";
+        case TablePreset::DoubleDeck: return "doubledeck";
+        default: return "infinite";
+    }
+}
+
+inline double defaultPenetrationForPreset(TablePreset p) {
+    switch (p) {
+        case TablePreset::Infinite: return 0.50;
+        case TablePreset::Classic: return 0.50;
+        case TablePreset::LandSixDeck: return 0.75;
+        case TablePreset::DoubleDeck: return 0.65;
+        default: return 0.50;
+    }
+}
 
 struct Rules {
     TablePreset preset = TablePreset::Infinite;
@@ -91,7 +113,7 @@ struct Rules {
     double blackjackPayout = 1.5;     // 1.5 (3:2) or 1.2 (6:5)
     bool sixCardCharlie = true;       // 6 cards <= 21 auto-wins 1:1
     int maxSplits = 1;                // 1 = 2 hands max, 3 = 4 hands max
-    bool hitSplitAces = false;        // Can hit/double split Aces?
+    bool hitSplitAces = false;        // Can hit (and double if DAS) split Aces?
     bool resplitAces = false;         // Can re-split Aces (RSA)?
 
     static Rules infinitePreset() {
@@ -125,6 +147,51 @@ struct Rules {
         r.resplitAces = false;
         return r;
     }
+
+    static Rules landSixDeckPreset() {
+        Rules r;
+        r.preset = TablePreset::LandSixDeck;
+        r.decks = 6;
+        r.dealerHitsSoft17 = false;
+        r.doubleAfterSplit = true;
+        r.europeanNoHoleCard = false;
+        r.lateSurrender = true;
+        r.blackjackPayout = 1.5;
+        r.sixCardCharlie = false;
+        r.maxSplits = 3;
+        r.hitSplitAces = false;
+        r.resplitAces = false;
+        return r;
+    }
+
+    static Rules doubleDeckPreset() {
+        Rules r;
+        r.preset = TablePreset::DoubleDeck;
+        r.decks = 2;
+        r.dealerHitsSoft17 = true;
+        r.doubleAfterSplit = true;
+        r.europeanNoHoleCard = false;
+        r.lateSurrender = false;
+        r.blackjackPayout = 1.5;
+        r.sixCardCharlie = false;
+        r.maxSplits = 3;
+        r.hitSplitAces = false;
+        r.resplitAces = false;
+        return r;
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Play-All Betting & Table Limit Configuration
+// ---------------------------------------------------------------------------
+struct BettingConfig {
+    double bankroll = 1000.0;
+    double kellyFraction = 0.25;  // Fractional Kelly (0..1)
+    double minBet = 5.0;          // Play-All table minimum bet (€/$)
+    double maxBet = 100.0;        // Table max bet / spread cap (€/$)
+    double penetration = 0.50;    // Shoe penetration fraction (0.25..0.90)
+    int playerSeats = 1;          // Simultaneous player (green) seats on seated tables (1..7)
+    int otherSeats = 0;           // Other players' (blue) seats on seated tables (0..6)
 };
 
 // ---------------------------------------------------------------------------
@@ -213,7 +280,7 @@ struct HandOptions {
     Rank splitOriginRank = R_NONE;
     int splitsUsed = 0;
     bool riskAverse = false;
-    double riskBetFraction = 0.01;  // typical active bet fraction for RA certainty equivalent
+    double riskBetFraction = 0.01;  // actual active bet / bankroll for RA certainty equivalent
 };
 
 // ---------------------------------------------------------------------------
@@ -226,15 +293,23 @@ struct EvResult {
     double split = -std::numeric_limits<double>::infinity();
     double surrender = -std::numeric_limits<double>::infinity();
 
+    // Exact variances per action (for diagnostics & verification)
+    double hitVar = 0.0;
+    double standVar = 0.0;
+    double dblVar = 0.0;
+    double splitVar = 0.0;
+    double surrenderVar = 0.0;
+
     Action best = Action::None;
     double bestEv = -std::numeric_limits<double>::infinity();
 
     Action evMaxBest = Action::None;
     double evMaxBestEv = -std::numeric_limits<double>::infinity();
 
-    // Comparison against Total-Dependent Basic Strategy
+    // Comparison against exact Fresh-Shoe Total-Dependent Basic Strategy
     Action basicStrategy = Action::None;
     bool isDeviation = false;
+    bool isRiskAverseDeviation = false;
     double deviationGain = 0.0;
     std::string deviationNote;
 
@@ -242,7 +317,8 @@ struct EvResult {
     bool insuranceAvailable = false;
     double insuranceEv = 0.0;       // EV per unit of insurance bet (pays 2:1, +EV when > 0)
     double dealerBjProb = 0.0;      // P(dealer hole is 10-value)
-    bool takeInsurance = false;
+    bool takeInsurance = false;     // Respects RA if riskAverse == true, else insuranceEv > 0
+    bool insuranceEvPositive = false;
     bool evenMoneyAvailable = false;
     bool takeEvenMoney = false;
 };
@@ -264,7 +340,7 @@ struct SideBetMetrics {
 struct SideBetResults {
     SideBetMetrics anyPair;          // Infinite BJ: 25:1 suited / 8:1 unsuited
     SideBetMetrics perfectPairs;     // Classic BJ: 25:1 / 12:1 / 6:1
-    SideBetMetrics bustIt;           // Infinite BJ: 3c 1:1, 4c 2:1, 5c 9:1, 6c 50:1, 7c 100:1, 8+ 250:1
+    SideBetMetrics bustIt;           // Infinite BJ: 3c 1:1..8+ 250:1 (+ Player BJ push!)
     SideBetMetrics hot3;             // Infinite BJ: 777 100:1, 21s 20:1, 21u 4:1, 20 2:1, 19 1:1
     SideBetMetrics twentyOnePlus3;   // Both: ST 100:1, SF 40:1, Trips 30:1, Str 10:1, Flush 5:1
 
@@ -281,17 +357,56 @@ struct SideBetResults {
 };
 
 // ---------------------------------------------------------------------------
-// Pre-round shoe advantage metrics (Kelly, Wonging, N0, SCORE)
+// Pre-round shoe advantage & Play-All bet sizing metrics
 // ---------------------------------------------------------------------------
 struct PreRoundMetrics {
-    double edge = 0.0;            // Exact pre-round CD shoe EV per unit bet
-    double variance = 1.30;       // Exact pre-round hand variance
+    double edge = 0.0;               // Exact pre-round CD shoe EV per unit bet
+    double variance = 1.30;          // Exact pre-round single-hand variance (with split cov & ins var)
     double stdDev = 1.14;
-    double kellyBetUnits = 0.0;   // Recommended fraction of bankroll
-    double n0 = 0.0;              // Hands needed to overcome 1 SD (inf if edge <= 0)
-    double score = 0.0;           // Schlesinger SCORE proxy = 100 * edge^2 / variance
-    bool wongIn = false;          // true if edge > 0
-    std::string betSignal;        // "BET +EV" or "WONG OUT / MIN"
+    double multiHandCov = 0.49;      // Exact shared-dealer Cov(X_1, X_2) between two seats (~0.48-0.49)
+    double multiHandCorr = 0.37;     // Exact shared-dealer correlation rho = Cov / Var (~0.37, 73% rule)
+    int activePlayerSeats = 1;       // Active player (green) seats used for sizing (1 in Infinite)
+    int activeOtherSeats = 0;        // Active other-player (blue) seats at table (0 in Infinite)
+    double kellyBetUnits = 0.0;      // Unclamped fractional Kelly fraction of bankroll PER SEAT
+    double recommendedBet = 0.0;     // Play-All clamped bet PER SEAT: minBet (-EV), clamp(kelly, min, max) (+EV)
+    double recommendedBetPerSeat = 0.0;  // Alias of recommendedBet (explicit per-seat bet)
+    double recommendedTotalBet = 0.0;    // Total wager across all active player seats (k * perSeat)
+    double recommendedUnits = 1.0;   // recommendedBetPerSeat / minBet
+    double betFraction = 0.0;        // recommendedTotalBet / bankroll
+    double marginalRiskFrac = 0.0;   // Marginal RA exposure per hand: (perSeat / B) * (1 + (k-1)*rho)
+    double spread = 20.0;            // maxBet / minBet
+    double n0 = 0.0;                 // Instantaneous N0 (rounds) = Var(round) / EV(round)^2
+    double score = 0.0;              // Instantaneous Schlesinger SCORE = 1,000,000 / N0
+    int suggestedSeats = 1;          // Optimal player seat count (1 on -EV; 2-3 on +EV when available)
+    double multiHandGainPct = 0.0;   // Equal-RoR EV boost from k seats: k / (1 + (k-1)*rho) - 1
+    std::string seatHint;            // Concise multi-hand / table-crowding tactical hint
+    bool wongIn = false;             // true iff edge > 0 (positive-EV shoe)
+    std::string betSignal;           // "BET +EV" or "MIN BET (-EV)" or "SHOE EMPTY"
+};
+
+// ---------------------------------------------------------------------------
+// Shoe-level Play-All Profitability Estimate (accounts for penetration, spread & crowding)
+// ---------------------------------------------------------------------------
+struct PlayAllProfile {
+    bool profitable = false;
+    double baseEdge = 0.0;           // Fresh-shoe base edge
+    double evPerHand = 0.0;          // Expected profit per table round across player's seats (€/$)
+    double evPer100Hands = 0.0;      // Expected profit per 100 rounds (€/$)
+    double evPerShoe = 0.0;          // Expected profit per full shoe (€/$)
+    double avgBet = 0.0;             // Average total Play-All bet per round (€/$)
+    double iba = 0.0;                // Initial Bet Advantage = evPerHand / avgBet
+    double sdPerHand = 0.0;          // Round SD in currency (€/$)
+    double shoeN0 = 0.0;             // Shoe-level N0 (rounds) = Var(round) / EV(round)^2
+    double shoeScore = 0.0;          // Shoe-level Schlesinger SCORE = 1,000,000 / shoeN0
+    double riskOfRuin = 1.0;         // Approximate infinite-horizon RoR (0..1)
+    double positiveCountFreq = 0.0;  // Fraction of rounds with shoe edge > 0
+    double cardsPerRound = 5.4;      // Expected cards consumed per round: 2.7 * (1 + totalSeats)
+    int roundsPerShoe = 0;           // Expected rounds dealt before cut card
+    double playerSharePct = 1.0;     // Share of shoe hands captured by player: k / (k + m)
+    double multiHandCorr = 0.37;     // Fresh-shoe shared-dealer correlation rho (~0.37)
+    int minProfitableSpread = 0;     // Minimum 1:N spread needed for EV > 0 (0 if > 200)
+    std::string verdict;             // "PROFITABLE", "MARGINAL", or "UNPROFITABLE"
+    std::string advice;              // Concrete recommendation (spread / penetration / bankroll / seats)
 };
 
 // ---------------------------------------------------------------------------
@@ -299,11 +414,15 @@ struct PreRoundMetrics {
 // ---------------------------------------------------------------------------
 struct GridCell {
     std::string code;          // "H", "S", "D", "Ds", "P", "Rh", "Rs", "Rp"
+    std::string basicCode;     // Corresponding fresh-shoe Basic Strategy code
     Action best = Action::None;
     double bestEv = 0.0;
-    bool isDeviation = false;  // differs from static Basic Strategy
+    double hitStandMargin = 0.0;  // evStand - evHit (>0 favors Stand, <0 favors Hit)
+    bool isDeviation = false;  // Differs from fresh-shoe Basic Strategy (primary or fallback or RA)
+    bool isRiskAverseDev = false;
     double evGain = 0.0;       // EV gained over Basic Strategy
     Action basic = Action::None;
+    std::string note;          // Named deviation label (I18, Fab 4, Soft, Pair, 6CC, RA...)
 };
 
 struct GridRow {
@@ -311,13 +430,25 @@ struct GridRow {
     std::array<GridCell, 10> cells{};  // Dealer 2..10, A
 };
 
+struct ActiveDeviation {
+    std::string hand;
+    std::string dealer;
+    std::string cdCode;
+    std::string basicCode;
+    double evGain = 0.0;
+    std::string note;
+    bool isRiskAverse = false;
+};
+
 struct StrategyGrid {
     std::vector<GridRow> hard;   // <=7, 8..17, 18+
     std::vector<GridRow> soft;   // A,2 .. A,9
     std::vector<GridRow> pairs;  // 2,2 .. A,A
+    std::vector<ActiveDeviation> activeDeviations;
     double insuranceEv = 0.0;    // live EV of Insurance vs Ace
     double dealerBjProb = 0.0;   // live P(10) in remaining shoe
     bool takeInsurance = false;
+    bool preDealMode = false;    // false = Post-Deal (Streamed), true = Pre-Deal (Next Hand)
     int deviationCount = 0;
 };
 
@@ -331,13 +462,16 @@ struct Telemetry {
     double decksRemaining = 0.0;
     std::array<int, R_COUNT> deck{};
     int totalRemaining = 0;
-    double tenDensity = 0.0;      // % of remaining cards worth 10 (fresh = 30.77%)
-    double aceDensity = 0.0;      // % of remaining cards that are Aces (fresh = 7.69%)
+    double penetrationPlayed = 0.0;  // % of shoe dealt so far (0..1)
+    double tenDensity = 0.0;         // % of remaining cards worth 10 (fresh = 30.77%)
+    double aceDensity = 0.0;         // % of remaining cards that are Aces (fresh = 7.69%)
 
     EvResult ev{};
     PreRoundMetrics preRound{};
+    PlayAllProfile playAll{};
     SideBetResults sideBets{};
 
+    BettingConfig betting{};
     double kellyFraction = 0.25;
     bool riskAverse = false;
     int handTotal = 0;
@@ -366,24 +500,38 @@ public:
     bool restoreCard(Rank r);
     bool undoCard();
 
-    // Evaluate optimal play for `playerHand` vs `dealerUp`.
+    // Evaluate optimal play for `playerHand` vs `dealerUp` (assumes playerHand & dealerUp
+    // have already been removed from the remaining shoe `deck_`).
     EvResult evaluate(const Hand& playerHand, Rank dealerUp, const HandOptions& opts = {}) const;
 
-    // Static Total-Dependent Basic Strategy for the active rules.
+    // Exact Fresh-Shoe Total-Dependent Basic Strategy for the active rules.
     Action basicStrategyAction(const Hand& playerHand, Rank dealerUp, const HandOptions& opts = {}) const;
 
-    // Exact pre-round shoe edge, variance, Kelly sizing, N0, SCORE (cached per shoe state).
+    // Exact Fresh-Shoe Basic Strategy 2-card grid code ("H","S","D","Ds","P","Rh","Rs","Rp").
+    std::string basicStrategyCode(const Hand& playerHand, Rank dealerUp, const HandOptions& opts = {}) const;
+
+    // Exact pre-round shoe edge, variance, Kelly & Play-All sizing, N0, SCORE (cached per shoe state).
     PreRoundMetrics preRoundMetrics(double kellyFraction) const;
+    PreRoundMetrics preRoundMetrics(const BettingConfig& betting) const;
+
+    // Analytical Play-All full-shoe profitability profile (cached per rules + betting config).
+    PlayAllProfile playAllProfile(const BettingConfig& betting) const;
 
     // Exact pre-round side-bet EVs and variances (cached per shoe state).
     SideBetResults sideBets(Rank dealerUp, double kellyFraction) const;
 
     // Live 30x10 Composition-Dependent Strategy Matrix for the current shoe.
-    StrategyGrid strategyGrid(bool riskAverse = false, double riskBetFraction = 0.01) const;
+    // When `preDeal` is false (default, Streamed/Post-Deal), evaluates on `deck_` as-is.
+    // When `preDeal` is true (Next-Hand preview), hypothetically removes each cell's hand & up-card.
+    StrategyGrid strategyGrid(bool riskAverse = false, double riskBetFraction = 0.01,
+                              bool preDeal = false) const;
 
     // Build full telemetry snapshot.
     Telemetry telemetry(const Hand& playerHand, Rank dealerUp,
                         double kellyFraction = 0.25,
+                        const HandOptions& opts = {}) const;
+    Telemetry telemetry(const Hand& playerHand, Rank dealerUp,
+                        const BettingConfig& betting,
                         const HandOptions& opts = {}) const;
 
     static double kellyFraction(double edge, double variance, double fraction);
@@ -395,20 +543,54 @@ public:
     double trueCount() const;
     int flooredTrueCount() const;
     double decksRemaining() const;
+    double penetrationPlayed() const;
 
     const Rules& rules() const { return rules_; }
     const DeckState& deck() const { return deck_; }
 
 private:
+    struct BasicStrategyTables {
+        // Indexed by [row][upIdx] where upIdx in 0..9 maps to 2,3,4,5,6,7,8,9,10,A
+        // Hard totals 4..21
+        std::array<std::array<Action, 10>, 22> hard2{};        // 2-card (D + LS)
+        std::array<std::array<Action, 10>, 22> hardNoSurr{};   // 2-card no LS (D only)
+        std::array<std::array<Action, 10>, 22> hardNoDbl{};    // 3+ cards / NDAS post-split
+        std::array<std::array<Action, 10>, 22> hard4c{};       // 4-card (for 6CC)
+        std::array<std::array<Action, 10>, 22> hard5c{};       // 5-card (for 6CC)
+        std::array<std::array<std::string, 10>, 22> hardCode{};
+
+        // Soft totals 12..21
+        std::array<std::array<Action, 10>, 22> soft2{};        // 2-card (D + LS)
+        std::array<std::array<Action, 10>, 22> softNoSurr{};   // 2-card no LS
+        std::array<std::array<Action, 10>, 22> softNoDbl{};    // 3+ cards / NDAS post-split
+        std::array<std::array<Action, 10>, 22> soft4c{};       // 4-card (for 6CC)
+        std::array<std::array<Action, 10>, 22> soft5c{};       // 5-card (for 6CC)
+        std::array<std::array<std::string, 10>, 22> softCode{};
+
+        // Pairs 1..10 (1 = Ace, 2..9 = pips, 10 = 10-val)
+        std::array<std::array<Action, 10>, 11> pairInitial{};  // Initial pair (Split + D + LS)
+        std::array<std::array<Action, 10>, 11> pairResplit{};  // Post-split pair (Split if allowed, DAS, no LS)
+        std::array<std::array<std::string, 10>, 11> pairCode{};
+    };
+
     Rules rules_;
     DeckState deck_;
     std::vector<Rank> cardHistory_;
     uint64_t stateVersion_ = 1;
+    uint64_t rulesVersion_ = 1;
+
+    // Cached exact Fresh-Shoe Total-Dependent Basic Strategy for rules_
+    mutable uint64_t cachedBsRulesVersion_ = 0;
+    mutable BasicStrategyTables bs_{};
+    mutable double freshShoeEdge_ = 0.0;
+    mutable double freshShoeVar_ = 1.30;
+    mutable double freshShoeCov_ = 0.49;
 
     // Cached pre-round & side-bet computations per stateVersion_
     mutable uint64_t cachedPreRoundVersion_ = 0;
     mutable double cachedPreRoundEv_ = 0.0;
     mutable double cachedPreRoundVar_ = 1.30;
+    mutable double cachedPreRoundCov_ = 0.49;
 
     mutable uint64_t cachedSideBetVersion_ = 0;
     mutable Rank cachedSideBetDealer_ = R_NONE;
@@ -416,8 +598,11 @@ private:
 
     mutable uint64_t cachedGridVersion_ = 0;
     mutable bool cachedGridRiskAverse_ = false;
+    mutable double cachedGridRiskFrac_ = -1.0;
+    mutable bool cachedGridPreDeal_ = false;
     mutable StrategyGrid cachedGrid_{};
 
+    void ensureBasicStrategy() const;
     void bumpVersion() { ++stateVersion_; }
 };
 

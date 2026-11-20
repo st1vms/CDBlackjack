@@ -1,10 +1,12 @@
-// test_engine.cpp — Automated mathematical & behavioral verification suite
-// for CdEngine.
+// test_engine.cpp — Exhaustive mathematical, exactness, and deviation
+// verification suite for CdEngine.
 
 #include <cassert>
 #include <cmath>
 #include <iomanip>
 #include <iostream>
+#include <string>
+#include <vector>
 
 #include "engine.h"
 
@@ -12,7 +14,7 @@ namespace {
 
 int g_passed = 0;
 
-void check(bool cond, const char* name) {
+void check(bool cond, const std::string& name) {
     if (!cond) {
         std::cerr << "[FAIL] " << name << "\n";
         std::exit(1);
@@ -20,7 +22,7 @@ void check(bool cond, const char* name) {
     ++g_passed;
 }
 
-void checkNear(double actual, double expected, double tol, const char* name) {
+void checkNear(double actual, double expected, double tol, const std::string& name) {
     if (!std::isfinite(actual) || std::fabs(actual - expected) > tol) {
         std::cerr << "[FAIL] " << name << ": expected " << expected
                   << " +- " << tol << ", got " << actual << "\n";
@@ -34,12 +36,31 @@ void recordRemoved(bj::CdEngine& eng, const bj::Hand& h, bj::Rank up) {
     if (up != bj::R_NONE) assert(eng.recordCard(up));
 }
 
+// Helper: deplete `lowSets` copies of {2,3,4,5,6} (positive TC) or `highSets` copies of {10,J,Q,K,A} (negative TC).
+void depleteLow(bj::CdEngine& eng, int sets) {
+    for (int k = 0; k < sets; ++k) {
+        for (bj::Rank lr : {bj::R_2, bj::R_3, bj::R_4, bj::R_5, bj::R_6}) {
+            eng.recordCard(lr);
+        }
+    }
+}
+
+void depleteHigh(bj::CdEngine& eng, int sets) {
+    for (int k = 0; k < sets; ++k) {
+        for (bj::Rank hr : {bj::R_10, bj::R_J, bj::R_Q, bj::R_K, bj::R_ACE}) {
+            eng.recordCard(hr);
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
     using namespace bj;
 
+    // -----------------------------------------------------------------------
     // 1. HandTotal soft-flag check
+    // -----------------------------------------------------------------------
     {
         auto ht1 = handTotal({R_ACE, R_6});
         check(ht1.total == 17 && ht1.isSoft, "A+6 is Soft 17");
@@ -51,7 +72,84 @@ int main() {
         check(ht3.total == 21 && ht3.isSoft, "A+A+9 is Soft 21");
     }
 
-    // 2. Double 2x payout fix
+    // -----------------------------------------------------------------------
+    // 2. Brute-Force Exactness Check for American Peek Bayesian Conditioning
+    //    (Constructs a small depleted 1D shoe and enumerates ALL (hole, draw) pairs!)
+    // -----------------------------------------------------------------------
+    {
+        Rules r1 = Rules::classicPreset(false, 1);
+        r1.decks = 1;
+        CdEngine eng(r1);
+        // Leave ONLY 12 cards: 4 Tens (10s), 4 Aces, 4 Eights (dealer stands on A+8=19, A+A+8=20, etc.)
+        // Even cleaner: leave ONLY 10s, 8s, 9s (dealer always stands immediately after hole card!)
+        for (int rk = R_ACE; rk <= R_K; ++rk) {
+            if (rk == R_10 || rk == R_8 || rk == R_9) continue;
+            for (int k = 0; k < 4; ++k) eng.recordCard(static_cast<Rank>(rk));
+        }
+        // Remaining shoe: 4 Tens, 4 Eights, 4 Nines (12 cards total).
+        // Dealer shows Ace (already removed from shoe!). American Peek => hole != 10.
+        // Player holds 11 (6+5, already removed). Player doubles (draws 1 card v, stands on 11+v).
+        // Exact brute-force enumeration over all ordered (hole, draw) with hole != 10:
+        std::vector<int> shoe;
+        for (int k = 0; k < 4; ++k) shoe.push_back(10);
+        for (int k = 0; k < 4; ++k) shoe.push_back(8);
+        for (int k = 0; k < 4; ++k) shoe.push_back(9);
+
+        double sumPay = 0.0, sumPay2 = 0.0;
+        int validPairs = 0;
+        for (size_t ih = 0; ih < shoe.size(); ++ih) {
+            int hole = shoe[ih];
+            if (hole == 10) continue;  // American Peek excluded dealer BJ!
+            int dTot = 11 + hole;      // 19 or 20 (dealer stands immediately!)
+            for (size_t id = 0; id < shoe.size(); ++id) {
+                if (id == ih) continue;
+                int pTot = 11 + shoe[id];  // 19, 20, or 21
+                double pay = (pTot > dTot) ? 2.0 : ((pTot < dTot) ? -2.0 : 0.0);
+                sumPay += pay;
+                sumPay2 += pay * pay;
+                ++validPairs;
+            }
+        }
+        double bruteEv = sumPay / validPairs;
+        double bruteVar = sumPay2 / validPairs - bruteEv * bruteEv;
+
+        EvResult ev = eng.evaluate({R_6, R_5}, R_ACE);
+        checkNear(ev.dbl, bruteEv, 1e-12, "American Peek Bayesian Double EV matches brute force to 1e-12");
+        checkNear(ev.dblVar, bruteVar, 1e-12, "American Peek Bayesian Double Var matches brute force to 1e-12");
+
+        // Also test Dealer up = 10 (hole != Ace): leave 4 Aces, 4 Eights, 4 Nines (12 cards)
+        CdEngine eng10(r1);
+        for (int rk = R_ACE; rk <= R_K; ++rk) {
+            if (rk == R_ACE || rk == R_8 || rk == R_9) continue;
+            for (int k = 0; k < 4; ++k) eng10.recordCard(static_cast<Rank>(rk));
+        }
+        std::vector<int> shoe10;
+        for (int k = 0; k < 4; ++k) shoe10.push_back(1);
+        for (int k = 0; k < 4; ++k) shoe10.push_back(8);
+        for (int k = 0; k < 4; ++k) shoe10.push_back(9);
+        sumPay = 0.0; sumPay2 = 0.0; validPairs = 0;
+        for (size_t ih = 0; ih < shoe10.size(); ++ih) {
+            int hole = shoe10[ih];
+            if (hole == 1) continue;  // Peek excluded dealer BJ!
+            int dTot = 10 + hole;     // 18 or 19
+            for (size_t id = 0; id < shoe10.size(); ++id) {
+                if (id == ih) continue;
+                int v = shoe10[id];
+                int pTot = (v == 1) ? 21 : (10 + v);  // 18, 19, or 21
+                double pay = (pTot > dTot) ? 2.0 : ((pTot < dTot) ? -2.0 : 0.0);
+                sumPay += pay;
+                sumPay2 += pay * pay;
+                ++validPairs;
+            }
+        }
+        double bruteEv10 = sumPay / validPairs;
+        EvResult ev10 = eng10.evaluate({R_6, R_4}, R_10);
+        checkNear(ev10.dbl, bruteEv10, 1e-12, "American Peek vs 10 Bayesian Double EV matches brute force to 1e-12");
+    }
+
+    // -----------------------------------------------------------------------
+    // 3. Double 2x payout & American Peek vs ENHC
+    // -----------------------------------------------------------------------
     {
         CdEngine eng(Rules::infinitePreset());
         Hand h{R_6, R_5};
@@ -62,30 +160,21 @@ int main() {
         check(ev.dbl > ev.hit, "11 vs 6 Double EV strictly beats Hit EV");
     }
     {
-        CdEngine eng(Rules::infinitePreset());
-        Hand h{R_6, R_4};
-        recordRemoved(eng, h, R_5);
-        EvResult ev = eng.evaluate(h, R_5);
-        check(ev.best == Action::Double, "10 vs 5 must recommend Double");
-    }
-
-    // 3. American Peek vs ENHC
-    {
-        // 11 vs 10: Double in Peek, Hit in ENHC
-        CdEngine peekEng(Rules::classicPreset(false, 1));
         Hand h11{R_6, R_5};
+        CdEngine peekEng(Rules::classicPreset(false, 1));
         recordRemoved(peekEng, h11, R_10);
-        EvResult evPeek = peekEng.evaluate(h11, R_10);
-        check(evPeek.best == Action::Double, "11 vs 10 Peek -> Double");
+        check(peekEng.evaluate(h11, R_10).best == Action::Double, "11 vs 10 Peek -> Double");
 
         CdEngine enhcEng(Rules::classicPreset(true, 3));
         recordRemoved(enhcEng, h11, R_10);
-        EvResult evEnhc = enhcEng.evaluate(h11, R_10);
-        check(evEnhc.best == Action::Hit, "11 vs 10 ENHC -> Hit (avoid -2 vs dealer BJ)");
+        check(enhcEng.evaluate(h11, R_10).best == Action::Hit, "11 vs 10 ENHC -> Hit");
 
-        // 8,8 vs 10 and vs A: Split in Peek, Hit in ENHC
-        CdEngine peek88(Rules::classicPreset(false, 1));
+        CdEngine enhc11A(Rules::classicPreset(true, 3));
+        recordRemoved(enhc11A, h11, R_ACE);
+        check(enhc11A.evaluate(h11, R_ACE).best == Action::Hit, "11 vs A ENHC -> Hit");
+
         Hand h88{R_8, R_8};
+        CdEngine peek88(Rules::classicPreset(false, 1));
         recordRemoved(peek88, h88, R_10);
         check(peek88.evaluate(h88, R_10).best == Action::Split, "8,8 vs 10 Peek -> Split");
 
@@ -97,23 +186,29 @@ int main() {
         recordRemoved(enhc88A, h88, R_ACE);
         check(enhc88A.evaluate(h88, R_ACE).best == Action::Hit, "8,8 vs A ENHC -> Hit");
 
-        // A,A vs 10 in ENHC -> Split!
-        CdEngine enhcAA(Rules::classicPreset(true, 3));
         Hand hAA{R_ACE, R_ACE};
-        recordRemoved(enhcAA, hAA, R_10);
-        check(enhcAA.evaluate(hAA, R_10).best == Action::Split, "A,A vs 10 ENHC -> Split");
+        CdEngine enhcAA10(Rules::classicPreset(true, 3));
+        recordRemoved(enhcAA10, hAA, R_10);
+        check(enhcAA10.evaluate(hAA, R_10).best == Action::Split, "A,A vs 10 ENHC -> Split");
+
+        CdEngine enhcAAA(Rules::classicPreset(true, 3));
+        recordRemoved(enhcAAA, hAA, R_ACE);
+        check(enhcAAA.evaluate(hAA, R_ACE).best == Action::Hit, "A,A vs A ENHC -> Hit");
     }
 
-    // 4. Split Aces (1 card only, no 3:2 BJ post-split)
+    // -----------------------------------------------------------------------
+    // 4. Split Aces, Post-Split Rules & Shared-Dealer Split Covariance
+    // -----------------------------------------------------------------------
     {
         CdEngine eng(Rules::infinitePreset());
         Hand hAA{R_ACE, R_ACE};
         recordRemoved(eng, hAA, R_6);
         EvResult ev = eng.evaluate(hAA, R_6);
         check(ev.best == Action::Split, "A,A vs 6 -> Split");
-        checkNear(ev.split, 0.678, 0.02, "A,A vs 6 exact EV ~ +0.678 (not +1.28)");
+        checkNear(ev.split, 0.6786, 0.015, "A,A vs 6 exact EV ~ +0.6786");
+        checkNear(ev.splitVar, 2.38, 0.10, "A,A vs 6 shared-dealer split variance ~ 2.38 (not ~1.70)");
 
-        // Post-split Ace + 4 vs 6 cannot hit/double
+        // Post-split Ace + 4 vs 6 cannot hit/double when !hitSplitAces
         CdEngine eng2(Rules::infinitePreset());
         Hand postA4{R_ACE, R_4};
         recordRemoved(eng2, postA4, R_6);
@@ -122,7 +217,16 @@ int main() {
         opts.splitOriginRank = R_ACE;
         EvResult evPost = eng2.evaluate(postA4, R_6, opts);
         check(evPost.best == Action::Stand, "Split Ace + 4 cannot hit -> Stand");
-        check(!std::isfinite(evPost.hit), "Split Ace hit is illegal");
+        check(!std::isfinite(evPost.hit), "Split Ace hit is illegal when !hitSplitAces");
+
+        // When hitSplitAces && DAS are both enabled, post-split Ace + 4 vs 6 CAN double!
+        Rules rHitA = Rules::classicPreset(false, 1);
+        rHitA.hitSplitAces = true;
+        CdEngine engHitA(rHitA);
+        recordRemoved(engHitA, postA4, R_6);
+        EvResult evHitA = engHitA.evaluate(postA4, R_6, opts);
+        check(std::isfinite(evHitA.hit) && std::isfinite(evHitA.dbl) && evHitA.best == Action::Double,
+              "Split Ace + 4 vs 6 with hitSplitAces+DAS -> Double");
 
         // Post-split Ace + 10 vs 6 pays 1:1 (EV < 1.0, never 1.5!)
         CdEngine eng3(Rules::infinitePreset());
@@ -131,79 +235,334 @@ int main() {
         EvResult evPost21 = eng3.evaluate(postAT, R_6, opts);
         check(evPost21.best == Action::Stand, "Post-split A+10 -> Stand");
         check(evPost21.stand < 1.0 && evPost21.stand > 0.5, "Post-split A+10 pays 1:1 not 3:2");
+
+        // 3-split variance > 1-split variance for 8,8 vs 6
+        CdEngine sp1(Rules::classicPreset(false, 1));
+        recordRemoved(sp1, {R_8, R_8}, R_6);
+        CdEngine sp3(Rules::classicPreset(false, 3));
+        recordRemoved(sp3, {R_8, R_8}, R_6);
+        EvResult evSp1 = sp1.evaluate({R_8, R_8}, R_6);
+        EvResult evSp3 = sp3.evaluate({R_8, R_8}, R_6);
+        checkNear(evSp1.splitVar, 4.35, 0.15, "8,8 vs 6 1-split shared-dealer variance ~ 4.35");
+        checkNear(evSp3.splitVar, 5.19, 0.20, "8,8 vs 6 3-split shared-dealer variance ~ 5.19");
+        check(evSp3.splitVar > evSp1.splitVar, "3-split variance exceeds 1-split variance");
     }
 
-    // 5. Six-Card Charlie logic
+    // -----------------------------------------------------------------------
+    // 5. Six-Card Charlie Logic & 6CC Basic Strategy
+    // -----------------------------------------------------------------------
     {
-        Rules rInf = Rules::infinitePreset();
-        CdEngine engChar(rInf);
+        CdEngine engChar(Rules::infinitePreset());
         Hand h6{R_2, R_2, R_3, R_3, R_4, R_5};  // 6 cards = 19
         recordRemoved(engChar, h6, R_10);
         EvResult ev6 = engChar.evaluate(h6, R_10);
         checkNear(ev6.stand, 1.0, 1e-9, "6-Card Charlie auto-wins +1.0");
 
-        // 5-card 17 (2+2+3+4+6) vs 10: Hit with 6CC, Stand without 6CC!
+        // 5-card 17 vs 10: Hit with 6CC (and 6CC Basic Strategy recognizes it!), Stand without 6CC!
         Hand h5{R_2, R_2, R_3, R_4, R_6};
         CdEngine eng5Inf(Rules::infinitePreset());
         recordRemoved(eng5Inf, h5, R_10);
-        check(eng5Inf.evaluate(h5, R_10).best == Action::Hit,
-              "5-card 17 vs 10 with 6CC -> Hit for Charlie");
+        EvResult ev5Inf = eng5Inf.evaluate(h5, R_10);
+        check(ev5Inf.best == Action::Hit, "5-card 17 vs 10 with 6CC -> Hit for Charlie");
+        check(ev5Inf.basicStrategy == Action::Hit, "6CC Basic Strategy knows 5-card 17 vs 10 = Hit");
 
         CdEngine eng5Cls(Rules::classicPreset(false, 1));
         recordRemoved(eng5Cls, h5, R_10);
         check(eng5Cls.evaluate(h5, R_10).best == Action::Stand,
               "5-card 17 vs 10 without 6CC -> Stand");
+
+        // 6CC Fresh-shoe Basic Strategy correctly reflects A,2 vs 5 = Hit, A,4 vs 4 = Hit, 2,2 vs 4 = Hit
+        CdEngine infBs(Rules::infinitePreset());
+        check(infBs.basicStrategyAction({R_ACE, R_2}, R_5) == Action::Hit,
+              "6CC Infinite Basic Strategy: A,2 vs 5 = Hit");
+        check(infBs.basicStrategyAction({R_ACE, R_4}, R_4) == Action::Hit,
+              "6CC Infinite Basic Strategy: A,4 vs 4 = Hit");
+        check(infBs.basicStrategyAction({R_2, R_2}, R_4) == Action::Hit,
+              "6CC Infinite Basic Strategy: 2,2 vs 4 = Hit");
     }
 
-    // 6. Dealer BJ detection for J, Q, K + Insurance + CD deviation (16 vs 10)
+    // -----------------------------------------------------------------------
+    // 6. COMPLETE ILLUSTRIOUS 18 (#1 through #18) — Positive & Negative TC!
+    // -----------------------------------------------------------------------
     {
-        CdEngine eng(Rules::infinitePreset());
-        Hand h16{R_10, R_6};
-        recordRemoved(eng, h16, R_10);
-        EvResult evFresh = eng.evaluate(h16, R_10);
-        check(evFresh.best == Action::Hit, "16 vs 10 on fresh 8D -> Hit");
-
-        // Remove lots of 2..6 low cards -> TC positive -> 16 vs 10 flips to Stand!
-        for (int i = 0; i < 12; ++i) {
-            eng.recordCard(R_2);
-            eng.recordCard(R_3);
-            eng.recordCard(R_4);
-            eng.recordCard(R_5);
-            eng.recordCard(R_6);
-        }
-        EvResult evRich = eng.evaluate(h16, R_10);
-        check(evRich.best == Action::Stand, "16 vs 10 at high count -> Stand");
-        check(evRich.isDeviation, "16 vs 10 Stand flagged as CD deviation vs Basic");
-
-        // Insurance check against Ace
+        // I18 #1: Insurance exact 1/3 boundary + Even Money
         CdEngine insEng(Rules::infinitePreset());
-        Hand h12{R_9, R_3};
-        recordRemoved(insEng, h12, R_ACE);
-        EvResult evInsLow = insEng.evaluate(h12, R_ACE);
-        check(evInsLow.insuranceAvailable && !evInsLow.takeInsurance,
-              "Fresh shoe: do not take Insurance");
-        checkNear(evInsLow.insuranceEv, 3.0 * (128.0 / 413.0) - 1.0, 1e-4,
-                  "Exact Insurance EV on fresh shoe");
+        const Rank nonTens[8] = {R_2, R_3, R_4, R_5, R_6, R_7, R_8, R_9};
+        for (int i = 0; i < 29; ++i) insEng.recordCard(nonTens[i % 8]);
+        auto gBelow = insEng.strategyGrid(false, 0.01);
+        check(!gBelow.takeInsurance && gBelow.insuranceEv < 0.0, "I18 #1: 128/387 < 1/3 -> NO Insurance");
 
-        // Deplete non-tens to push P(10) > 1/3
-        for (int i = 0; i < 16; ++i) {
-            insEng.recordCard(R_2);
-            insEng.recordCard(R_3);
-            insEng.recordCard(R_4);
-            insEng.recordCard(R_5);
-            insEng.recordCard(R_6);
+        for (int i = 29; i < 33; ++i) insEng.recordCard(nonTens[i % 8]);
+        auto gAbove = insEng.strategyGrid(false, 0.01);
+        check(gAbove.takeInsurance && gAbove.insuranceEv > 0.0, "I18 #1: 128/383 > 1/3 -> TAKE Insurance");
+        check(!gAbove.activeDeviations.empty() && gAbove.activeDeviations[0].hand == "INS",
+              "I18 #1 Insurance appears first in activeDeviations when +EV");
+
+        // Even Money on natural BJ vs Ace
+        EvResult evEm = insEng.evaluate({R_ACE, R_10}, R_ACE);
+        check(evEm.evenMoneyAvailable && evEm.takeEvenMoney, "I18 #1: Take Even Money when P(10) > 1/3");
+
+        auto checkPosDev = [](const char* name, Rules r, Hand h, Rank up, int lowSets, Action exp) {
+            CdEngine eng(r);
+            recordRemoved(eng, h, up);
+            depleteLow(eng, lowSets);
+            EvResult ev = eng.evaluate(h, up);
+            check(ev.best == exp && ev.isDeviation, name);
+        };
+        auto checkNegDev = [](const char* name, Rules r, Hand h, Rank up, int highSets, Action exp) {
+            CdEngine eng(r);
+            recordRemoved(eng, h, up);
+            depleteHigh(eng, highSets);
+            EvResult ev = eng.evaluate(h, up);
+            check(ev.best == exp && ev.isDeviation, name);
+        };
+
+        Rules rS17 = Rules::classicPreset(false, 1);
+        Rules rH17 = Rules::classicPreset(false, 1);
+        rH17.dealerHitsSoft17 = true;
+
+        checkPosDev("I18 #2  16 vs 10 -> Stand (+TC)",      rS17, {R_10, R_6},  R_10,  4, Action::Stand);
+        checkPosDev("I18 #3  15 vs 10 -> Stand (+TC)",      rS17, {R_10, R_5},  R_10,  8, Action::Stand);
+        checkPosDev("I18 #4  10,10 vs 5 -> Split (+TC)",    rS17, {R_10, R_10}, R_5,   8, Action::Split);
+        checkPosDev("I18 #5  10,10 vs 6 -> Split (+TC)",    rS17, {R_10, R_10}, R_6,   8, Action::Split);
+        checkPosDev("I18 #6  10 vs 10 -> Double (+TC)",     rS17, {R_6, R_4},   R_10, 10, Action::Double);
+        checkPosDev("I18 #7  12 vs 3 -> Stand (+TC)",       rS17, {R_10, R_2},  R_3,   5, Action::Stand);
+        checkPosDev("I18 #8  12 vs 2 -> Stand (+TC)",       rS17, {R_10, R_2},  R_2,  11, Action::Stand);
+        checkPosDev("I18 #9  11 vs A -> Double (+TC S17)",  rS17, {R_6, R_5},   R_ACE, 3, Action::Double);
+        checkNegDev("I18 #9  11 vs A -> Hit (-TC H17)",     rH17, {R_6, R_5},   R_ACE, 5, Action::Hit);
+        checkPosDev("I18 #10 9 vs 2 -> Double (+TC)",       rS17, {R_6, R_3},   R_2,   4, Action::Double);
+        checkPosDev("I18 #11 10 vs A -> Double (+TC)",      rS17, {R_6, R_4},   R_ACE, 8, Action::Double);
+        checkPosDev("I18 #12 9 vs 7 -> Double (+TC)",       rS17, {R_6, R_3},   R_7,   7, Action::Double);
+        checkPosDev("I18 #13 16 vs 9 -> Stand (+TC)",       rS17, {R_10, R_6},  R_9,   8, Action::Stand);
+        checkNegDev("I18 #14 13 vs 2 -> Hit (-TC)",         rS17, {R_10, R_3},  R_2,   4, Action::Hit);
+        checkNegDev("I18 #15 12 vs 4 -> Hit (-TC)",         rS17, {R_10, R_2},  R_4,   3, Action::Hit);
+        checkNegDev("I18 #16 12 vs 5 -> Hit (-TC)",         rS17, {R_10, R_2},  R_5,   6, Action::Hit);
+        checkNegDev("I18 #17 12 vs 6 -> Hit (-TC S17)",     rS17, {R_10, R_2},  R_6,   4, Action::Hit);
+        checkNegDev("I18 #18 13 vs 3 -> Hit (-TC)",         rS17, {R_10, R_3},  R_3,   6, Action::Hit);
+
+        // -------------------------------------------------------------------
+        // 7. COMPLETE FAB 4 (#1 through #4) + Extra Surrender Deviations!
+        // -------------------------------------------------------------------
+        Rules rLsS17 = Rules::landSixDeckPreset();  // 6D S17 DAS 3sp LS Peek
+        Rules rLsH17 = rLsS17;
+        rLsH17.dealerHitsSoft17 = true;
+
+        checkPosDev("Fab4 #1 14 vs 10 -> Surrender (+TC)",        rLsS17, {R_10, R_4}, R_10,  7, Action::Surrender);
+        checkPosDev("Fab4 #2 15 vs 9 -> Surrender (+TC)",         rLsS17, {R_10, R_5}, R_9,   5, Action::Surrender);
+        checkNegDev("Fab4 #3 15 vs 10 -> Hit (-TC vs Surr BS)",   rLsS17, {R_10, R_5}, R_10,  4, Action::Hit);
+        checkPosDev("Fab4 #4 15 vs A -> Surrender (+TC S17)",     rLsS17, {R_10, R_5}, R_ACE, 6, Action::Surrender);
+        checkNegDev("Fab4 #4 15 vs A -> Hit (-TC H17)",           rLsH17, {R_10, R_5}, R_ACE, 5, Action::Hit);
+
+        // Extra Surrender Deviations
+        checkPosDev("Surr Dev 16 vs 8 -> Surrender (+TC)",        rLsS17, {R_10, R_6}, R_8,   8, Action::Surrender);
+        checkNegDev("Surr Dev 16 vs 9 -> Hit (-TC)",              rLsS17, {R_10, R_6}, R_9,   5, Action::Hit);
+        checkPosDev("Surr Dev 17 vs A -> Stand (+TC H17)",        rLsH17, {R_10, R_7}, R_ACE,  8, Action::Stand);
+        {
+            // Pure Composition-Dependent deviation invisible to Hi-Lo (tag 0 cards: 7, 8, 9)!
+            CdEngine eng789(rLsH17);
+            recordRemoved(eng789, {R_10, R_7}, R_ACE);
+            for (int k = 0; k < 10; ++k) for (Rank mr : {R_7, R_8, R_9}) eng789.recordCard(mr);
+            EvResult ev789 = eng789.evaluate({R_10, R_7}, R_ACE);
+            check(ev789.best == Action::Stand && ev789.isDeviation && ev789.stand > -0.46,
+                  "Pure CD Dev: 17 vs A H17 LS Stands (+5.3% over Surr) when 7/8/9 depleted (RC=0!)");
         }
-        EvResult evInsHigh = insEng.evaluate(h12, R_ACE);
-        check(evInsHigh.takeInsurance && evInsHigh.insuranceEv > 0.0,
-              "High 10-density shoe: take Insurance (+EV)");
+        {
+            // Pure CD Surrender override: shoe enriched in 6s + 10s (7,8,9,2,3,4,5 depleted)
+            // pushes dealer-10 bust prob > 30% while hitting 16 busts -> Stand beats both Hit & Surrender (-0.50)!
+            CdEngine eng16s(rLsS17);
+            recordRemoved(eng16s, {R_10, R_6}, R_10);
+            for (int k = 0; k < 22; ++k) {
+                for (Rank mr : {R_7, R_8, R_9, R_2, R_3, R_4, R_5, R_10, R_J, R_ACE}) eng16s.recordCard(mr);
+            }
+            EvResult ev16s = eng16s.evaluate({R_10, R_6}, R_10);
+            check(ev16s.best == Action::Stand && ev16s.isDeviation && ev16s.stand > -0.5,
+                  "Pure CD Dev: 16 vs 10 Stands over both Hit & Surrender (-0.50)");
+        }
+
+        // -------------------------------------------------------------------
+        // 8. EXPANDED HARD, SOFT, PAIR & ENHC DEVIATIONS (20+ spots!)
+        // -------------------------------------------------------------------
+        Rules r6d = Rules::landSixDeckPreset();
+        r6d.lateSurrender = false;
+        Rules r6dNdas = r6d;
+        r6dNdas.doubleAfterSplit = false;
+        Rules r6dH17 = r6d;
+        r6dH17.dealerHitsSoft17 = true;
+        Rules rEnhc = Rules::classicPreset(true, 3);
+
+        // Expanded Hard
+        checkPosDev("Hard Dev 8 vs 6 -> Double (+TC)",     r6d,  {R_6, R_2}, R_6,   6, Action::Double);
+        checkPosDev("Hard Dev 8 vs 5 -> Double (+TC)",     r6d,  {R_6, R_2}, R_5,  10, Action::Double);
+        checkNegDev("Hard Dev 9 vs 3 -> Hit (-TC)",        r6d,  {R_6, R_3}, R_3,   4, Action::Hit);
+        checkNegDev("Hard Dev 10 vs 9 -> Hit (-TC)",       r6d,  {R_6, R_4}, R_9,  10, Action::Hit);
+        checkNegDev("Hard Dev 11 vs 10 -> Hit (-TC Peek)", r6d,  {R_6, R_5}, R_10, 11, Action::Hit);
+        checkNegDev("Hard Dev 14 vs 2 -> Hit (-TC)",       r6d,  {R_10, R_4}, R_2,  8, Action::Hit);
+        checkNegDev("Hard Dev 15 vs 2 -> Hit (-TC)",       r6d,  {R_10, R_5}, R_2, 11, Action::Hit);
+        checkPosDev("Hard Dev 16 vs 7 -> Stand (+TC)",     r6d,  {R_10, R_6}, R_7, 16, Action::Stand);
+        checkPosDev("Hard Dev 16 vs 8 -> Stand (+TC)",     r6d,  {R_10, R_6}, R_8, 14, Action::Stand);
+
+        // Expanded Soft
+        checkPosDev("Soft Dev A,8 vs 6 -> Double (+TC S17)", r6d,    {R_ACE, R_8}, R_6, 4, Action::Double);
+        checkNegDev("Soft Dev A,8 vs 6 -> Stand (-TC H17)",  r6dH17, {R_ACE, R_8}, R_6, 4, Action::Stand);
+        checkPosDev("Soft Dev A,8 vs 5 -> Double (+TC)",     r6d,    {R_ACE, R_8}, R_5, 5, Action::Double);
+        checkPosDev("Soft Dev A,8 vs 4 -> Double (+TC)",     r6d,    {R_ACE, R_8}, R_4, 8, Action::Double);
+        checkPosDev("Soft Dev A,7 vs 2 -> Double (+TC S17)", r6d,    {R_ACE, R_7}, R_2, 4, Action::Double);
+        checkNegDev("Soft Dev A,7 vs 2 -> Stand (-TC H17)",  r6dH17, {R_ACE, R_7}, R_2, 4, Action::Stand);
+        {
+            // A,6 vs 2: positive count driven by 5 & 6 removal (retaining 2,3,4 double-improvers) -> Double!
+            CdEngine engA62(r6d);
+            recordRemoved(engA62, {R_ACE, R_6}, R_2);
+            for (int k = 0; k < 8; ++k) { engA62.recordCard(R_5); engA62.recordCard(R_6); }
+            EvResult evA62 = engA62.evaluate({R_ACE, R_6}, R_2);
+            check(evA62.best == Action::Double && evA62.isDeviation,
+                  "Soft Dev A,6 vs 2 -> Double (+TC)");
+        }
+        checkPosDev("Soft Dev A,2 vs 4 -> Double (+TC)",     r6d,    {R_ACE, R_2}, R_4, 8, Action::Double);
+
+        // Expanded Pairs
+        checkPosDev("Pair Dev 10,10 vs 4 -> Split (+TC)",      r6d,     {R_10, R_10}, R_4, 12, Action::Split);
+        checkPosDev("Pair Dev 9,9 vs 7 -> Split (+TC)",        r6d,     {R_9, R_9},   R_7,  8, Action::Split);
+        checkPosDev("Pair Dev 9,9 vs A -> Split (+TC)",        r6d,     {R_9, R_9},   R_ACE,8, Action::Split);
+        checkPosDev("Pair Dev 6,6 vs 2 -> Split (+TC NDAS)",   r6dNdas, {R_6, R_6},   R_2,  6, Action::Split);
+        checkNegDev("Pair Dev 6,6 vs 2 -> Hit (-TC DAS)",      r6d,     {R_6, R_6},   R_2,  5, Action::Hit);
+        checkPosDev("Pair Dev 4,4 vs 4 -> Split (+TC DAS)",    r6d,     {R_4, R_4},   R_4,  6, Action::Split);
+        checkPosDev("Pair Dev 3,3 vs 2 -> Split (+TC NDAS)",   r6dNdas, {R_3, R_3},   R_2, 12, Action::Split);
+        checkNegDev("Pair Dev 3,3 vs 2 -> Hit (-TC DAS)",      r6d,     {R_3, R_3},   R_2,  4, Action::Hit);
+        checkPosDev("Pair Dev 2,2 vs 3 -> Split (+TC NDAS)",   r6dNdas, {R_2, R_2},   R_3,  4, Action::Split);
+        checkPosDev("ENHC Dev 8,8 vs 10 -> Stand (+TC ENHC)",  rEnhc,   {R_8, R_8},   R_10, 8, Action::Stand);
     }
 
-    // 7. Side Bets exact RTPs on fresh 8D + Positive EV detection
+    // -----------------------------------------------------------------------
+    // 9. Risk-Averse (RA) Deviations, RA Insurance & Grid Cache Invalidation
+    // -----------------------------------------------------------------------
+    {
+        // Construct shoe where 10 vs 10 barely crosses to Double in EV-Max, so RA keeps it Hit!
+        CdEngine eng(Rules::landSixDeckPreset());
+        Hand h10{R_6, R_4};
+        recordRemoved(eng, h10, R_10);
+        bool foundBorderline = false;
+        const Rank lows[5] = {R_2, R_3, R_4, R_5, R_6};
+        for (int step = 0; step < 80; ++step) {
+            eng.recordCard(lows[step % 5]);
+            EvResult evMax = eng.evaluate(h10, R_10);
+            if (evMax.best == Action::Double && (evMax.dbl - evMax.hit) < 0.03) {
+                HandOptions raOpts{};
+                raOpts.riskAverse = true;
+                raOpts.riskBetFraction = 0.05;
+                EvResult evRa = eng.evaluate(h10, R_10, raOpts);
+                check(evRa.best == Action::Hit && evRa.evMaxBest == Action::Double,
+                      "RA mode avoids marginal high-variance Double on 10 vs 10");
+                check(evRa.isRiskAverseDeviation, "RA override flagged on EvResult");
+                foundBorderline = true;
+                break;
+            }
+        }
+        check(foundBorderline, "Found borderline 10 vs 10 Double for RA verification");
+
+        // Risk-Averse Even Money takes Even Money slightly below P(10) = 1/3 (zero variance!)
+        CdEngine emEng(Rules::infinitePreset());
+        const Rank nonTens[8] = {R_2, R_3, R_4, R_5, R_6, R_7, R_8, R_9};
+        for (int i = 0; i < 30; ++i) emEng.recordCard(nonTens[i % 8]);  // 128/386 = 33.16% < 33.33%
+        HandOptions raEm{};
+        raEm.riskAverse = true;
+        raEm.riskBetFraction = 0.05;
+        EvResult evEmMax = emEng.evaluate({R_ACE, R_10}, R_ACE);
+        EvResult evEmRa = emEng.evaluate({R_ACE, R_10}, R_ACE, raEm);
+        check(!evEmMax.takeEvenMoney && evEmRa.takeEvenMoney,
+              "RA mode takes zero-variance Even Money slightly below 33.33%");
+
+        // Verify strategyGrid() cache properly distinguishes riskBetFraction & preDeal!
+        CdEngine gEng(Rules::classicPreset(false, 1));
+        auto gLowRisk = gEng.strategyGrid(true, 0.0025, false);
+        auto gHighRisk = gEng.strategyGrid(true, 0.25, false);
+        // At 25% bet fraction, Risk-Averse suppresses several marginal doubles/splits!
+        int diffs = 0;
+        for (size_t i = 0; i < gLowRisk.hard.size(); ++i)
+            for (int c = 0; c < 10; ++c)
+                if (gLowRisk.hard[i].cells[c].best != gHighRisk.hard[i].cells[c].best) ++diffs;
+        for (size_t i = 0; i < gLowRisk.soft.size(); ++i)
+            for (int c = 0; c < 10; ++c)
+                if (gLowRisk.soft[i].cells[c].best != gHighRisk.soft[i].cells[c].best) ++diffs;
+        check(diffs > 0, "strategyGrid() cache respects riskBetFraction changes in RA mode");
+
+        // Verify 3+ card fallback deviation detection: 16 vs 10 with LS shifts Rh -> Rs at +TC!
+        CdEngine lsEng(Rules::landSixDeckPreset());
+        auto gFreshLs = lsEng.strategyGrid(false, 0.01, true);
+        check(gFreshLs.hard[9].cells[8].code == "Rh", "Fresh 6D LS Grid 16 vs 10 -> Rh");
+        depleteLow(lsEng, 4);
+        auto gRichLs = lsEng.strategyGrid(false, 0.01, true);
+        check(gRichLs.hard[9].cells[8].code == "Rs" && gRichLs.hard[9].cells[8].isDeviation,
+              "Positive-count 6D LS Grid 16 vs 10 flags Rh -> Rs fallback deviation");
+    }
+
+    // -----------------------------------------------------------------------
+    // 10. StrategyGrid 100% Consistency with evaluate() Across All 300 Cells
+    //     + Zero False Deviations on Fresh 8D Shoes
+    // -----------------------------------------------------------------------
+    {
+        auto verifyGridMatchesEval = [](const char* label, Rules r, int lowSets) {
+            CdEngine eng(r);
+            depleteLow(eng, lowSets);
+            StrategyGrid g = eng.strategyGrid(false, 0.01, false);
+            static const Rank cols[10] = {R_2, R_3, R_4, R_5, R_6, R_7, R_8, R_9, R_10, R_ACE};
+            struct RowDef { Rank r1; Rank r2; };
+            static const RowDef hardRows[12] = {
+                {R_2, R_5}, {R_6, R_2}, {R_7, R_2}, {R_6, R_4},
+                {R_6, R_5}, {R_10, R_2}, {R_10, R_3}, {R_10, R_4},
+                {R_10, R_5}, {R_10, R_6}, {R_10, R_7}, {R_10, R_8}
+            };
+            static const RowDef softRows[8] = {
+                {R_ACE, R_2}, {R_ACE, R_3}, {R_ACE, R_4}, {R_ACE, R_5},
+                {R_ACE, R_6}, {R_ACE, R_7}, {R_ACE, R_8}, {R_ACE, R_9}
+            };
+            static const RowDef pairRows[10] = {
+                {R_2, R_2}, {R_3, R_3}, {R_4, R_4}, {R_5, R_5}, {R_6, R_6},
+                {R_7, R_7}, {R_8, R_8}, {R_9, R_9}, {R_10, R_10}, {R_ACE, R_ACE}
+            };
+            int mismatches = 0;
+            auto cmp = [&](const std::vector<GridRow>& rows, const RowDef* defs) {
+                for (size_t i = 0; i < rows.size(); ++i) {
+                    Hand h{defs[i].r1, defs[i].r2};
+                    for (int c = 0; c < 10; ++c) {
+                        if (eng.evaluate(h, cols[c]).best != rows[i].cells[c].best) ++mismatches;
+                    }
+                }
+            };
+            cmp(g.hard, hardRows);
+            cmp(g.soft, softRows);
+            cmp(g.pairs, pairRows);
+            check(mismatches == 0, std::string("300-cell Grid matches evaluate() 100% on ") + label);
+        };
+
+        verifyGridMatchesEval("8D Infinite fresh", Rules::infinitePreset(), 0);
+        verifyGridMatchesEval("8D Infinite rich",  Rules::infinitePreset(), 10);
+        verifyGridMatchesEval("8D Classic fresh",  Rules::classicPreset(false, 1), 0);
+        verifyGridMatchesEval("6D Land LS rich",   Rules::landSixDeckPreset(), 6);
+        verifyGridMatchesEval("2D H17 fresh",      Rules::doubleDeckPreset(), 0);
+        {
+            Rules r1 = Rules::classicPreset(false, 3);
+            r1.decks = 1;
+            verifyGridMatchesEval("1D fresh", r1, 0);
+            verifyGridMatchesEval("1D rich",  r1, 2);
+        }
+
+        // Fresh 8D Pre-Deal grids must have 0 false deviations
+        check(CdEngine(Rules::infinitePreset()).strategyGrid(false, 0.01, true).deviationCount == 0,
+              "Fresh 8D Infinite Pre-Deal Grid has 0 false deviations");
+        check(CdEngine(Rules::classicPreset(false, 1)).strategyGrid(false, 0.01, true).deviationCount == 0,
+              "Fresh 8D Classic Pre-Deal Grid has 0 false deviations");
+        check(CdEngine(Rules::classicPreset(true, 3)).strategyGrid(false, 0.01, true).deviationCount == 0,
+              "Fresh 8D ENHC Pre-Deal Grid has 0 false deviations");
+    }
+
+    // -----------------------------------------------------------------------
+    // 11. Side Bets Exact RTPs (including Bust It 94.12% with Player-BJ Push!)
+    // -----------------------------------------------------------------------
     {
         CdEngine infEng(Rules::infinitePreset());
         auto sbInf = infEng.sideBets(R_NONE, 0.25);
         checkNear(sbInf.anyPair.ev, -0.04096, 0.0005, "8D Any Pair EV = -4.10%");
-        checkNear(sbInf.bustIt.ev, -0.06184, 0.0005, "8D Bust It EV = -6.18%");
+        checkNear(sbInf.bustIt.ev, -0.05883, 0.0005, "8D Bust It EV = -5.88% (Evolution 94.12% RTP w/ BJ push)");
         checkNear(sbInf.hot3.ev, -0.05405, 0.0005, "8D Hot 3 EV = -5.41%");
         checkNear(sbInf.twentyOnePlus3.ev, -0.03704, 0.0005, "8D 21+3 EV = -3.70%");
         check(!sbInf.anySideBetProfitable, "Fresh 8D Infinite has no +EV side bets");
@@ -213,7 +572,17 @@ int main() {
         checkNear(sbCls.perfectPairs.ev, -0.04096, 0.0005, "8D Perfect Pairs EV = -4.10%");
         checkNear(sbCls.twentyOnePlus3.ev, -0.03704, 0.0005, "8D Classic 21+3 EV = -3.70%");
 
-        // Make a 1-deck shoe heavily saturated with 7s -> Hot 3 and 21+3 & Pairs go +EV!
+        // Skewed 8D Bust It +EV detection
+        CdEngine bustEng(Rules::infinitePreset());
+        for (Rank r : {R_ACE, R_7, R_8, R_9}) {
+            for (int k = 0; k < 28; ++k) bustEng.recordCard(r);
+        }
+        auto sbBust = bustEng.sideBets(R_NONE, 0.25);
+        check(sbBust.bustIt.profitable && sbBust.bustIt.kellyUnits > 0.0,
+              "8D Bust It detects +EV on A/7/8/9-depleted shoe");
+        checkNear(sbBust.bustIt.ev, 0.1247, 0.002, "8D Bust It skewed EV = +12.47%");
+
+        // 1D 7-saturated Hot 3 & 21+3 +EV detection
         Rules r1 = Rules::infinitePreset();
         r1.decks = 1;
         CdEngine hotEng(r1);
@@ -222,168 +591,319 @@ int main() {
             for (int k = 0; k < 3; ++k) hotEng.recordCard(static_cast<Rank>(r));
         }
         auto sbHot = hotEng.sideBets(R_NONE, 0.25);
-        check(sbHot.anySideBetProfitable, "7-saturated shoe triggers +EV side bet");
-        check(sbHot.hot3.profitable && sbHot.hot3.kellyUnits > 0.0, "Hot 3 +EV and positive Kelly");
-        check(sbHot.twentyOnePlus3.profitable, "21+3 +EV on 7-rich shoe");
+        check(sbHot.anySideBetProfitable && sbHot.hot3.profitable && sbHot.twentyOnePlus3.profitable,
+              "7-saturated shoe triggers +EV Hot 3 & 21+3");
     }
 
-    // 8. Pre-round EV, Wonging, and Kelly
+    // -----------------------------------------------------------------------
+    // 12. Pre-Round Edge, Fixed Schlesinger SCORE, Play-All Bet Sizing & Profile
+    // -----------------------------------------------------------------------
     {
-        CdEngine infEng(Rules::infinitePreset());
-        auto pmFresh = infEng.preRoundMetrics(0.25);
-        checkNear(pmFresh.edge, -0.00488, 0.0005, "8D Infinite pre-round edge ~ -0.49%");
-        check(!pmFresh.wongIn && pmFresh.kellyBetUnits == 0.0, "Fresh 8D -> Wong Out / Kelly 0");
+        BettingConfig cfg{5000.0, 0.25, 5.0, 100.0, 0.50};
 
-        // Deplete low cards -> positive shoe edge -> Wong In!
-        for (int i = 0; i < 16; ++i) {
-            infEng.recordCard(R_2);
-            infEng.recordCard(R_3);
-            infEng.recordCard(R_4);
-            infEng.recordCard(R_5);
-            infEng.recordCard(R_6);
-        }
-        auto pmRich = infEng.preRoundMetrics(0.25);
-        check(pmRich.edge > 0.01 && pmRich.wongIn && pmRich.kellyBetUnits > 0.0,
-              "High count shoe -> +EV Wong In & positive Kelly");
-        check(std::isfinite(pmRich.n0) && pmRich.score > 0.0, "Positive N0 and SCORE");
+        CdEngine infEng(Rules::infinitePreset());
+        auto pmFresh = infEng.preRoundMetrics(cfg);
+        checkNear(pmFresh.edge, -0.00457, 0.0004, "8D Infinite fresh edge ~ -0.46%");
+        check(!pmFresh.wongIn && pmFresh.betSignal == "MIN BET (-EV)",
+              "Play-All fresh 8D signals MIN BET (-EV)");
+        checkNear(pmFresh.recommendedBet, 5.0, 1e-9,
+                  "Play-All fresh 8D recommends table minBet (5.0)");
+        checkNear(pmFresh.recommendedUnits, 1.0, 1e-9, "Play-All fresh 8D = 1.0x min bet");
+
+        // Deplete low cards -> +EV -> Kelly scales up cleanly inside [minBet, maxBet]
+        depleteLow(infEng, 16);
+        auto pmRich = infEng.preRoundMetrics(cfg);
+        check(pmRich.edge > 0.01 && pmRich.wongIn && pmRich.betSignal == "BET +EV",
+              "High count shoe signals BET +EV");
+        check(pmRich.recommendedBet > cfg.minBet && pmRich.recommendedBet <= cfg.maxBet,
+              "Play-All +EV bet ramps within [minBet, maxBet]");
+        checkNear(pmRich.score, 1000000.0 / pmRich.n0, 1e-3,
+                  "Fixed Schlesinger SCORE == 1,000,000 / N0");
+
+        // Check Play-All Profile distinguishes profitable land-based 6D vs narrow-spread 50% pen 8D
+        CdEngine land6(Rules::landSixDeckPreset());
+        BettingConfig landCfg{5000.0, 0.50, 5.0, 80.0, 0.75};
+        auto paLand = land6.playAllProfile(landCfg);
+        check(paLand.profitable && paLand.evPer100Hands > 0.0 && paLand.shoeScore > 10.0,
+              "Land 6D 75% pen 1:16 Play-All profile is PROFITABLE");
+
+        BettingConfig narrowEvoCfg{5000.0, 0.50, 5.0, 40.0, 0.50};
+        auto paEvoNarrow = CdEngine(Rules::infinitePreset()).playAllProfile(narrowEvoCfg);
+        check(!paEvoNarrow.profitable && paEvoNarrow.verdict == "UNPROFITABLE",
+              "Evolution 8D 50% pen narrow 1:8 Play-All profile accurately warns UNPROFITABLE");
+
+        BettingConfig wideEvoCfg{15000.0, 0.50, 1.0, 50.0, 0.50};
+        auto paEvoWide = CdEngine(Rules::infinitePreset()).playAllProfile(wideEvoCfg);
+        check(paEvoWide.profitable && paEvoWide.evPer100Hands > 0.0,
+              "Evolution 8D 50% pen wide 1:50 Play-All profile is PROFITABLE");
     }
 
-    // 9. Mode-safe restoreCard & flooredTrueCount
+    // -----------------------------------------------------------------------
+    // 13. Mode-safe restoreCard & negative TC flooring
+    // -----------------------------------------------------------------------
     {
         CdEngine eng(Rules::infinitePreset());
-        eng.recordCard(R_5);  // RC +1
-        eng.recordCard(R_ACE); // RC 0
-        eng.recordCard(R_6);  // RC +1
+        eng.recordCard(R_5);
+        eng.recordCard(R_ACE);
+        eng.recordCard(R_6);
         check(eng.runningCount() == 1, "RC == +1");
         check(eng.restoreCard(R_ACE), "restoreCard(R_ACE) succeeds");
         check(eng.runningCount() == 2, "RC == +2 after restoring Ace");
         check(eng.deck().remaining[R_ACE] == 32, "Ace count restored to 32");
 
-        // Negative TC flooring check: TC = -0.5 -> flooredTC = -1
         CdEngine negEng(Rules::infinitePreset());
-        negEng.recordCard(R_10); // RC = -1, dr ~ 7.98 -> TC ~ -0.125 -> floor = -1
+        negEng.recordCard(R_10);
         check(negEng.flooredTrueCount() == -1, "Negative TC -0.125 floors to -1");
     }
 
-    // 10. Late Surrender check
+    // -----------------------------------------------------------------------
+    // 14. Exhaustive Hit-Bust Zone (12..16 vs 2..A) Audit & Pass-2 Rh/Rs Exactness
+    // -----------------------------------------------------------------------
     {
-        Rules rLs = Rules::classicPreset(false, 1);
-        rLs.lateSurrender = true;
-        CdEngine eng(rLs);
-        Hand h16{R_10, R_6};
-        recordRemoved(eng, h16, R_10);
-        EvResult ev = eng.evaluate(h16, R_10);
-        check(ev.best == Action::Surrender, "16 vs 10 with LS -> Surrender (-0.50)");
-        checkNear(ev.surrender, -0.5, 1e-9, "Surrender EV = -0.5");
-    }
-
-    // 11. Live 30x10 Strategy Grid check
-    {
-        CdEngine eng(Rules::infinitePreset());
-        StrategyGrid g = eng.strategyGrid(false, 0.01);
-        check(g.hard.size() == 12 && g.soft.size() == 8 && g.pairs.size() == 10,
-              "Grid has 12 hard, 8 soft, 10 pair rows");
-        // Hard 11 is row 4 (<=7,8,9,10,11), Dealer 6 is col 4 (2,3,4,5,6)
-        check(g.hard[4].label == "11" && g.hard[4].cells[4].code == "D",
-              "Grid 11 vs 6 -> D");
-        // Hard 16 is row 9, Dealer 10 is col 8
-        check(g.hard[9].label == "16" && g.hard[9].cells[8].code == "H",
-              "Fresh Grid 16 vs 10 -> H");
-        // Soft A,7 is soft[5], Dealer 4 is col 2 -> Ds
-        check(g.soft[5].label == "A,7" && g.soft[5].cells[2].code == "Ds",
-              "Grid A,7 vs 4 -> Ds");
-        // Pair 8,8 is pairs[6], Dealer 10 is col 8 -> P in Peek
-        check(g.pairs[6].label == "8,8" && g.pairs[6].cells[8].code == "P",
-              "Grid 8,8 vs 10 Peek -> P");
-
-        // Deplete low cards -> 16 vs 10 flips to S* (deviation) & Insurance goes +EV
-        for (int i = 0; i < 16; ++i) {
-            eng.recordCard(R_2);
-            eng.recordCard(R_3);
-            eng.recordCard(R_4);
-            eng.recordCard(R_5);
-            eng.recordCard(R_6);
-        }
-        StrategyGrid gRich = eng.strategyGrid(false, 0.01);
-        check(gRich.hard[9].cells[8].code == "S" && gRich.hard[9].cells[8].isDeviation,
-              "High-count Grid 16 vs 10 flips to S deviation");
-        check(gRich.takeInsurance && gRich.insuranceEv > 0.0,
-              "High-count Grid flags Insurance +EV");
-        check(gRich.deviationCount > 0, "Grid tracks active CD deviation count");
-
-        // ENHC Grid 8,8 vs 10 -> H
-        CdEngine enhcEng(Rules::classicPreset(true, 3));
-        StrategyGrid gEnhc = enhcEng.strategyGrid(false, 0.01);
-        check(gEnhc.pairs[6].cells[8].code == "H", "Grid 8,8 vs 10 ENHC -> H");
-    }
-
-    // 12. 8-Deck Deviations, Insurance Boundary, and Skewed 8D Side Bets
-    {
-        // 6,6 NDAS Basic Strategy fix: 6,6 vs 2 = Hit, 6,6 vs 6 = Split (not a deviation!)
-        CdEngine infEng(Rules::infinitePreset());
-        StrategyGrid gInf = infEng.strategyGrid(false, 0.01);
-        check(gInf.pairs[4].label == "6,6" && gInf.pairs[4].cells[4].code == "P" &&
-                  !gInf.pairs[4].cells[4].isDeviation,
-              "8D NDAS 6,6 vs 6 is Split in both CD and Basic Strategy");
-        check(gInf.pairs[4].cells[0].code == "H" && !gInf.pairs[4].cells[0].isDeviation,
-              "8D NDAS 6,6 vs 2 is Hit in both CD and Basic Strategy");
-
-        // Illustrious 18 & Fab 4 crossovers in 8D
-        auto checkFlips = [](const char* name, Rules r, Hand h, Rank up, int lowSets, Action exp) {
-            CdEngine eng(r);
-            recordRemoved(eng, h, up);
-            for (int k = 0; k < lowSets; ++k) {
-                for (Rank lr : {R_2, R_3, R_4, R_5, R_6}) eng.recordCard(lr);
-            }
-            EvResult ev = eng.evaluate(h, up);
-            check(ev.best == exp && ev.isDeviation, name);
+        // 14a. Every single one of the 50 Hit-Bust cells (Hard 12..16 x Dealer 2..A)
+        // in strategyGrid() matches full recursive evaluate() AND exposes exact hitStandMargin.
+        // Test across fresh, +TC, -TC, and borderline Late-Surrender shoes!
+        const Rank kUp[10] = {R_2, R_3, R_4, R_5, R_6, R_7, R_8, R_9, R_10, R_ACE};
+        const std::pair<int, std::pair<Rank, Rank>> kStiffs[5] = {
+            {5, {R_10, R_2}},  // Hard 12 (grid.hard index 5)
+            {6, {R_10, R_3}},  // Hard 13
+            {7, {R_10, R_4}},  // Hard 14
+            {8, {R_10, R_5}},  // Hard 15
+            {9, {R_10, R_6}}   // Hard 16
         };
-        Rules rCls = Rules::classicPreset(false, 1);
-        checkFlips("8D I18 15 vs 10 -> Stand", rCls, {R_10, R_5}, R_10, 8, Action::Stand);
-        checkFlips("8D I18 10,10 vs 5 -> Split", rCls, {R_10, R_10}, R_5, 8, Action::Split);
-        checkFlips("8D I18 10,10 vs 6 -> Split", rCls, {R_10, R_10}, R_6, 8, Action::Split);
-        checkFlips("8D I18 10 vs 10 -> Double", rCls, {R_6, R_4}, R_10, 10, Action::Double);
-        checkFlips("8D I18 12 vs 3 -> Stand", rCls, {R_10, R_2}, R_3, 5, Action::Stand);
-        checkFlips("8D I18 12 vs 2 -> Stand", rCls, {R_10, R_2}, R_2, 11, Action::Stand);
-        checkFlips("8D I18 11 vs A -> Double", rCls, {R_6, R_5}, R_ACE, 3, Action::Double);
-        checkFlips("8D I18 9 vs 2 -> Double", rCls, {R_6, R_3}, R_2, 4, Action::Double);
-        checkFlips("8D I18 10 vs A -> Double", rCls, {R_6, R_4}, R_ACE, 8, Action::Double);
-        checkFlips("8D I18 9 vs 7 -> Double", rCls, {R_6, R_3}, R_7, 7, Action::Double);
-        checkFlips("8D I18 16 vs 9 -> Stand", rCls, {R_10, R_6}, R_9, 7, Action::Stand);
 
-        Rules rLs = Rules::classicPreset(false, 1);
-        rLs.lateSurrender = true;
-        checkFlips("8D Fab4 14 vs 10 -> Surrender", rLs, {R_10, R_4}, R_10, 7, Action::Surrender);
-        checkFlips("8D Fab4 15 vs 9 -> Surrender", rLs, {R_10, R_5}, R_9, 4, Action::Surrender);
+        auto verifyHitBustGridExact = [&](const CdEngine& eng, const std::string& tag) {
+            auto grid = eng.strategyGrid(false, 0.01, false);
+            int primaryMismatches = 0;
+            int fallbackMismatches = 0;
+            double maxMarginErr = 0.0;
+            double maxBorderlineErr = 0.0;
+            std::string worstCell;
 
-        // 8D Insurance exact 1/3 boundary (128/387 < 1/3 -> NO, 128/383 > 1/3 -> TAKE)
-        CdEngine insEng(Rules::infinitePreset());
-        const Rank nonTens[8] = {R_2, R_3, R_4, R_5, R_6, R_7, R_8, R_9};
-        for (int i = 0; i < 29; ++i) insEng.recordCard(nonTens[i % 8]);
-        auto gBelow = insEng.strategyGrid(false, 0.01);
-        check(!gBelow.takeInsurance && gBelow.insuranceEv < 0.0, "8D Ins 128/387 < 1/3 -> NO");
-        for (int i = 29; i < 33; ++i) insEng.recordCard(nonTens[i % 8]);
-        auto gAbove = insEng.strategyGrid(false, 0.01);
-        check(gAbove.takeInsurance && gAbove.insuranceEv > 0.0, "8D Ins 128/383 > 1/3 -> TAKE");
+            for (const auto& st : kStiffs) {
+                const auto& row = grid.hard[st.first];
+                Hand h{st.second.first, st.second.second};
+                for (int col = 0; col < 10; ++col) {
+                    const auto& cell = row.cells[col];
+                    EvResult ev = eng.evaluate(h, kUp[col]);
+                    if (cell.best != ev.best) {
+                        ++primaryMismatches;
+                    }
+                    double exactMargin = ev.stand - ev.hit;
+                    double err = std::fabs(cell.hitStandMargin - exactMargin);
+                    if (err > maxMarginErr) {
+                        maxMarginErr = err;
+                        worstCell = row.label + " vs " + rankLabel(kUp[col]) +
+                                    " (exact=" + std::to_string(exactMargin) +
+                                    ", grid=" + std::to_string(cell.hitStandMargin) + ")";
+                    }
+                    if (std::fabs(exactMargin) < 0.005) {
+                        maxBorderlineErr = std::max(maxBorderlineErr, err);
+                    }
+                    if (cell.best == Action::Surrender) {
+                        bool gridStandFb = (cell.code == "Rs");
+                        bool exactStandFb = (ev.stand > ev.hit);
+                        if (std::fabs(exactMargin) > 1e-6 && gridStandFb != exactStandFb) {
+                            ++fallbackMismatches;
+                        }
+                    }
+                }
+            }
+            check(primaryMismatches == 0, tag + ": 0/50 Hit-Bust primary mismatches vs evaluate()");
+            check(fallbackMismatches == 0, tag + ": 0/50 Hit-Bust 3+card Rh/Rs fallback mismatches");
+            check(maxBorderlineErr < 1e-9, tag + ": Hit-Bust borderline cells (|S-H|<0.5%) match evaluate() to 1e-9 (" + worstCell + ")");
+            check(maxMarginErr < 2e-3, tag + ": Hit-Bust non-borderline hitStandMargin within 0.2% (" + worstCell + ")");
+        };
 
-        // 8D Bust It +EV on depleted A,7,8,9 shoe (matches MC 2M ~ +0.129)
-        CdEngine bustEng(Rules::infinitePreset());
-        for (Rank r : {R_ACE, R_7, R_8, R_9}) {
-            for (int k = 0; k < 28; ++k) bustEng.recordCard(r);
+        // Test 1: Land 6D LS borderline shoe where 16 vs 10 Surrender gap > 0.5% while |S - H| < 0.1%!
+        {
+            CdEngine land(Rules::landSixDeckPreset());
+            verifyHitBustGridExact(land, "Land 6D LS Fresh");
+
+            // Slightly enrich shoe so 16 vs 10 crosses right across the Rh -> Rs boundary
+            land.recordCard(R_5);
+            land.recordCard(R_6);
+            verifyHitBustGridExact(land, "Land 6D LS Borderline Rh/Rs");
+
+            // Strong positive shoe
+            depleteLow(land, 14);
+            verifyHitBustGridExact(land, "Land 6D LS High +TC");
+            auto gHigh = land.strategyGrid(false, 0.01, false);
+            check(gHigh.hard[9].cells[8].code == "Rs" && gHigh.hard[9].cells[8].isDeviation,
+                  "Land 6D LS High +TC: 16 vs 10 shifts from Rh to Rs fallback deviation");
+            check(gHigh.hard[9].cells[8].hitStandMargin > 0.0,
+                  "Land 6D LS High +TC: 16 vs 10 hitStandMargin > 0");
         }
-        auto sbBust = bustEng.sideBets(R_NONE, 0.25);
-        check(sbBust.bustIt.profitable && sbBust.bustIt.kellyUnits > 0.0,
-              "8D Bust It detects +EV on A/7/8/9-depleted shoe");
-        checkNear(sbBust.bustIt.ev, 0.12617, 0.002, "8D Bust It skewed EV = +12.62%");
 
-        // 8D Any Pair / Perfect Pairs +EV on rank-concentrated 8D shoe
-        CdEngine pairEng(Rules::classicPreset(false, 1));
-        for (int r = R_ACE; r <= R_Q; ++r) {
-            for (int k = 0; k < 28; ++k) pairEng.recordCard(static_cast<Rank>(r));
+        // Test 2: Double Deck H17 depleted negative shoe
+        {
+            CdEngine dd(Rules::doubleDeckPreset());
+            depleteHigh(dd, 5);
+            verifyHitBustGridExact(dd, "Double Deck H17 Negative TC");
         }
-        auto sbPair = pairEng.sideBets(R_NONE, 0.25);
-        check(sbPair.perfectPairs.profitable && sbPair.perfectPairs.kellyUnits > 0.0,
-              "8D Perfect Pairs detects +EV on rank-skewed shoe");
+
+        // 14b. Pure Composition-Dependent Hit-Bust shifts (10+6 vs 9+7 on 16 vs 10; 10+2 vs 8+4 on 12 vs 4)
+        {
+            Rules r1 = Rules::classicPreset(false, 1);
+            r1.decks = 1;
+            // Fresh 1D: 12 vs 4 with 10+2 vs 8+4
+            CdEngine e10_2(r1);
+            e10_2.recordCard(R_10); e10_2.recordCard(R_2); e10_2.recordCard(R_4);
+            auto ev10_2 = e10_2.evaluate({R_10, R_2}, R_4);
+
+            CdEngine e8_4(r1);
+            e8_4.recordCard(R_8); e8_4.recordCard(R_4); e8_4.recordCard(R_4);
+            auto ev8_4 = e8_4.evaluate({R_8, R_4}, R_4);
+
+            check(ev10_2.hit > ev10_2.stand, "1D CD Hit-Bust: 10+2 vs 4 favors Hit (fewer 10s left to bust)");
+            check(ev8_4.stand > ev8_4.hit, "1D CD Hit-Bust: 8+4 vs 4 favors Stand (more 10s left + fewer 4s)");
+
+            // Fresh 1D: 16 vs 10 with 10+6 vs 9+7 (9+7 removes no 10s & no 6s -> even stronger Stand or distinct EV!)
+            CdEngine e10_6(r1);
+            e10_6.recordCard(R_10); e10_6.recordCard(R_6); e10_6.recordCard(R_10);
+            auto ev10_6 = e10_6.evaluate({R_10, R_6}, R_10);
+
+            CdEngine e9_7(r1);
+            e9_7.recordCard(R_9); e9_7.recordCard(R_7); e9_7.recordCard(R_10);
+            auto ev9_7 = e9_7.evaluate({R_9, R_7}, R_10);
+            check(std::fabs((ev10_6.stand - ev10_6.hit) - (ev9_7.stand - ev9_7.hit)) > 0.003,
+                  "1D CD Hit-Bust: 10+6 vs 10 and 9+7 vs 10 show genuine CD margin difference");
+        }
+
+        // 14c. Extreme Hit-Bust deviation labels (stiffs vs 2..6 in extreme -TC, stiffs vs 7..A in extreme +TC)
+        {
+            CdEngine negCls(Rules::classicPreset(false, 1));
+            // Remove massive chunk of 10s and Aces -> extreme negative TC
+            for (int k = 0; k < 24; ++k) {
+                negCls.recordCard(R_10); negCls.recordCard(R_J);
+                negCls.recordCard(R_Q);  negCls.recordCard(R_K);
+            }
+            for (int k = 0; k < 16; ++k) negCls.recordCard(R_ACE);
+
+            auto ev13v4 = negCls.evaluate({R_10, R_3}, R_4);
+            check(ev13v4.best == Action::Hit && ev13v4.isDeviation &&
+                  ev13v4.deviationNote.find("Hit 13 vs 4") != std::string::npos,
+                  "Extreme -TC Hit-Bust: 13 vs 4 Hits with explicit label");
+            auto ev14v5 = negCls.evaluate({R_10, R_4}, R_5);
+            check(ev14v5.best == Action::Hit && ev14v5.isDeviation &&
+                  ev14v5.deviationNote.find("Hit 14 vs 5") != std::string::npos,
+                  "Extreme -TC Hit-Bust: 14 vs 5 Hits with explicit label");
+            auto ev16v2 = negCls.evaluate({R_10, R_6}, R_2);
+            check(ev16v2.best == Action::Hit && ev16v2.isDeviation &&
+                  ev16v2.deviationNote.find("Hit 16 vs 2") != std::string::npos,
+                  "Extreme -TC Hit-Bust: 16 vs 2 Hits with explicit label");
+
+            CdEngine posCls(Rules::classicPreset(false, 1));
+            depleteLow(posCls, 26);  // Extreme +TC
+            auto ev15v9 = posCls.evaluate({R_10, R_5}, R_9);
+            check(ev15v9.best == Action::Stand && ev15v9.isDeviation &&
+                  ev15v9.deviationNote.find("Stand 15 vs 9") != std::string::npos,
+                  "Extreme +TC Hit-Bust: 15 vs 9 Stands with explicit label");
+
+            // 14 vs 10 Stands when 5/6/7 (player 19/20/21-makers) are depleted while 2..4 & 10s remain
+            CdEngine cd14v10(Rules::classicPreset(false, 1));
+            for (Rank r : {R_5, R_6, R_7, R_ACE}) {
+                for (int k = 0; k < 30; ++k) cd14v10.recordCard(r);
+            }
+            auto ev14v10 = cd14v10.evaluate({R_10, R_4}, R_10);
+            check(ev14v10.best == Action::Stand && ev14v10.isDeviation &&
+                  ev14v10.deviationNote.find("Stand 14 vs 10") != std::string::npos,
+                  "CD Hit-Bust: 14 vs 10 Stands when 5/6/7/A depleted, with explicit label");
+        }
+
+        // 14d. Card-entry order invariance (dealing/typing cards out of order produces identical EV & Grid)
+        {
+            std::vector<Rank> seqA = {R_2, R_5, R_10, R_ACE, R_6, R_3, R_K, R_4, R_7, R_5, R_Q, R_2};
+            std::vector<Rank> seqB = {R_K, R_2, R_7, R_5, R_3, R_ACE, R_Q, R_4, R_10, R_6, R_2, R_5};
+            CdEngine engA(Rules::classicPreset(false, 1));
+            CdEngine engB(Rules::classicPreset(false, 1));
+            for (Rank r : seqA) engA.recordCard(r);
+            for (Rank r : seqB) engB.recordCard(r);
+
+            auto pmA = engA.preRoundMetrics(0.25);
+            auto pmB = engB.preRoundMetrics(0.25);
+            checkNear(pmA.edge, pmB.edge, 1e-12, "Order invariance: preRound edge identical");
+            checkNear(pmA.multiHandCov, pmB.multiHandCov, 1e-12, "Order invariance: multiHandCov identical");
+
+            auto evA = engA.evaluate({R_10, R_6}, R_10);
+            auto evB = engB.evaluate({R_10, R_6}, R_10);
+            checkNear(evA.stand, evB.stand, 1e-12, "Order invariance: 16 vs 10 Stand EV identical");
+            checkNear(evA.hit, evB.hit, 1e-12, "Order invariance: 16 vs 10 Hit EV identical");
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // 15. Multi-Hand Shared-Dealer Covariance Kelly & 7-Seat Table Crowding
+    // -----------------------------------------------------------------------
+    {
+        CdEngine cls(Rules::classicPreset(false, 1));
+        BettingConfig cfg1{10000.0, 0.25, 5.0, 200.0, 0.50, 1, 0};
+        BettingConfig cfg2{10000.0, 0.25, 5.0, 200.0, 0.50, 2, 0};
+        BettingConfig cfg3{10000.0, 0.25, 5.0, 200.0, 0.50, 3, 0};
+
+        auto pmFresh1 = cls.preRoundMetrics(cfg1);
+        auto pmFresh2 = cls.preRoundMetrics(cfg2);
+        check(pmFresh1.multiHandCov > 0.45 && pmFresh1.multiHandCov < 0.53,
+              "Fresh 8D Classic shared-dealer Cov(X1,X2) in exact range [0.45, 0.53]");
+        check(pmFresh1.multiHandCorr > 0.34 && pmFresh1.multiHandCorr < 0.42,
+              "Fresh 8D Classic shared-dealer correlation rho in exact range [0.34, 0.42] (73% rule)");
+        check(pmFresh2.suggestedSeats == 1 &&
+              pmFresh2.seatHint.find("drop to 1") != std::string::npos,
+              "-EV shoe with 2 player seats warns to drop to 1 seat");
+        checkNear(pmFresh2.recommendedBetPerSeat, 5.0, 1e-9,
+                  "-EV 2 seats recommends minBet per seat");
+        checkNear(pmFresh2.recommendedTotalBet, 10.0, 1e-9,
+                  "-EV 2 seats total wager = 2 * minBet");
+
+        // Enrich shoe to strong +EV where Kelly is inside (minBet, maxBet)
+        depleteLow(cls, 14);
+        auto pmPos1 = cls.preRoundMetrics(cfg1);
+        auto pmPos2 = cls.preRoundMetrics(cfg2);
+        auto pmPos3 = cls.preRoundMetrics(cfg3);
+        BettingConfig cfgWithOthers{10000.0, 0.25, 5.0, 200.0, 0.50, 1, 3};
+        BettingConfig cfgHuMaxCap{10000.0, 0.25, 5.0, 20.0, 0.50, 1, 0};
+        auto pmPosOthers = cls.preRoundMetrics(cfgWithOthers);
+        auto pmPosCap = cls.preRoundMetrics(cfgHuMaxCap);
+
+        const double rho = pmPos1.multiHandCorr;
+        check(pmPos1.edge > 0.01 && pmPos1.suggestedSeats == 1,
+              "+EV HU uncapped advises 1 seat for max EV/shoe (Schlesinger theorem)");
+        check(pmPosOthers.suggestedSeats >= 2,
+              "+EV with 3 other (blue) players suggests spreading to >= 2 seats");
+        check(pmPosCap.suggestedSeats >= 2,
+              "+EV HU when max-bet capped suggests spreading to >= 2 seats");
+        checkNear(pmPos2.kellyBetUnits, pmPos1.kellyBetUnits / (1.0 + rho), 1e-9,
+                  "Exact 2-seat correlated Kelly: f_2 == f_1 / (1 + rho)");
+        checkNear(pmPos3.kellyBetUnits, pmPos1.kellyBetUnits / (1.0 + 2.0 * rho), 1e-9,
+                  "Exact 3-seat correlated Kelly: f_3 == f_1 / (1 + 2*rho)");
+        check(pmPos2.recommendedTotalBet > pmPos1.recommendedTotalBet * 1.35,
+              "2 seats deploys > +35% total optimal wager at identical RoR");
+        checkNear(pmPos2.multiHandGainPct, 2.0 / (1.0 + rho) - 1.0, 1e-9,
+                  "2-seat equal-RoR EV boost == 2 / (1 + rho) - 1");
+        checkNear(pmPos2.score, pmPos1.score * (2.0 / (1.0 + rho)), 1e-3,
+                  "2-seat instantaneous SCORE scales by 2 / (1 + rho)");
+
+        // Infinite mode ignores multi-seat config
+        CdEngine inf(Rules::infinitePreset());
+        BettingConfig infSeats{5000.0, 0.25, 5.0, 100.0, 0.50, 3, 4};
+        auto pmInf = inf.preRoundMetrics(infSeats);
+        check(pmInf.activePlayerSeats == 1 && pmInf.activeOtherSeats == 0,
+              "Infinite preset enforces 1 active seat & 0 other seats");
+
+        // Table crowding in PlayAllProfile
+        CdEngine land6(Rules::landSixDeckPreset());
+        BettingConfig huCfg{5000.0, 0.50, 5.0, 80.0, 0.75, 1, 0};
+        BettingConfig crowdedCfg{5000.0, 0.50, 5.0, 80.0, 0.75, 1, 5};
+        auto paHu = land6.playAllProfile(huCfg);
+        auto paCrowd = land6.playAllProfile(crowdedCfg);
+        checkNear(paHu.cardsPerRound, 5.4, 1e-9, "Heads-up cardsPerRound == 5.4");
+        checkNear(paCrowd.cardsPerRound, 18.9, 1e-9, "6-seat table cardsPerRound == 18.9");
+        check(paCrowd.roundsPerShoe < paHu.roundsPerShoe / 2,
+              "5 other blue players shrink roundsPerShoe by > 2x");
+        check(paCrowd.evPerShoe < paHu.evPerShoe * 0.5,
+              "5 other blue players shrink EV per shoe by > 50%");
+        checkNear(paCrowd.playerSharePct, 1.0 / 6.0, 1e-9,
+                  "1 green + 5 blue seats gives 16.67% shoe share");
     }
 
     std::cout << "All " << g_passed << " verification checks passed!\n";

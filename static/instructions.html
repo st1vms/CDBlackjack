@@ -13,7 +13,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Instructions — Blackjack CD Advantage Engine</title>
-    <link rel="stylesheet" href="style.css?v=9">
+    <link rel="stylesheet" href="style.css?v=10">
 </head>
 <body>
     <div class="app docs-app">
@@ -151,6 +151,8 @@
                     <tr><td><code>*</code> or <code>Q</code></td><td>Queen (<code>Q</code>)</td><td>Hi-Lo <code>-1</code></td></tr>
                     <tr><td><code>-</code> or <code>K</code></td><td>King (<code>K</code>)</td><td>Hi-Lo <code>-1</code></td></tr>
                     <tr><td><code>U</code> / <code>.</code> / <code>,</code> / <code>Backspace</code></td><td>Undo Card</td><td>Global undo in Stream mode; active-mode undo for <code>Backspace</code> in Exact Hand mode</td></tr>
+                    <tr><td><code>Z</code></td><td>Mark Round Played</td><td>Resets consecutive anti-kick skip counter to <code>0</code> (works in Stream &amp; Exact Hand)</td></tr>
+                    <tr><td><code>X</code></td><td>Mark Round Skipped</td><td>Increments consecutive anti-kick skip counter (e.g. <code>0/1 → 1/1 MUST PLAY NEXT</code>)</td></tr>
                     <tr><td><code>Esc</code></td><td>Clear Pinned Column</td><td>Clears locked dealer column highlight in the Strategy Grid</td></tr>
                     <tr><td><code>+</code> or <code>Space</code></td><td>Next Input Mode <em>(Exact Hand)</em></td><td>Cycles modes (<code>Shift</code>+<code>+</code>/<code>Space</code> goes back)</td></tr>
                     <tr><td><code>B</code> / <code>D</code> / <code>H</code> / <code>R</code> / <code>O</code></td><td>Jump to Mode <em>(Exact Hand)</em></td><td><code>B</code> Base · <code>D</code> Dealer Up · <code>H</code> My Hit · <code>R</code> Dealer Draw · <code>O</code> Table/Other</td></tr>
@@ -181,9 +183,14 @@
                 <li><strong>Exact CD Optimal Play:</strong> Evaluates the exact combinatorial EV and variance of <code>Hit</code>, <code>Stand</code>, <code>Double</code>, <code>Split</code>, and <code>Surrender</code> using the live remaining shoe, including exact <strong>American Peek Bayesian hole-card conditioning</strong> (when dealer shows <code>A</code>/<code>10</code> and has no BJ) and exact shared-dealer split covariance.</li>
                 <li><strong>Complete Verified Deviations &amp; Hit-Bust Precision:</strong> Compares live CD play against the exact fresh-shoe Total-Dependent Basic Strategy for your active rules, surfacing <em>Illustrious 18</em> (#1–#18), <em>Fab 4</em> (#1–#4), expanded Hard, Hit-Bust (<code>12–16</code> vs <code>2–A</code>), Soft, Pair, Surrender, ENHC, 6-Card Charlie, 3+ card fallback shifts (<code>Rh → Rs</code>), and Risk-Averse overrides in the live <strong>Active Deviations</strong> bar. Hover any grid cell to inspect its exact <code>Δ(S−H)</code> Stand-vs-Hit EV margin.</li>
                 <li><strong>Insurance / Even Money:</strong> Shown whenever the dealer up-card is an <code>A</code>; pure +EV when remaining 10-value density exceeds <code>33.33%</code> (and Risk-Averse accounts for Insurance's variance reduction).</li>
-                <li><strong>Play-All Multi-Hand Kelly Bet Sizing:</strong> Enter your <code>Bankroll (€/$)</code>, table <code>Min Bet</code>, <code>Max Bet</code>, <code>Cut-Card Penetration</code>, <code>Risk appetite</code> (Fractional Kelly), and active seats. On negative/neutral shoes (<code>edge ≤ 0</code>), Play-All recommends <code>Min Bet (1.0x)</code> on 1 seat; on positive shoes (<code>edge &gt; 0</code>), it ramps using exact shared-dealer correlated fractional Kelly clamped to <code>[Min Bet, Max Bet]</code> per seat.</li>
-                <li><strong>Shoe Metrics (<code>EV / 100 · RoR</code>):</strong> Displays expected <code>EV / 100 rounds</code>, infinite-horizon <code>Risk of Ruin (RoR)</code>, and (on hover) <code>EV / shoe</code>, shoe capture share, and average bet for your current rules, penetration, table seats, bankroll, and bet limits.</li>
-                <li><strong>Risk-Averse Plays (RA):</strong> Compares actions by certainty equivalent (<code>EV − 0.5 × marginalRiskFrac × Var</code>) using your actual active correlated Play-All exposure, avoiding marginal high-variance doubles or splits until the edge justifies the extra variance.</li>
+                <li><strong>Betting Modes — Kelly vs Non-Kelly Optimal Ramp &amp; Max-EV Step:</strong>
+                    Choose <code>Kelly (Bankroll)</code> for traditional fractional Kelly sizing, <code>Optimal Ramp (Non-Kelly)</code> for micro-bankroll spread play (auto-calibrates the mathematically optimal edge-proportional slope <code>c*</code> across <code>[Min Bet, Max Bet]</code> via a Markov shoe solver, with the slider sweeping <code>Min-RoR (0.00)</code> → <code>Max-SCORE (0.50)</code> → <code>High-EV (1.00)</code>), or <code>Max-EV Step</code> (Bang-Bang: min bet on forced <code>-EV</code>, max bet on any <code>+EV</code>). Use <code>Chip Rounding</code> (<code>€0.50 / €1 / €5</code>) for realistic table chips.
+                </li>
+                <li><strong>Anti-Kick Table Presence (<code>1-in-2</code> / <code>1-in-3</code> / <code>Wong-In</code>) &amp; Cold-Shoe Exit:</strong>
+                    On online live tables that require playing at least 1 hand every 2 rounds, select <code>1-in-2 Anti-Kick (50%+)</code> (or click the <strong>Micro-BR 1–5€ (1-in-2)</strong> preset). The live <strong>Anti-Kick</strong> bar tracks consecutive skips: press <code>X</code> after skipping a <code>-EV</code> round (flips to <code>MUST PLAY NEXT</code>) and <code>Z</code> (or <code>N</code>/<code>Enter</code>) after playing a round (resets skip token). Enabling <strong>Cold-Shoe Exit</strong> (<code>Leave ≤ -0.8%</code> / <code>-0.6%</code>) signals <code>LEAVE TABLE (-EV)</code> so you can table-hop out of deeply negative 8D shoes.
+                </li>
+                <li><strong>Shoe Metrics (<code>EV / 100 · RoR</code> &amp; <code>Play% · SCORE · P(2x)</code>):</strong> Displays expected <code>EV / 100 played</code> and <code>EV / 100 table rounds</code>, infinite-horizon <code>Risk of Ruin (RoR)</code>, Gambler's Ruin probability of doubling bankroll before busting (<code>P(2x)</code>), play rate, and live advice (explicitly distinguishing reloadable micro-BR trips from low-RoR full bankrolls).</li>
+                <li><strong>Risk-Averse Plays (RA):</strong> Compares actions by certainty equivalent (<code>EV − 0.5 × marginalRiskFrac × Var</code>). In Non-Kelly micro-BR modes, RA anchors to the ramp's equivalent Kelly scale so overbetting a micro-bankroll does not reject core profitable doubles.</li>
             </ul>
         </section>
 
@@ -201,7 +208,7 @@
                 <li><strong>21+3 (All Modes):</strong> Suited Trips <code>100:1</code>, Straight Flush <code>40:1</code>, Three of a Kind <code>30:1</code>, Straight <code>10:1</code>, Flush <code>5:1</code> (fresh 8D RTP: <code>96.30%</code>).</li>
             </ul>
             <p class="docs-note">
-                Whenever any applicable side bet crosses above <code>0.00%</code> EV, the Side Bets banner switches to green (<code>BET NOW (+EV)</code>) and displays the optimal side bet and its variance-adjusted Kelly stake.
+                Whenever any applicable side bet crosses above <code>0.00%</code> EV, the Side Bets banner switches to green (<code>BET NOW (+EV)</code>) and displays the optimal side bet and its variance-adjusted Kelly stake. In <code>1-in-2</code> / <code>1-in-3</code> skip mode, if the main shoe is <code>-EV</code> (normally <code>SKIP HAND</code>) while a side bet like <strong>Bust It</strong> exceeds <code>+0.5%</code> net combined EV (<code>mainEdge + sideBetEv &gt; +0.5%</code>), the banner highlights a <strong>Side-Bet Skip Override</strong> (betting min main + side bet is net <code>+EV</code> and resets your anti-kick counter).
             </p>
         </section>
 

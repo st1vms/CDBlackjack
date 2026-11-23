@@ -1417,6 +1417,142 @@ void verifyMultiHandCovarianceAndSpreading() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// [7] Micro-Bankroll Non-Kelly Optimal Ramp + 1-in-2 Anti-Kick Verification
+//     on Real Shuffled 8D 50% Penetration Shoes (Infinite & Classic, €1–€5)
+// ---------------------------------------------------------------------------
+void verifyMicroBankrollOneInTwo() {
+    std::cout << "\n=== [7] Micro-Bankroll Non-Kelly Optimal Ramp + 1-in-2 Anti-Kick (8D 50% Pen, €1-€5) ===\n"
+              << std::flush;
+
+    struct MicroCase {
+        const char* name;
+        Rules rules;
+        BettingConfig cfg;
+        int totalShoes;
+    };
+
+    BettingConfig cfg12{100.0, 0.25, 1.0, 5.0, 0.50, 1, 0,
+                        BettingMode::OptimalRamp, SkipPolicy::OneInTwo, 1.0, -1.0, 0};
+    BettingConfig cfgWo{100.0, 0.25, 1.0, 5.0, 0.50, 1, 0,
+                        BettingMode::OptimalRamp, SkipPolicy::OneInTwo, 1.0, -0.008, 0};
+
+    std::vector<MicroCase> cases = {
+        {"Inf 8D 50% 1-5€ 1-in-2 (Stay)",       Rules::infinitePreset(),      cfg12, 28000},
+        {"Inf 8D 50% 1-5€ 1-in-2 + WO(-0.8%)",  Rules::infinitePreset(),      cfgWo, 19600},
+        {"Cls 8D 50% 1-5€ 1-in-2 + WO(-0.8%)",  Rules::classicPreset(false,1),cfgWo, 19600},
+    };
+
+    const int nThreads = numWorkers();
+    for (const auto& mc : cases) {
+        CdEngine refEng(mc.rules);
+        auto basePm = refEng.preRoundMetrics(mc.cfg);
+        auto est = refEng.playAllProfile(mc.cfg);
+        const double baseEdge = basePm.edge;
+        const double baseVar = basePm.variance;
+        const double slopeC = est.optimalRampSlope;
+        const bool useWo = (mc.cfg.wongOutEdge > -0.20);
+
+        struct Acc {
+            long long tbl = 0, play = 0;
+            double wager = 0.0, realP = 0.0, realP2 = 0.0, rbP = 0.0, rbP2 = 0.0;
+        };
+        std::vector<Acc> parts(static_cast<size_t>(nThreads));
+        int shoesPerT = std::max(1, mc.totalShoes / nThreads);
+
+        auto worker = [&](int tid) {
+            std::mt19937_64 rng(0x99990001ULL + static_cast<uint64_t>(tid) * 65537ULL +
+                                (useWo ? 777ULL : 0ULL) + static_cast<uint64_t>(mc.rules.sixCardCharlie));
+            CdEngine eng(mc.rules);
+            Shoe sh;
+            Acc a{};
+            const size_t cutCards = static_cast<size_t>(52 * mc.rules.decks * (1.0 - mc.cfg.penetration));
+
+            for (int s = 0; s < shoesPerT; ++s) {
+                sh.initAndShuffle(mc.rules.decks, rng);
+                eng.resetDeck();
+                int consecSkips = 0;
+
+                while (sh.remaining() > cutCards) {
+                    double eEst = fastEorEdge(eng, baseEdge);
+                    if (useWo && eEst <= mc.cfg.wongOutEdge) break;
+
+                    a.tbl++;
+                    if (eEst <= 0.0 && consecSkips == 0) {
+                        // Skip this -EV hand (table base hand still gets dealt!)
+                        consecSkips = 1;
+                        playRound(sh, eng, false, false, 0.01);
+                        continue;
+                    }
+                    consecSkips = 0;
+
+                    double bet = mc.cfg.minBet;
+                    if (eEst > 0.0) {
+                        double raw = (slopeC >= 1e8) ? mc.cfg.maxBet : (slopeC * (eEst / baseVar));
+                        bet = std::clamp(std::floor(raw + 0.5), mc.cfg.minBet, mc.cfg.maxBet);
+                    }
+
+                    Rank p1 = sh.cards[sh.pos];
+                    Rank up = sh.cards[sh.pos + 1];
+                    Rank p2 = sh.cards[sh.pos + 2];
+                    eng.recordCard(p1);
+                    eng.recordCard(up);
+                    eng.recordCard(p2);
+                    double rb = bet * exactDealtHandEv(eng, p1, p2, up);
+                    eng.undoCard();
+                    eng.undoCard();
+                    eng.undoCard();
+
+                    double p = bet * playRound(sh, eng, true, false, 0.005);
+                    a.play++;
+                    a.wager += bet;
+                    a.realP += p;
+                    a.realP2 += p * p;
+                    a.rbP += rb;
+                    a.rbP2 += rb * rb;
+                }
+            }
+            parts[tid] = a;
+        };
+
+        std::vector<std::thread> ths;
+        for (int t = 0; t < nThreads; ++t) ths.emplace_back(worker, t);
+        for (auto& th : ths) th.join();
+
+        Acc tot{};
+        for (const auto& a : parts) {
+            tot.tbl += a.tbl; tot.play += a.play; tot.wager += a.wager;
+            tot.realP += a.realP; tot.realP2 += a.realP2;
+            tot.rbP += a.rbP; tot.rbP2 += a.rbP2;
+        }
+
+        double np = static_cast<double>(tot.play);
+        double realEvP = tot.realP / np;
+        double realSeP = std::sqrt((tot.realP2 / np - realEvP * realEvP) / np);
+        double rbEvP = tot.rbP / np;
+        double rbSeP = std::sqrt((tot.rbP2 / np - rbEvP * rbEvP) / np);
+        double zRb = rbEvP / rbSeP;
+        double rbIba = tot.rbP / tot.wager;
+
+        std::cout << std::fixed << std::setprecision(2)
+                  << "  " << std::setw(35) << std::left << mc.name
+                  << " | Play=" << (100.0 * tot.play / tot.tbl) << "%"
+                  << " | Real/100p=" << std::showpos << realEvP * 100.0 << "+-" << std::noshowpos << realSeP * 100.0
+                  << " | ExactRB/100p=" << std::showpos << rbEvP * 100.0 << "+-" << std::noshowpos << rbSeP * 100.0
+                  << " (Z=" << std::showpos << zRb << std::noshowpos << ")"
+                  << " | IBA=" << std::showpos << rbIba * 100.0 << "%" << std::noshowpos
+                  << " | Est=" << std::showpos << est.evPer100Played << std::noshowpos
+                  << " (P2x=" << est.probDoubleBankroll * 100.0 << "%)\n" << std::flush;
+
+        check(std::fabs(realEvP - rbEvP) < 3.5 * realSeP,
+              std::string(mc.name) + " Realized MC matches Exact Rao-Blackwellized EV");
+        check(rbEvP > 0.0 && zRb > 3.0,
+              std::string(mc.name) + " is statistically +EV on real 8D 50% pen shoes (Z_RB > 3)");
+        check(est.profitable,
+              std::string(mc.name) + " playAllProfile accurately confirms +EV");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1428,6 +1564,7 @@ int main() {
     verifyEmpiricalCrossovers();
     verifyPlayAllProfitability();
     verifyMultiHandCovarianceAndSpreading();
+    verifyMicroBankrollOneInTwo();
     std::cout << "\nAll " << g_checks << " simulation & profitability verification checks PASSED!\n";
     return 0;
 }

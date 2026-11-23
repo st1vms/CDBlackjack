@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Blackjack CD Advantage Engine</title>
-    <link rel="stylesheet" href="style.css?v=9">
+    <link rel="stylesheet" href="style.css?v=10">
 </head>
 <body class="wf-stream preset-infinite">
     <div class="app">
@@ -76,6 +76,19 @@
                 </div>
             </div>
 
+            <!-- Anti-Kick Skip Tracker Bar (visible in 1-in-2 / 1-in-3 skip policies) -->
+            <div class="skip-bar" id="skipBar" style="display:none;">
+                <div class="skip-bar-left">
+                    <span class="seat-bar-label">Anti-Kick:</span>
+                    <span class="skip-badge" id="skipStatusBadge">Skip Ready (0/1)</span>
+                    <button type="button" class="act-btn act-played" id="btnRoundPlayed" title="Mark round Played — resets consecutive skip counter (Z)">Played (Z)</button>
+                    <button type="button" class="act-btn act-skipped" id="btnRoundSkipped" title="Mark round Skipped — increments consecutive skip counter (X)">Skipped (X)</button>
+                </div>
+                <div class="skip-bar-right">
+                    <span class="skip-bar-hint" id="skipBarHint">Skip -EV rounds when ready; bet +EV rounds normally.</span>
+                </div>
+            </div>
+
             <!-- 7-Seat Table Position Bar (Seated / Classic tables only; reverse order 7 → 1) -->
             <div class="seat-bar seated-only" id="seatBar">
                 <div class="seat-bar-left">
@@ -126,7 +139,7 @@
                 <div class="stat-value" id="shoeEdgeDisplay">-0.46%</div>
             </div>
             <div class="stat-box signal-box" id="wongBox">
-                <div class="stat-label">Play-All Signal</div>
+                <div class="stat-label" id="signalBoxLabel">Bet Signal</div>
                 <div class="stat-value signal-val" id="wongDisplay">MIN BET (-EV)</div>
                 <div class="stat-sub-line" id="signalBetSub">€5.00 (1.0x min)</div>
             </div>
@@ -222,9 +235,12 @@
                 <div class="deck-legend" id="deckLegend"></div>
             </section>
 
-            <!-- Right: Side Bets & Play-All Kelly Bankroll -->
+            <!-- Right: Side Bets & Betting / Micro-BR Ramp -->
             <section class="panel" id="panelSideKelly">
-                <h2>Play-All Kelly</h2>
+                <div class="panel-hdr-row">
+                    <h2 id="betPanelTitle">Betting &amp; Ramp</h2>
+                    <button type="button" class="micro-preset-btn" id="btnMicroPreset" title="Configure optimal non-Kelly micro-bankroll setup: €1–€5 Optimal Ramp, 1-in-2 Anti-Kick Skip, €1 chips, and Cold-Shoe Wong-Out (-0.8%)">Micro-BR 1–5€ (1-in-2)</button>
+                </div>
                 <div class="kelly-box">
                     <div class="kelly-grid-3">
                         <label class="kelly-field">
@@ -240,6 +256,45 @@
                             <input type="number" id="maxBetInput" min="1" step="1" value="100" class="bankroll-input">
                         </label>
                     </div>
+                    <div class="kelly-grid-2">
+                        <label class="kelly-field">
+                            <span>Sizing Mode</span>
+                            <select id="bettingModeSelect" class="pen-select">
+                                <option value="kelly" selected>Kelly (Bankroll)</option>
+                                <option value="ramp">Optimal Ramp (Non-Kelly)</option>
+                                <option value="step">Max-EV Step (Bang-Bang)</option>
+                            </select>
+                        </label>
+                        <label class="kelly-field">
+                            <span>Table Presence</span>
+                            <select id="skipPolicySelect" class="pen-select">
+                                <option value="playall" selected>Play-All (100%)</option>
+                                <option value="1in2">1-in-2 Anti-Kick (50%+)</option>
+                                <option value="1in3">1-in-3 Anti-Kick (33%+)</option>
+                                <option value="wongin">Wong-In (+EV Only)</option>
+                            </select>
+                        </label>
+                    </div>
+                    <div class="kelly-grid-2">
+                        <label class="kelly-field">
+                            <span>Cold-Shoe Exit</span>
+                            <select id="wongOutSelect" class="pen-select">
+                                <option value="-1.0000" selected>Stay at Table (Off)</option>
+                                <option value="-0.0100">Leave ≤ -1.0% (~TC -1)</option>
+                                <option value="-0.0080">Leave ≤ -0.8% (Rec.)</option>
+                                <option value="-0.0060">Leave ≤ -0.6% (Tight)</option>
+                            </select>
+                        </label>
+                        <label class="kelly-field">
+                            <span>Chip Rounding</span>
+                            <select id="chipStepSelect" class="pen-select">
+                                <option value="0" selected>Exact (€0.01)</option>
+                                <option value="0.5">€0.50 Chips</option>
+                                <option value="1">€1 Chips</option>
+                                <option value="5">€5 Chips</option>
+                            </select>
+                        </label>
+                    </div>
                     <div class="kelly-row">
                         <label for="penetrationSelect">Cut-Card Penetration</label>
                         <select id="penetrationSelect" class="pen-select">
@@ -252,8 +307,8 @@
                             <option value="0.85">85%</option>
                         </select>
                     </div>
-                    <div class="kelly-row">
-                        <label for="kellySlider">Risk appetite</label>
+                    <div class="kelly-row" id="sliderLabelRow">
+                        <label for="kellySlider" id="sliderTitleLabel">Risk appetite</label>
                         <span class="kelly-frac" id="kellyFracLabel">Quarter-Kelly (0.25)</span>
                     </div>
                     <input type="range" id="kellySlider" min="0" max="1" step="0.05" value="0.25">
@@ -262,9 +317,10 @@
                         <input type="checkbox" id="chkRiskAverse">
                     </div>
                     <div class="kelly-row">
-                        <span class="kelly-label">Play-All Bet</span>
+                        <span class="kelly-label" id="recBetLabel">Recommended Bet</span>
                         <span class="kelly-val kelly-highlight" id="kellyBetDisplay">€5.00 (1.0x min)</span>
                     </div>
+                    <div class="ramp-strip" id="rampSummaryDisplay" style="display:none;"></div>
                     <div class="kelly-row seated-only">
                         <span class="kelly-label">Table Seats / Pace</span>
                         <span class="kelly-val" id="seatPaceDisplay">1+0 · ρ 0.37 · 5.4 c/rd</span>
@@ -274,9 +330,14 @@
                         <span class="kelly-val" id="playAllMetaDisplay">—</span>
                     </div>
                     <div class="kelly-row">
+                        <span class="kelly-label">Play% · SCORE · P(2x)</span>
+                        <span class="kelly-val" id="microMetaDisplay">—</span>
+                    </div>
+                    <div class="kelly-row">
                         <span class="kelly-label">Instant Var / N0 / SCORE</span>
                         <span class="kelly-val" id="kellyMetaDisplay">1.27 / ∞ / 0.0</span>
                     </div>
+                    <div class="profile-advice" id="profileAdviceBanner" style="display:none;"></div>
                 </div>
 
                 <h3>Side Bets (+EV Detector)</h3>
@@ -365,6 +426,8 @@
                     <span><code>*</code>/<code>Q</code>→Q</span>
                     <span><code>-</code>/<code>K</code>→K</span>
                     <span><code>U</code>/<code>.</code>→Undo</span>
+                    <span><code>Z</code>→Played</span>
+                    <span><code>X</code>→Skipped</span>
                     <span class="hand-only"><code>+</code>/<code>Space</code>→Next Mode</span>
                     <span class="hand-only"><code>B/D/H/R/O</code>→Mode</span>
                     <span class="hand-only"><code>P</code>→Split</span>
@@ -453,6 +516,6 @@
         </div>
     </div>
 
-    <script src="app.js?v=9"></script>
+    <script src="app.js?v=10"></script>
 </body>
 </html>

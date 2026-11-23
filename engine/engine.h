@@ -182,16 +182,65 @@ struct Rules {
 };
 
 // ---------------------------------------------------------------------------
-// Play-All Betting & Table Limit Configuration
+// Betting Mode, Anti-Kick Skip Policy & Table Limit Configuration
 // ---------------------------------------------------------------------------
+enum class BettingMode : int {
+    Kelly = 0,       // Bankroll-scaled fractional Kelly (default, classic AP)
+    OptimalRamp = 1, // Non-Kelly Spread Ramp: auto-calibrated slope c* for [minBet, maxBet]
+    MaxEvStep = 2    // Non-Kelly Bang-Bang Step: minBet on forced -EV, maxBet immediately on +EV
+};
+
+inline const char* bettingModeName(BettingMode m) {
+    switch (m) {
+        case BettingMode::Kelly: return "kelly";
+        case BettingMode::OptimalRamp: return "ramp";
+        case BettingMode::MaxEvStep: return "step";
+        default: return "kelly";
+    }
+}
+
+enum class SkipPolicy : int {
+    PlayAll = 0,     // Play 100% of rounds (0 consecutive skips)
+    OneInTwo = 1,    // Anti-kick: play at least 1 hand every 2 rounds (max 1 consec skip)
+    OneInThree = 2,  // Anti-kick: play at least 1 hand every 3 rounds (max 2 consec skips)
+    WongInOnly = 3   // Pure Wong-In: sit out all -EV rounds, bet only when edge > 0
+};
+
+inline const char* skipPolicyName(SkipPolicy s) {
+    switch (s) {
+        case SkipPolicy::PlayAll: return "playall";
+        case SkipPolicy::OneInTwo: return "1in2";
+        case SkipPolicy::OneInThree: return "1in3";
+        case SkipPolicy::WongInOnly: return "wongin";
+        default: return "playall";
+    }
+}
+
+inline int maxConsecSkipsForPolicy(SkipPolicy s) {
+    switch (s) {
+        case SkipPolicy::PlayAll: return 0;
+        case SkipPolicy::OneInTwo: return 1;
+        case SkipPolicy::OneInThree: return 2;
+        case SkipPolicy::WongInOnly: return 9999;
+        default: return 0;
+    }
+}
+
 struct BettingConfig {
     double bankroll = 1000.0;
-    double kellyFraction = 0.25;  // Fractional Kelly (0..1)
-    double minBet = 5.0;          // Play-All table minimum bet (€/$)
+    double kellyFraction = 0.25;  // Kelly mode: fraction (0..1); OptimalRamp: 0=Min-RoR, 0.5=Max-SCORE, 1=Aggressive EV
+    double minBet = 5.0;          // Table minimum bet (€/$)
     double maxBet = 100.0;        // Table max bet / spread cap (€/$)
     double penetration = 0.50;    // Shoe penetration fraction (0.25..0.90)
     int playerSeats = 1;          // Simultaneous player (green) seats on seated tables (1..7)
     int otherSeats = 0;           // Other players' (blue) seats on seated tables (0..6)
+
+    // Non-Kelly Micro-Bankroll, Anti-Kick Skip-Hand & Cold-Shoe Wong-Out extensions
+    BettingMode bettingMode = BettingMode::Kelly;
+    SkipPolicy skipPolicy = SkipPolicy::PlayAll;
+    double chipStep = 0.0;        // Chip rounding increment (0 = exact cents; e.g. 0.5, 1.0, 5.0)
+    double wongOutEdge = -1.0;    // Cold-shoe table-exit threshold (e.g. -0.008; <= -0.20 disables)
+    int consecSkips = 0;          // Live consecutive skipped rounds (0 = skip token ready)
 };
 
 // ---------------------------------------------------------------------------
@@ -381,32 +430,45 @@ struct PreRoundMetrics {
     double multiHandGainPct = 0.0;   // Equal-RoR EV boost from k seats: k / (1 + (k-1)*rho) - 1
     std::string seatHint;            // Concise multi-hand / table-crowding tactical hint
     bool wongIn = false;             // true iff edge > 0 (positive-EV shoe)
-    std::string betSignal;           // "BET +EV" or "MIN BET (-EV)" or "SHOE EMPTY"
+    bool shouldSkip = false;         // true iff skipPolicy allows skipping this -EV round
+    bool mustPlayAntiKick = false;   // true iff -EV round where consecSkips >= maxSkips (must play minBet)
+    bool wongOut = false;            // true iff wongOutEdge enabled and edge <= wongOutEdge
+    int consecSkips = 0;             // Current consecutive skipped rounds
+    int maxConsecSkips = 0;          // Allowed consecutive skips under active SkipPolicy
+    double effectiveRampSlope = 0.0; // Effective slope c used in OptimalRamp mode (0 in Kelly)
+    double rampMaxEdge = 0.0;        // Positive edge where bet reaches maxBet in OptimalRamp mode
+    std::string betSignal;           // "BET +EV", "SKIP HAND", "MIN BET (MUST PLAY)", "LEAVE TABLE", "MIN BET (-EV)", "SHOE EMPTY"
 };
 
 // ---------------------------------------------------------------------------
-// Shoe-level Play-All Profitability Estimate (accounts for penetration, spread & crowding)
+// Shoe-level Profitability Profile (Play-All / 1-in-N Anti-Kick / Wong-Out / Non-Kelly)
 // ---------------------------------------------------------------------------
 struct PlayAllProfile {
     bool profitable = false;
     double baseEdge = 0.0;           // Fresh-shoe base edge
     double evPerHand = 0.0;          // Expected profit per table round across player's seats (€/$)
-    double evPer100Hands = 0.0;      // Expected profit per 100 rounds (€/$)
+    double evPer100Hands = 0.0;      // Expected profit per 100 table rounds (€/$)
     double evPerShoe = 0.0;          // Expected profit per full shoe (€/$)
-    double avgBet = 0.0;             // Average total Play-All bet per round (€/$)
-    double iba = 0.0;                // Initial Bet Advantage = evPerHand / avgBet
-    double sdPerHand = 0.0;          // Round SD in currency (€/$)
-    double shoeN0 = 0.0;             // Shoe-level N0 (rounds) = Var(round) / EV(round)^2
+    double avgBet = 0.0;             // Average total bet per PLAYED round (€/$)
+    double iba = 0.0;                // Initial Bet Advantage = totalProfit / totalWagered
+    double sdPerHand = 0.0;          // Played-round SD in currency (€/$)
+    double shoeN0 = 0.0;             // Shoe-level N0 (played rounds) = Var(played) / EV(played)^2
     double shoeScore = 0.0;          // Shoe-level Schlesinger SCORE = 1,000,000 / shoeN0
     double riskOfRuin = 1.0;         // Approximate infinite-horizon RoR (0..1)
-    double positiveCountFreq = 0.0;  // Fraction of rounds with shoe edge > 0
+    double positiveCountFreq = 0.0;  // Fraction of table rounds with shoe edge > 0
     double cardsPerRound = 5.4;      // Expected cards consumed per round: 2.7 * (1 + totalSeats)
-    int roundsPerShoe = 0;           // Expected rounds dealt before cut card
+    int roundsPerShoe = 0;           // Expected table rounds before cut card (or Wong-Out exit)
     double playerSharePct = 1.0;     // Share of shoe hands captured by player: k / (k + m)
     double multiHandCorr = 0.37;     // Fresh-shoe shared-dealer correlation rho (~0.37)
-    int minProfitableSpread = 0;     // Minimum 1:N spread needed for EV > 0 (0 if > 200)
+    int minProfitableSpread = 0;     // Minimum 1:N spread needed for EV > 0 under active policy (0 if > 200)
+    double playRate = 1.0;           // Fraction of table rounds played (1.0 Play-All, ~0.60 1-in-2, ~0.22 Wong-In)
+    double evPer100Played = 0.0;     // Expected profit per 100 PLAYED hands (€/$)
+    double probDoubleBankroll = 0.5; // Gambler's Ruin P(2B before 0) = 1 / (1 + RoR) (0.5 if EV=0, <0.5 if -EV)
+    double optimalRampSlope = 0.0;   // Auto-calibrated ramp slope c* (used in OptimalRamp mode)
+    double rampMaxEdge = 0.0;        // Edge where OptimalRamp hits maxBet (e.g. 0.0075 = +0.75%)
+    std::string rampSummary;         // Compact human-readable unit ramp ladder
     std::string verdict;             // "PROFITABLE", "MARGINAL", or "UNPROFITABLE"
-    std::string advice;              // Concrete recommendation (spread / penetration / bankroll / seats)
+    std::string advice;              // Concrete recommendation (spread / penetration / skip / bankroll / seats)
 };
 
 // ---------------------------------------------------------------------------
@@ -601,6 +663,32 @@ private:
     mutable double cachedGridRiskFrac_ = -1.0;
     mutable bool cachedGridPreDeal_ = false;
     mutable StrategyGrid cachedGrid_{};
+
+    // Cached Markov PlayAllProfile (depends only on rulesVersion_ + static BettingConfig fields)
+    struct ProfileCacheKey {
+        uint64_t rulesVer = 0;
+        double bankroll = -1.0;
+        double kellyFraction = -1.0;
+        double minBet = -1.0;
+        double maxBet = -1.0;
+        double penetration = -1.0;
+        int playerSeats = -1;
+        int otherSeats = -1;
+        BettingMode bettingMode = BettingMode::Kelly;
+        SkipPolicy skipPolicy = SkipPolicy::PlayAll;
+        double chipStep = -1.0;
+        double wongOutEdge = -1.0;
+        bool operator==(const ProfileCacheKey& o) const {
+            return rulesVer == o.rulesVer && bankroll == o.bankroll &&
+                   kellyFraction == o.kellyFraction && minBet == o.minBet &&
+                   maxBet == o.maxBet && penetration == o.penetration &&
+                   playerSeats == o.playerSeats && otherSeats == o.otherSeats &&
+                   bettingMode == o.bettingMode && skipPolicy == o.skipPolicy &&
+                   chipStep == o.chipStep && wongOutEdge == o.wongOutEdge;
+        }
+    };
+    mutable ProfileCacheKey cachedProfileKey_{};
+    mutable PlayAllProfile cachedProfile_{};
 
     void ensureBasicStrategy() const;
     void bumpVersion() { ++stateVersion_; }

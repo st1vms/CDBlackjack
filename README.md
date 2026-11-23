@@ -32,20 +32,15 @@ vanilla-JS frontend — no external runtime dependencies.
   - **Classic (Evo/Sisal 8D)**: 8D, S17, DAS, 1 Split, Peek, 50% pen (Perfect Pairs + 21+3).
   - **Land 6D (75% Pen)**: 6D, S17, DAS, 3 Splits, Late Surrender, Peek, 75% pen.
   - **Double Deck (2D)**: 2D, H17, DAS, 3 Splits, Peek, 65% pen.
-- **Play-All Multi-Hand Kelly Sizing, 7-Seat Bar & Shoe Profitability Check**:
-  - Computes exact **pre-round shoe edge**, **single-hand variance**, and
-    **shared-dealer multi-hand covariance (`ρ`)** across all 550 initial hands
-    (including Insurance variance/covariance), clamping Play-All bets cleanly to
-    `[Min Bet, Max Bet]` per seat with exact Schlesinger `SCORE = 1,000,000 / N0`.
+- **Play-All Kelly, Non-Kelly Optimal Ramp & Anti-Kick (`1-in-2`) Micro-Bankroll Mode**:
+  - Supports **Kelly (Bankroll-Scaled)**, **Optimal Ramp (Non-Kelly)** (Markov shoe solver that auto-calibrates the exact Min-RoR / Max-SCORE ramp across `[Min Bet, Max Bet]` with optional chip rounding), and **Max-EV Step (Bang-Bang)** sizing.
+  - Supports **Table Presence / Anti-Kick Policies** (`Play-All`, `1-in-2 Anti-Kick`, `1-in-3`, `Wong-In Only`) with a live `Played (Z)` / `Skipped (X)` tracker (`SKIP HAND` vs `MIN BET (MUST PLAY)`), optional **Cold-Shoe Wong-Out** (`Leave ≤ -0.6% / -0.8% / -1.0%`), **Side-Bet Skip Overrides** (e.g., `+EV` *Bust It* on Infinite 8D), and exact Gambler's Ruin `P(2x)` micro-bankroll telemetry.
   - **7-Seat Table Position Bar (`7 ← 1`)** in Classic / Land 6D / Double Deck
     presets (left-click = Your Seat green, right-click = Other Player blue, click
     again = neutral) drives exact **Multi-Hand Covariance Kelly** (`Cov ≈ 0.49`,
     `ρ ≈ 0.37` — the exact 73% rule, `+46% EV/rd` on 2 seats / `+72% EV/rd` on
     3 seats at equal RoR) and **Schlesinger table-crowding analysis**
     (`cards/round`, `rounds/shoe`, `EV/shoe`, and optimal seat-spreading hints).
-  - Live **Play-All Kelly** telemetry shows expected `EV / 100 rounds`, `EV / shoe`,
-    `Risk of Ruin`, table pace (`cards/round`, `rounds/shoe`), and instantaneous
-    `Var / N0 / SCORE`.
 - **Complete Deviation Detection & Hit-Bust Zone Verification**:
   - Computes exact rule-aware fresh-shoe Total-Dependent Basic Strategy for any
     rule combination (`1–8D`, `S17/H17`, `DAS/NDAS`, `Peek/ENHC`, `LS`, `6CC`,
@@ -104,6 +99,7 @@ vanilla-JS frontend — no external runtime dependencies.
 | `Tab` / `←` / `→` | Switch split hands (or step modes when not split) |
 | `Backspace` | Undo last card (global in Stream, active mode in Exact Hand) |
 | `U` or `.` / `,` | Undo last card globally |
+| `Z` / `X` | Mark round **Played** (resets skip counter) / **Skipped** (increments anti-kick skip counter) |
 | `Esc` | Clear pinned dealer column highlight in Strategy Grid |
 | `N` or `Enter` | End round (clears hands, keeps depleted shoe) |
 

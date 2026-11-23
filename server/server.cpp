@@ -278,6 +278,7 @@ struct SessionState {
         clearRoundHands(false);
         tableHits.clear();
         actionLog.clear();
+        betting.consecSkips = 0;
     }
 
     bj::Hand activePlayerHand() const {
@@ -451,6 +452,13 @@ std::string buildTelemetryJson(const SessionState& st) {
     out += ",\"multiHandGainPct\":" + jsonNum(t.preRound.multiHandGainPct, 4);
     out += ",\"seatHint\":\"" + jsonEscape(t.preRound.seatHint) + "\"";
     out += ",\"wongIn\":" + std::string(t.preRound.wongIn ? "true" : "false");
+    out += ",\"shouldSkip\":" + std::string(t.preRound.shouldSkip ? "true" : "false");
+    out += ",\"mustPlayAntiKick\":" + std::string(t.preRound.mustPlayAntiKick ? "true" : "false");
+    out += ",\"wongOut\":" + std::string(t.preRound.wongOut ? "true" : "false");
+    out += ",\"consecSkips\":" + std::to_string(t.preRound.consecSkips);
+    out += ",\"maxConsecSkips\":" + std::to_string(t.preRound.maxConsecSkips);
+    out += ",\"effectiveRampSlope\":" + jsonNum(t.preRound.effectiveRampSlope, 1);
+    out += ",\"rampMaxEdge\":" + jsonNum(t.preRound.rampMaxEdge, 5);
     out += ",\"betSignal\":\"" + jsonEscape(t.preRound.betSignal) + "\"";
     out += "}";
 
@@ -459,6 +467,7 @@ std::string buildTelemetryJson(const SessionState& st) {
     out += ",\"baseEdge\":" + jsonNum(t.playAll.baseEdge, 5);
     out += ",\"evPerHand\":" + jsonNum(t.playAll.evPerHand, 4);
     out += ",\"evPer100Hands\":" + jsonNum(t.playAll.evPer100Hands, 2);
+    out += ",\"evPer100Played\":" + jsonNum(t.playAll.evPer100Played, 2);
     out += ",\"evPerShoe\":" + jsonNum(t.playAll.evPerShoe, 2);
     out += ",\"avgBet\":" + jsonNum(t.playAll.avgBet, 2);
     out += ",\"iba\":" + jsonNum(t.playAll.iba, 5);
@@ -466,12 +475,17 @@ std::string buildTelemetryJson(const SessionState& st) {
     out += ",\"shoeN0\":" + jsonNum(t.playAll.shoeN0, 0);
     out += ",\"shoeScore\":" + jsonNum(t.playAll.shoeScore, 2);
     out += ",\"riskOfRuin\":" + jsonNum(t.playAll.riskOfRuin, 4);
+    out += ",\"probDoubleBankroll\":" + jsonNum(t.playAll.probDoubleBankroll, 4);
+    out += ",\"playRate\":" + jsonNum(t.playAll.playRate, 4);
     out += ",\"positiveCountFreq\":" + jsonNum(t.playAll.positiveCountFreq, 4);
     out += ",\"cardsPerRound\":" + jsonNum(t.playAll.cardsPerRound, 1);
     out += ",\"roundsPerShoe\":" + std::to_string(t.playAll.roundsPerShoe);
     out += ",\"playerSharePct\":" + jsonNum(t.playAll.playerSharePct, 4);
     out += ",\"multiHandCorr\":" + jsonNum(t.playAll.multiHandCorr, 4);
     out += ",\"minProfitableSpread\":" + std::to_string(t.playAll.minProfitableSpread);
+    out += ",\"optimalRampSlope\":" + jsonNum(t.playAll.optimalRampSlope, 1);
+    out += ",\"rampMaxEdge\":" + jsonNum(t.playAll.rampMaxEdge, 5);
+    out += ",\"rampSummary\":\"" + jsonEscape(t.playAll.rampSummary) + "\"";
     out += ",\"verdict\":\"" + jsonEscape(t.playAll.verdict) + "\"";
     out += ",\"advice\":\"" + jsonEscape(t.playAll.advice) + "\"";
     out += "}";
@@ -496,7 +510,11 @@ std::string buildTelemetryJson(const SessionState& st) {
     out += ",\"bestEv\":" + jsonNum(t.sideBets.bestSideBetEv);
     out += ",\"bestKelly\":" + jsonNum(t.sideBets.bestSideBetKelly);
     out += ",\"bestKellyAmount\":" + jsonNum(t.sideBets.bestSideBetKelly * bankroll, 2);
+    bool sbOverrideSkip = t.preRound.shouldSkip && t.sideBets.anySideBetProfitable &&
+                          ((t.preRound.edge + t.sideBets.bestSideBetEv) > 0.005);
     out += ",\"anyProfitable\":" + std::string(t.sideBets.anySideBetProfitable ? "true" : "false");
+    out += ",\"overrideSkip\":" + std::string(sbOverrideSkip ? "true" : "false");
+    out += ",\"combinedEv\":" + jsonNum(t.preRound.edge + t.sideBets.bestSideBetEv, 4);
     out += "}";
 
     out += ",\"kellyFraction\":" + jsonNum(st.betting.kellyFraction, 2);
@@ -504,6 +522,11 @@ std::string buildTelemetryJson(const SessionState& st) {
     out += ",\"minBet\":" + jsonNum(st.betting.minBet, 2);
     out += ",\"maxBet\":" + jsonNum(st.betting.maxBet, 2);
     out += ",\"penetration\":" + jsonNum(st.betting.penetration, 2);
+    out += ",\"bettingMode\":\"" + std::string(bj::bettingModeName(st.betting.bettingMode)) + "\"";
+    out += ",\"skipPolicy\":\"" + std::string(bj::skipPolicyName(st.betting.skipPolicy)) + "\"";
+    out += ",\"chipStep\":" + jsonNum(st.betting.chipStep, 2);
+    out += ",\"wongOutEdge\":" + jsonNum(st.betting.wongOutEdge, 4);
+    out += ",\"consecSkips\":" + std::to_string(st.betting.consecSkips);
     out += ",\"riskAverse\":" + std::string(st.riskAverse ? "true" : "false");
     out += ",\"gridPreDeal\":" + std::string(st.gridPreDeal ? "true" : "false");
 
@@ -687,6 +710,7 @@ int main(int argc, char** argv) {
                     state->clearRoundHands(false);
                     state->tableHits.clear();
                     state->actionLog.clear();
+                    state->betting.consecSkips = 0;
                 }
                 state->syncSeatsToBetting();
             } else if (type == "seats") {
@@ -747,6 +771,7 @@ int main(int argc, char** argv) {
                     state->clearRoundHands(false);
                     state->tableHits.clear();
                     state->actionLog.clear();
+                    state->betting.consecSkips = 0;
                 }
                 state->syncSeatsToBetting();
             } else if (type == "kelly") {
@@ -771,11 +796,62 @@ int main(int argc, char** argv) {
                 if (jsonGetDouble(msg, "penetration", pen)) {
                     state->betting.penetration = std::clamp(pen, 0.25, 0.90);
                 }
+                std::string bm;
+                if (jsonGetString(msg, "bettingMode", bm)) {
+                    if (bm == "ramp") state->betting.bettingMode = bj::BettingMode::OptimalRamp;
+                    else if (bm == "step") state->betting.bettingMode = bj::BettingMode::MaxEvStep;
+                    else state->betting.bettingMode = bj::BettingMode::Kelly;
+                }
+                std::string sp;
+                if (jsonGetString(msg, "skipPolicy", sp)) {
+                    if (sp == "1in2") state->betting.skipPolicy = bj::SkipPolicy::OneInTwo;
+                    else if (sp == "1in3") state->betting.skipPolicy = bj::SkipPolicy::OneInThree;
+                    else if (sp == "wongin") state->betting.skipPolicy = bj::SkipPolicy::WongInOnly;
+                    else state->betting.skipPolicy = bj::SkipPolicy::PlayAll;
+                    int maxSk = bj::maxConsecSkipsForPolicy(state->betting.skipPolicy);
+                    if (maxSk == 0) state->betting.consecSkips = 0;
+                    else state->betting.consecSkips = std::min(state->betting.consecSkips, maxSk);
+                }
+                double cs;
+                if (jsonGetDouble(msg, "chipStep", cs) && cs >= 0.0) {
+                    state->betting.chipStep = std::clamp(cs, 0.0, 100.0);
+                }
+                double wo;
+                if (jsonGetDouble(msg, "wongOutEdge", wo)) {
+                    state->betting.wongOutEdge = std::clamp(wo, -1.0, 0.0);
+                }
+                int csk;
+                if (jsonGetInt(msg, "consecSkips", csk)) {
+                    int maxSk = std::max(0, bj::maxConsecSkipsForPolicy(state->betting.skipPolicy));
+                    state->betting.consecSkips = std::clamp(csk, 0, maxSk);
+                }
                 bool ra;
                 if (jsonGetBool(msg, "riskAverse", ra)) {
                     state->riskAverse = ra;
                 }
+            } else if (type == "micro_preset") {
+                double br = 100.0;
+                jsonGetDouble(msg, "bankroll", br);
+                state->betting.bankroll = std::max(10.0, br);
+                state->betting.minBet = 1.0;
+                state->betting.maxBet = 5.0;
+                state->betting.bettingMode = bj::BettingMode::OptimalRamp;
+                state->betting.skipPolicy = bj::SkipPolicy::OneInTwo;
+                state->betting.chipStep = 1.0;
+                state->betting.kellyFraction = 0.25;  // Balanced Min-RoR / Max-SCORE
+                state->betting.wongOutEdge = -0.008;  // Cold-shoe exit (~TC <= -1)
+                state->betting.consecSkips = 0;
+            } else if (type == "round_played") {
+                state->betting.consecSkips = 0;
+                state->clearRoundHands(true);
+            } else if (type == "round_skipped") {
+                int maxSk = bj::maxConsecSkipsForPolicy(state->betting.skipPolicy);
+                if (maxSk > 0 && state->betting.skipPolicy != bj::SkipPolicy::WongInOnly) {
+                    state->betting.consecSkips = std::min(maxSk, state->betting.consecSkips + 1);
+                }
+                state->clearRoundHands(true);
             } else if (type == "round_end") {
+                state->betting.consecSkips = 0;
                 state->clearRoundHands(true);
             } else if (type == "reset") {
                 state->resetAll();

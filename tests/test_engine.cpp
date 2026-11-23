@@ -906,6 +906,92 @@ int main() {
                   "1 green + 5 blue seats gives 16.67% shoe share");
     }
 
+    // -----------------------------------------------------------------------
+    // 16. Micro-Bankroll Non-Kelly Optimal Ramp, 1-in-2 Anti-Kick & Wong-Out
+    // -----------------------------------------------------------------------
+    {
+        CdEngine inf(Rules::infinitePreset());
+
+        // 16a. Kelly at €100 micro-BR on €1-€5 Infinite 8D 50% pen stays clamped & unprofitable
+        BettingConfig microKelly{100.0, 0.50, 1.0, 5.0, 0.50, 1, 0,
+                                 BettingMode::Kelly, SkipPolicy::PlayAll, 1.0, -1.0, 0};
+        auto paMicroKelly = inf.playAllProfile(microKelly);
+        check(!paMicroKelly.profitable && paMicroKelly.verdict == "UNPROFITABLE",
+              "Micro-BR (€100) Kelly Play-All on 8D 50% pen is unprofitable");
+
+        // 16b. Non-Kelly Optimal Ramp + 1-in-2 Anti-Kick on €1-€5 turns strictly +EV!
+        BettingConfig micro12{100.0, 0.25, 1.0, 5.0, 0.50, 1, 0,
+                              BettingMode::OptimalRamp, SkipPolicy::OneInTwo, 1.0, -1.0, 0};
+        auto paMicro12 = inf.playAllProfile(micro12);
+        check(paMicro12.profitable && paMicro12.evPer100Played > 0.15 && paMicro12.evPer100Hands > 0.08,
+              "Micro-BR (€100) €1-€5 Optimal Ramp + 1-in-2 Anti-Kick is strictly +EV on Infinite 8D 50% pen");
+        check(paMicro12.playRate > 0.55 && paMicro12.playRate < 0.66,
+              "1-in-2 Anti-Kick plays ~60% of table rounds");
+        check(paMicro12.probDoubleBankroll > 0.50 && paMicro12.riskOfRuin < 1.0,
+              "1-in-2 +EV micro-BR has P(2x) > 50% and RoR < 100%");
+        check(!paMicro12.rampSummary.empty() && paMicro12.optimalRampSlope > 100.0,
+              "OptimalRamp auto-calibrates finite slope c* and populates rampSummary");
+
+        // 16c. Adding Cold-Shoe Wong-Out (-0.8%) boosts EV, SCORE, and P(2x) while cutting RoR
+        BettingConfig microWo = micro12;
+        microWo.wongOutEdge = -0.008;
+        auto paMicroWo = inf.playAllProfile(microWo);
+        check(paMicroWo.profitable && paMicroWo.evPer100Played > paMicro12.evPer100Played * 1.5,
+              "Cold-Shoe Wong-Out (-0.8%) boosts 1-in-2 EV/100 played by > +50%");
+        check(paMicroWo.shoeScore > paMicro12.shoeScore * 2.0 && paMicroWo.riskOfRuin < paMicro12.riskOfRuin,
+              "Cold-Shoe Wong-Out (> 2x SCORE) strictly reduces micro-BR RoR");
+
+        // 16d. Live Anti-Kick Skip State Machine & Wong-Out Signal in preRoundMetrics()
+        auto pmSkip = inf.preRoundMetrics(microWo);  // fresh shoe (-0.46%), consecSkips=0 -> SKIP HAND
+        check(pmSkip.shouldSkip && !pmSkip.mustPlayAntiKick && !pmSkip.wongOut &&
+              pmSkip.betSignal == "SKIP HAND" && pmSkip.recommendedBet == 0.0,
+              "1-in-2 fresh -EV round with skip token ready signals SKIP HAND (€0)");
+
+        BettingConfig microMust = microWo;
+        microMust.consecSkips = 1;
+        auto pmMust = inf.preRoundMetrics(microMust);
+        check(!pmMust.shouldSkip && pmMust.mustPlayAntiKick && !pmMust.wongOut &&
+              pmMust.betSignal == "MIN BET (MUST PLAY)" && std::fabs(pmMust.recommendedBet - 1.0) < 1e-9,
+              "1-in-2 fresh -EV round after 1 skip signals MIN BET (MUST PLAY) (€1)");
+
+        // Cold shoe drops below -0.8% -> LEAVE TABLE (-EV)
+        CdEngine coldInf(Rules::infinitePreset());
+        depleteHigh(coldInf, 6);
+        auto pmLeave = coldInf.preRoundMetrics(microMust);
+        check(pmLeave.wongOut && pmLeave.betSignal == "LEAVE TABLE (-EV)" && pmLeave.recommendedBet == 0.0,
+              "Cold shoe below wongOutEdge signals LEAVE TABLE (-EV) even if anti-kick was due");
+
+        // Positive shoe ramps cleanly in €1 chip steps on €100 micro-BR, and RA doesn't reject 11 vs 9!
+        CdEngine hotInf(Rules::infinitePreset());
+        depleteLow(hotInf, 10);
+        auto pmHot = hotInf.preRoundMetrics(micro12);
+        check(pmHot.wongIn && pmHot.betSignal == "BET +EV" && pmHot.recommendedBet >= 2.0 && pmHot.recommendedBet <= 5.0,
+              "OptimalRamp ramps bet above €1 min on +EV shoe even with €100 bankroll");
+        checkNear(pmHot.recommendedBet, std::round(pmHot.recommendedBet), 1e-9,
+                  "Chip rounding (€1 step) produces exact integer euro bets");
+        check(pmHot.marginalRiskFrac < 0.02,
+              "Non-Kelly micro-BR anchors RA exposure so overbetting doesn't blow up riskFrac");
+
+        Hand h11{R_6, R_5};
+        HandOptions raMicro{};
+        raMicro.riskAverse = true;
+        raMicro.riskBetFraction = std::max(0.0025, pmHot.marginalRiskFrac);
+        check(hotInf.evaluate(h11, R_9, raMicro).best == Action::Double,
+              "RA mode in Non-Kelly micro-BR still Doubles core 11 vs 9");
+
+        // MaxEvStep immediately bets maxBet on any +EV
+        BettingConfig stepCfg = micro12;
+        stepCfg.bettingMode = BettingMode::MaxEvStep;
+        auto pmStep = hotInf.preRoundMetrics(stepCfg);
+        checkNear(pmStep.recommendedBet, 5.0, 1e-9, "MaxEvStep bets maxBet (€5) immediately on +EV");
+
+        // Classic 8D 50% pen €1-€5 with 1-in-2 + OptimalRamp is also strictly +EV
+        CdEngine cls8(Rules::classicPreset(false, 1));
+        auto paCls12 = cls8.playAllProfile(micro12);
+        check(paCls12.profitable && paCls12.evPer100Played > 0.10,
+              "Classic 8D 50% pen €1-€5 Optimal Ramp + 1-in-2 Anti-Kick is strictly +EV");
+    }
+
     std::cout << "All " << g_passed << " verification checks passed!\n";
     return 0;
 }

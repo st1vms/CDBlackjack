@@ -13,7 +13,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Instructions — Blackjack CD Advantage Engine</title>
-    <link rel="stylesheet" href="style.css?v=16">
+    <link rel="stylesheet" href="style.css?v=17">
 </head>
 <body>
     <div class="app docs-app">
@@ -196,12 +196,12 @@
             <ul>
                 <li><strong>Perfect Pairs (Classic 8D 50%):</strong> Perfect <code>25:1</code>, Colored <code>12:1</code>, Mixed <code>6:1</code> (fresh 8D RTP: <code>95.90%</code>).</li>
                 <li><strong>Any Pair (Infinite):</strong> Suited <code>25:1</code>, Unsuited <code>8:1</code> (fresh 8D RTP: <code>95.90%</code>).</li>
-                <li><strong>Bust It (Infinite):</strong> Dealer busts with 3 cards <code>1:1</code>, 4 cards <code>2:1</code>, 5 cards <code>9:1</code>, 6 cards <code>50:1</code>, 7 cards <code>100:1</code>, 8+ cards <code>250:1</code>, plus exact Evolution <strong>Player-Blackjack automatic push</strong> rule (fresh 8D RTP: <code>94.12%</code>). Once the dealer up-card is entered, a live conditional bust probability is also displayed for reference.</li>
-                <li><strong>Hot 3 (Infinite):</strong> <code>7-7-7</code> <code>100:1</code>, 21 suited <code>20:1</code>, 21 unsuited <code>4:1</code>, total 20 <code>2:1</code>, total 19 <code>1:1</code> (fresh 8D RTP: <code>94.60%</code>).</li>
+                <li><strong>Bust It (Infinite):</strong> Dealer busts with 3 cards <code>1:1</code>, 4 cards <code>2:1</code>, 5 cards <code>9:1</code>, 6 cards <code>50:1</code>, 7 cards <code>100:1</code>, 8+ cards <code>250:1</code>, plus exact Evolution <strong>Player-Blackjack automatic push</strong> rule (fresh 8D RTP: <code>94.12%</code>). Displays the exact live pre-deal <code>3c / 4c / 5c / 6c+</code> bust breakdown and remaining <code>2/3/A</code> fuel surplus (plus live dealer-upcard bust odds once dealt).</li>
+                <li><strong>Hot 3 (Infinite):</strong> <code>7-7-7</code> <code>100:1</code>, 21 suited <code>20:1</code>, 21 unsuited <code>4:1</code>, total 20 <code>2:1</code>, total 19 <code>1:1</code> (fresh 8D RTP: <code>94.60%</code>). Displays the exact live pre-deal <code>19–20 / 21 / 777</code> hit odds and remaining <code>7/A</code> fuel surplus.</li>
                 <li><strong>21+3 (All Modes):</strong> Suited Trips <code>100:1</code>, Straight Flush <code>40:1</code>, Three of a Kind <code>30:1</code>, Straight <code>10:1</code>, Flush <code>5:1</code> (fresh 8D RTP: <code>96.30%</code>).</li>
             </ul>
             <p class="docs-note">
-                Whenever any applicable side bet crosses above <code>0.00%</code> EV, the Side Bets banner switches to green (<code>BET NOW (+EV)</code>). In <strong>Infinite (Evo 8D 50%)</strong> mode, enable <strong>Combine Bust It (+EV &amp; RoR)</strong> (included automatically in the <code>Micro-BR 1–5€</code> preset) to integrate covariance-aware <strong>Bust It</strong> sizing (<code>Cov(Main, BustIt) = +0.8834</code>, <code>ρ = +0.241</code>): the engine automatically trims the side bet when you already have a large main bet on the table, upgrades <code>SKIP HAND</code> into <code>SNIPE BUST IT</code> whenever min-main + optimal <code>Bust It</code> yields <code>&gt; +0.5%</code> net combined IBA (resetting your anti-kick skip token!), and folds the exact combined Main + <code>Bust It</code> EV and RoR into the shoe profitability profile.
+                Side-bet lights transition from <strong>Red</strong> (cold) → <strong>Amber / <code>WARMING UP</code></strong> (once EV climbs above <code>−2.0%</code>, approaching breakeven) → <strong>Green / <code>BET NOW (+EV)</code></strong> (above <code>0.00%</code>). In <strong>Infinite (Evo 8D 50%)</strong> mode, enable <strong>Combine Bust It (+EV &amp; RoR)</strong> (included automatically in the <code>Micro-BR 1–5€</code> preset) to integrate covariance-aware <strong>Bust It</strong> sizing (<code>Cov(Main, BustIt) = +0.8834</code>, <code>ρ = +0.241</code>): the engine automatically trims the side bet when you already have a large main bet on the table, upgrades <code>SKIP HAND</code> into <code>SNIPE BUST IT</code> whenever min-main + optimal <code>Bust It</code> yields <code>&gt; +0.5%</code> net combined IBA (resetting your anti-kick skip token!), and folds the exact combined Main + <code>Bust It</code> EV and RoR into the shoe profitability profile.
             </p>
         </section>
 

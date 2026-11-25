@@ -362,6 +362,19 @@ struct SideBetResults {
     double liveDealerBustProb = 0.0;
     double liveBustItEv = 0.0;
 
+    // Exact pre-deal Bust It card-count breakdown (Player-BJ-push adjusted; sums to bustIt.winProb)
+    double bustProb3c = 0.0;           // 3-card dealer bust (1:1)
+    double bustProb4c = 0.0;           // 4-card dealer bust (2:1)
+    double bustProb5c = 0.0;           // 5-card dealer bust (9:1)
+    double bustProb6Plus = 0.0;        // 6+ card dealer bust (50:1 / 100:1 / 250:1)
+    double bustLowDensityDelta = 0.0;  // Remaining density delta of 2/3/A vs fresh (3/13)
+
+    // Exact pre-deal Hot 3 tier breakdown (sums to hot3.winProb)
+    double hot3Prob19_20 = 0.0;        // Total 19 (1:1) or 20 (2:1)
+    double hot3Prob21 = 0.0;           // Total 21 suited (20:1) or unsuited (4:1), excl. 7-7-7
+    double hot3Prob777 = 0.0;          // 7-7-7 (100:1)
+    double hot3FuelDensityDelta = 0.0; // Remaining density delta of 7/A vs fresh (2/13)
+
     // Best pre-round side bet among those applicable in the active preset
     std::string bestSideBetId;
     std::string bestSideBetName;

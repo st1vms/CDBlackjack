@@ -398,9 +398,12 @@
         el.className = 'ev-val ' + (v >= 0 ? 'ev-pos' : 'ev-neg');
     }
 
+    const SIDEBET_WARM_THRESH = -0.020;
+
     function setLight(el, ev) {
         if (ev === null || ev === undefined || !isFinite(ev)) { el.className = 'light'; return; }
-        el.className = 'light ' + (ev > 0 ? 'green' : 'red');
+        const cls = ev > 0 ? 'green' : (ev > SIDEBET_WARM_THRESH ? 'warm' : 'red');
+        el.className = 'light ' + cls;
     }
 
     function renderCardChips(el, list) {
@@ -1249,6 +1252,9 @@
                 ? ` | Cov-Optimal: €${bustRec.toFixed(2)}`
                 : ` | Kelly: ${fmt(sb.bestKelly * 100, 2)}% / €${fmt(sb.bestKellyAmount, 2)}`;
             bestSideBetBanner.textContent = `BET NOW (+EV): ${sb.bestName} (${fmtPct(sb.bestEv, 2)}${covTxt})`;
+        } else if (isFinite(sb.bestEv) && sb.bestEv > SIDEBET_WARM_THRESH) {
+            bestSideBetBanner.className = 'sidebet-banner warming';
+            bestSideBetBanner.textContent = `WARMING UP: ${sb.bestName || '—'} (${fmtPct(sb.bestEv, 2)}) — approaching +EV`;
         } else {
             bestSideBetBanner.className = 'sidebet-banner';
             bestSideBetBanner.textContent = `SKIP SIDE BETS (Closest: ${sb.bestName || '—'} ${fmtPct(sb.bestEv, 2)})`;
@@ -1258,14 +1264,16 @@
             const row = $(rowId);
             if (!data || !data.applicable) {
                 row.classList.add('sb-hidden');
-                row.classList.remove('sb-hot');
+                row.classList.remove('sb-hot', 'sb-warm');
                 return;
             }
+            const isWarm = !data.profitable && isFinite(data.ev) && data.ev > SIDEBET_WARM_THRESH;
             row.classList.remove('sb-hidden');
             row.classList.toggle('sb-hot', !!data.profitable);
+            row.classList.toggle('sb-warm', isWarm);
             const evEl = $(evId);
             evEl.textContent = fmtPct(data.ev, 2);
-            evEl.className = 'sidebet-ev ' + (data.ev > 0 ? 'ev-pos' : 'ev-neg');
+            evEl.className = 'sidebet-ev ' + (data.ev > 0 ? 'ev-pos' : (isWarm ? 'ev-warm' : 'ev-neg'));
             setLight($(lightId), data.ev);
             $(metaId).textContent = `Win: ${(data.winProb * 100).toFixed(2)}% · Kelly: ${data.profitable ? (data.kellyUnits * 100).toFixed(2) + '% (€' + fmt(data.kellyAmount, 2) + ')' : '0'}`;
         };
@@ -1275,6 +1283,33 @@
         renderSideBet('sb-bustIt', 'evBustIt', 'metaBustIt', 'lightBustIt', sb.bustIt);
         renderSideBet('sb-hot3', 'evHot3', 'metaHot3', 'lightHot3', sb.hot3);
         renderSideBet('sb-twentyOnePlus3', 'ev21Plus3', 'meta21Plus3', 'light21Plus3', sb.twentyOnePlus3);
+
+        const detailBustEl = $('detailBustIt');
+        if (detailBustEl && sb.bustIt && sb.bustIt.applicable) {
+            const p3 = (sb.bustProb3c || 0) * 100;
+            const p4 = (sb.bustProb4c || 0) * 100;
+            const p5 = (sb.bustProb5c || 0) * 100;
+            const p6p = (sb.bustProb6Plus || 0) * 100;
+            const dLow = (sb.bustLowDensityDelta || 0) * 100;
+            const dLowStr = (dLow >= 0 ? '+' : '') + dLow.toFixed(1) + '%';
+            detailBustEl.textContent = `3c ${p3.toFixed(1)}% · 4c ${p4.toFixed(1)}% · 5c ${p5.toFixed(2)}% · 6c+ ${p6p.toFixed(2)}% · 2/3/A ${dLowStr}`;
+            detailBustEl.className = 'sidebet-sub sb-detail' +
+                (sb.bustIt.profitable ? ' sb-detail-hot' : (sb.bustIt.ev > SIDEBET_WARM_THRESH ? ' sb-detail-warm' : ''));
+            detailBustEl.title = `Pre-deal dealer bust odds: 3-card (1:1) ${p3.toFixed(2)}%, 4-card (2:1) ${p4.toFixed(2)}%, 5-card (9:1) ${p5.toFixed(2)}%, 6+ cards (50–250:1) ${p6p.toFixed(2)}%. Surplus of 2/3/A (${dLowStr} vs fresh) drives multi-card busts.`;
+        }
+
+        const detailHot3El = $('detailHot3');
+        if (detailHot3El && sb.hot3 && sb.hot3.applicable) {
+            const p1920 = (sb.hot3Prob19_20 || 0) * 100;
+            const p21 = (sb.hot3Prob21 || 0) * 100;
+            const p777 = (sb.hot3Prob777 || 0) * 100;
+            const dFuel = (sb.hot3FuelDensityDelta || 0) * 100;
+            const dFuelStr = (dFuel >= 0 ? '+' : '') + dFuel.toFixed(1) + '%';
+            detailHot3El.textContent = `19–20 ${p1920.toFixed(1)}% · 21 ${p21.toFixed(2)}% · 777 ${p777.toFixed(3)}% · 7/A ${dFuelStr}`;
+            detailHot3El.className = 'sidebet-sub sb-detail' +
+                (sb.hot3.profitable ? ' sb-detail-hot' : (sb.hot3.ev > SIDEBET_WARM_THRESH ? ' sb-detail-warm' : ''));
+            detailHot3El.title = `Pre-deal Hot 3 odds: 19–20 (1–2:1) ${p1920.toFixed(2)}%, 21 (4–20:1) ${p21.toFixed(2)}%, 7-7-7 (100:1) ${p777.toFixed(3)}%. Surplus of 7s & Aces (${dFuelStr} vs fresh) drives Hot 3 +EV.`;
+        }
 
         const liveBustEl = $('liveBustIt');
         if (sb.bustIt && sb.bustIt.applicable && t.dealerUp) {

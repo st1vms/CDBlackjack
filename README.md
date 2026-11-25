@@ -53,8 +53,8 @@ vanilla-JS frontend — no external runtime dependencies.
     (`Rh → Rs` / `D ↔ Ds`), and Risk-Averse deviations in both the
     **Live Active Deviations** bar and the **Live CD Strategy Grid**
     (`Post-Deal` / `Pre-Deal` modes, with exact `Δ(S−H)` margin tooltips).
-- **Side Bets `+EV` Detector** (fast rank-only input with exact Bayesian suit probabilities):
-  - **Infinite Mode**: Any Pair (`25:1 / 8:1`, 95.90% RTP), Bust It (`1:1..250:1` with exact Player-BJ Push rule, 94.12% RTP), Hot 3 (`100/20/4/2/1`, 94.60% RTP), 21+3 (`100/40/30/10/5`, 96.30% RTP).
+- **Side Bets `+EV` Detector** (fast rank-only input with exact Bayesian suit probabilities, amber `WARMING UP (> -2.0%)` → green `BET NOW (+EV)` lights, and live pre-deal breakdowns):
+  - **Infinite Mode**: Any Pair (`25:1 / 8:1`, 95.90% RTP), Bust It (`1:1..250:1` with exact Player-BJ Push rule, 94.12% RTP, live `3c / 4c / 5c / 6c+` bust breakdown & `2/3/A` fuel delta), Hot 3 (`100/20/4/2/1`, 94.60% RTP, live `19–20 / 21 / 777` odds & `7/A` fuel delta), 21+3 (`100/40/30/10/5`, 96.30% RTP).
   - **Classic 8D Mode**: Perfect Pairs (`25/12/6`, 95.90% RTP), 21+3 (96.30% RTP).
 
 ---

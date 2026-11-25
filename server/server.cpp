@@ -517,6 +517,15 @@ std::string buildTelemetryJson(const SessionState& st) {
     out += ",\"twentyOnePlus3\":" + sideBetJson(t.sideBets.twentyOnePlus3, bankroll);
     out += ",\"liveDealerBustProb\":" + jsonNum(t.sideBets.liveDealerBustProb);
     out += ",\"liveBustItEv\":" + jsonNum(t.sideBets.liveBustItEv);
+    out += ",\"bustProb3c\":" + jsonNum(t.sideBets.bustProb3c, 5);
+    out += ",\"bustProb4c\":" + jsonNum(t.sideBets.bustProb4c, 5);
+    out += ",\"bustProb5c\":" + jsonNum(t.sideBets.bustProb5c, 5);
+    out += ",\"bustProb6Plus\":" + jsonNum(t.sideBets.bustProb6Plus, 5);
+    out += ",\"bustLowDensityDelta\":" + jsonNum(t.sideBets.bustLowDensityDelta, 4);
+    out += ",\"hot3Prob19_20\":" + jsonNum(t.sideBets.hot3Prob19_20, 5);
+    out += ",\"hot3Prob21\":" + jsonNum(t.sideBets.hot3Prob21, 5);
+    out += ",\"hot3Prob777\":" + jsonNum(t.sideBets.hot3Prob777, 5);
+    out += ",\"hot3FuelDensityDelta\":" + jsonNum(t.sideBets.hot3FuelDensityDelta, 4);
     out += ",\"bestId\":\"" + jsonEscape(t.sideBets.bestSideBetId) + "\"";
     out += ",\"bestName\":\"" + jsonEscape(t.sideBets.bestSideBetName) + "\"";
     out += ",\"bestEv\":" + jsonNum(t.sideBets.bestSideBetEv);

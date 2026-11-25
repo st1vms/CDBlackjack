@@ -431,6 +431,11 @@ tr.best-row td {
     border-color: var(--green);
     color: var(--green);
 }
+.sidebet-banner.warming {
+    background: rgba(255, 165, 2, 0.14);
+    border-color: var(--orange);
+    color: var(--orange);
+}
 
 .sidebet {
     display: flex;
@@ -446,13 +451,21 @@ tr.best-row td {
     border-color: var(--green);
     background: rgba(0, 230, 118, 0.08);
 }
+.sidebet.sb-warm {
+    border-color: var(--orange);
+    background: rgba(255, 165, 2, 0.08);
+}
 .sidebet.sb-hidden { display: none; }
 .sidebet-name { font-size: 0.85rem; font-weight: 600; }
 .sb-pay { font-size: 0.72rem; color: var(--muted); font-weight: 400; }
 .sidebet-sub { font-family: var(--mono); font-size: 0.73rem; color: var(--muted); margin-top: 2px; }
+.sb-detail { font-size: 0.69rem; color: #b5c0d0; }
+.sb-detail.sb-detail-warm { color: var(--orange); }
+.sb-detail.sb-detail-hot { color: var(--green); }
 .live-bust { color: var(--accent); }
 .sidebet-right { display: flex; align-items: center; gap: 8px; }
 .sidebet-ev { font-family: var(--mono); font-weight: bold; font-size: 0.88rem; }
+.ev-warm { color: var(--orange); }
 .light {
     width: 12px;
     height: 12px;
@@ -460,6 +473,7 @@ tr.best-row td {
     background: #444;
 }
 .light.green { background: var(--green); box-shadow: 0 0 8px var(--green); }
+.light.warm { background: var(--orange); box-shadow: 0 0 8px var(--orange); }
 .light.red { background: var(--red); }
 
 /* Kelly */

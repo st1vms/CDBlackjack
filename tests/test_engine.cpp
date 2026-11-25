@@ -1457,6 +1457,41 @@ int main() {
               "Combined Main + Bust It strictly improves SCORE, lowers RoR, and raises P(2x)");
         check(paCombined.rampSummary.find("+ Bust It") != std::string::npos,
               "Combined Bust It appends '+ Bust It' to rampSummary");
+
+        // Pre-deal Bust It & Hot 3 breakdown sum identities and fuel-density drivers
+        auto sbFresh0 = freshInf.sideBets(R_NONE, 0.25);
+        checkNear(sbFresh0.bustProb3c + sbFresh0.bustProb4c + sbFresh0.bustProb5c + sbFresh0.bustProb6Plus,
+                  sbFresh0.bustIt.winProb, 1e-12,
+                  "Pre-deal Bust It 3c+4c+5c+6c+ probabilities sum identically to bustIt.winProb");
+        checkNear(sbFresh0.hot3Prob19_20 + sbFresh0.hot3Prob21 + sbFresh0.hot3Prob777,
+                  sbFresh0.hot3.winProb, 1e-12,
+                  "Pre-deal Hot 3 19-20+21+777 probabilities sum identically to hot3.winProb");
+        checkNear(sbFresh0.bustLowDensityDelta, 0.0, 1e-12, "Fresh shoe Bust It 2/3/A fuel delta == 0");
+        checkNear(sbFresh0.hot3FuelDensityDelta, 0.0, 1e-12, "Fresh shoe Hot 3 7/A fuel delta == 0");
+
+        // Depleting 7/8/9/10 boosts Bust It 5c & 6c+ probabilities and positive 2/3/A fuel delta
+        CdEngine bustFuel(Rules::infinitePreset());
+        for (Rank r : {R_7, R_8, R_9, R_10}) {
+            for (int k = 0; k < 24; ++k) bustFuel.recordCard(r);
+        }
+        auto sbBustFuel = bustFuel.sideBets(R_NONE, 0.25);
+        checkNear(sbBustFuel.bustProb3c + sbBustFuel.bustProb4c + sbBustFuel.bustProb5c + sbBustFuel.bustProb6Plus,
+                  sbBustFuel.bustIt.winProb, 1e-12,
+                  "Depleted shoe Bust It breakdown still sums identically to bustIt.winProb");
+        check(sbBustFuel.bustProb6Plus > sbFresh0.bustProb6Plus * 1.4 && sbBustFuel.bustLowDensityDelta > 0.05,
+              "Depleting 7/8/9/10 strongly raises Bust It 6c+ bust odds and 2/3/A fuel delta");
+
+        // Depleting 2/3/4/10 boosts Hot 3 777 odds and positive 7/A fuel delta
+        CdEngine hotFuel(Rules::infinitePreset());
+        for (Rank r : {R_2, R_3, R_4, R_10}) {
+            for (int k = 0; k < 24; ++k) hotFuel.recordCard(r);
+        }
+        auto sbHotFuel = hotFuel.sideBets(R_NONE, 0.25);
+        checkNear(sbHotFuel.hot3Prob19_20 + sbHotFuel.hot3Prob21 + sbHotFuel.hot3Prob777,
+                  sbHotFuel.hot3.winProb, 1e-12,
+                  "Depleted shoe Hot 3 breakdown still sums identically to hot3.winProb");
+        check(sbHotFuel.hot3Prob777 > sbFresh0.hot3Prob777 * 2.0 && sbHotFuel.hot3FuelDensityDelta > 0.04,
+              "Depleting 2/3/4/10 more than doubles Hot 3 7-7-7 odds and raises 7/A fuel delta");
     }
 
     std::cout << "All " << g_passed << " verification checks passed!\n";

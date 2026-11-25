@@ -3346,6 +3346,7 @@ SideBetResults CdEngine::sideBets(Rank dealerUp, double kellyFrac) const {
         double total3 = comb3(N);
         double ret21 = 0.0, ret2_21 = 0.0, win21 = 0.0;
         double retH3 = 0.0, ret2_H3 = 0.0, winH3 = 0.0;
+        double pH3_19_20 = 0.0, pH3_21 = 0.0, pH3_777 = 0.0;
 
         for (int a = R_ACE; a < R_COUNT; ++a) {
             if (deck_.remaining[a] == 0) continue;
@@ -3389,20 +3390,24 @@ SideBetResults CdEngine::sideBets(Rank dealerUp, double kellyFrac) const {
                     // Hot 3
                     if (a == R_7 && b == R_7 && c == R_7) {
                         winH3 += p;
+                        pH3_777 += p;
                         retH3 += p * 101.0;
                         ret2_H3 += p * 101.0 * 101.0;
                     } else {
                         int tot = bestThreeCardTotal(a, b, c);
                         if (tot == 21) {
                             winH3 += p;
+                            pH3_21 += p;
                             retH3 += p * (pFlush * 21.0 + (1.0 - pFlush) * 5.0);
                             ret2_H3 += p * (pFlush * 21.0 * 21.0 + (1.0 - pFlush) * 5.0 * 5.0);
                         } else if (tot == 20) {
                             winH3 += p;
+                            pH3_19_20 += p;
                             retH3 += p * 3.0;
                             ret2_H3 += p * 9.0;
                         } else if (tot == 19) {
                             winH3 += p;
+                            pH3_19_20 += p;
                             retH3 += p * 2.0;
                             ret2_H3 += p * 4.0;
                         }
@@ -3421,6 +3426,10 @@ SideBetResults CdEngine::sideBets(Rank dealerUp, double kellyFrac) const {
         sb.hot3.variance = std::max(0.01, ret2_H3 - retH3 * retH3);
         sb.hot3.profitable = (sb.hot3.ev > 0.0);
         sb.hot3.kellyUnits = kellyFraction(sb.hot3.ev, sb.hot3.variance, kellyFrac);
+        sb.hot3Prob19_20 = pH3_19_20;
+        sb.hot3Prob21 = pH3_21;
+        sb.hot3Prob777 = pH3_777;
+        sb.hot3FuelDensityDelta = static_cast<double>(deck_.remaining[R_7] + deck_.remaining[R_ACE]) / N - (2.0 / 13.0);
     }
 
     // 3. Bust It (Evolution Infinite BJ: 3c 1:1, 4c 2:1, 5c 9:1, 6c 50:1, 7c 100:1, 8+ 250:1)
@@ -3433,8 +3442,10 @@ SideBetResults CdEngine::sideBets(Rank dealerUp, double kellyFrac) const {
 
     if (N >= 3) {
         Counts c = toValueCounts(deck_);
-        auto evalUncondBust = [&](Counts& cc, int remN, double& wOut, double& rOut, double& r2Out) {
+        auto evalUncondBust = [&](Counts& cc, int remN, double& wOut, double& rOut, double& r2Out,
+                                  std::array<double, 9>& byCardsOut) {
             wOut = rOut = r2Out = 0.0;
+            byCardsOut.fill(0.0);
             if (remN < 2) return;
             for (int up = 1; up <= 10; ++up) {
                 if (cc[up] <= 0) continue;
@@ -3444,18 +3455,22 @@ SideBetResults CdEngine::sideBets(Rank dealerUp, double kellyFrac) const {
                 cc[up]++;
                 wOut += pUp * d.probBust;
                 for (int kc = 3; kc <= 8; ++kc) {
-                    rOut += pUp * d.bustByCards[kc] * BUST_RETURN[kc];
-                    r2Out += pUp * d.bustByCards[kc] * BUST_RETURN[kc] * BUST_RETURN[kc];
+                    double pk = pUp * d.bustByCards[kc];
+                    byCardsOut[kc] += pk;
+                    rOut += pk * BUST_RETURN[kc];
+                    r2Out += pk * BUST_RETURN[kc] * BUST_RETURN[kc];
                 }
             }
         };
 
         double winAll = 0.0, retAll = 0.0, ret2All = 0.0;
-        evalUncondBust(c, N, winAll, retAll, ret2All);
+        std::array<double, 9> byAll{};
+        evalUncondBust(c, N, winAll, retAll, ret2All, byAll);
 
         double winBust = winAll;
         double retBust = retAll;
         double ret2Bust = ret2All;
+        std::array<double, 9> byAdj = byAll;
 
         // Exact exchangeability adjustment for Player Blackjack Push:
         // E[R*] = E[R] + P(PlayerBJ) * (1 - E[R | PlayerBJ])
@@ -3464,13 +3479,17 @@ SideBetResults CdEngine::sideBets(Rank dealerUp, double kellyFrac) const {
             c[1]--;
             c[10]--;
             double winBj = 0.0, retBj = 0.0, ret2Bj = 0.0;
-            evalUncondBust(c, N - 2, winBj, retBj, ret2Bj);
+            std::array<double, 9> byBj{};
+            evalUncondBust(c, N - 2, winBj, retBj, ret2Bj, byBj);
             c[1]++;
             c[10]++;
 
             winBust = std::max(0.0, winAll - pPlayerBj * winBj);
             retBust = retAll + pPlayerBj * (1.0 - retBj);
             ret2Bust = ret2All + pPlayerBj * (1.0 - ret2Bj);
+            for (int kc = 3; kc <= 8; ++kc) {
+                byAdj[kc] = std::max(0.0, byAll[kc] - pPlayerBj * byBj[kc]);
+            }
         }
 
         sb.bustIt.winProb = winBust;
@@ -3478,6 +3497,11 @@ SideBetResults CdEngine::sideBets(Rank dealerUp, double kellyFrac) const {
         sb.bustIt.variance = std::max(0.01, ret2Bust - retBust * retBust);
         sb.bustIt.profitable = (sb.bustIt.ev > 0.0);
         sb.bustIt.kellyUnits = kellyFraction(sb.bustIt.ev, sb.bustIt.variance, kellyFrac);
+        sb.bustProb3c = byAdj[3];
+        sb.bustProb4c = byAdj[4];
+        sb.bustProb5c = byAdj[5];
+        sb.bustProb6Plus = byAdj[6] + byAdj[7] + byAdj[8];
+        sb.bustLowDensityDelta = static_cast<double>(deck_.remaining[R_ACE] + deck_.remaining[R_2] + deck_.remaining[R_3]) / N - (3.0 / 13.0);
     }
 
     // Informational live Bust It given dealer up-card once dealt (non-BJ hand)

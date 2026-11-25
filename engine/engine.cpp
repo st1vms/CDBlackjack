@@ -2066,6 +2066,14 @@ EvResult CdEngine::evaluate(const Hand& playerHand, Rank dealerUp, const HandOpt
 // ---------------------------------------------------------------------------
 namespace {
 
+// Exact empirically measured Infinite 8D 50% pen Bust It parameters:
+//   Cov(Main, BustIt) = +0.8834 (rho = +0.241), fresh Bust It EV = -5.88345%,
+//   fresh Var = 10.439, 1-card EOR_1D SD = 2.2232%, Corr(MainEOR, BustItEOR) = -0.222.
+constexpr double kMainBustItCov = 0.8834;
+constexpr double kFreshBustItEv = -0.058835;
+constexpr double kBustItEor1dSd = 0.022232;
+constexpr double kMainBustItEorCorr = -0.222;
+
 inline double roundBetToChip(double raw, double minBet, double maxBet, double chipStep) {
     double b = std::clamp(raw, minBet, maxBet);
     if (chipStep > 1e-9) {
@@ -2087,25 +2095,121 @@ inline std::string fmtEur(double v) {
     return buf;
 }
 
+// Smart Adaptive Shoe-Age Wong-Out threshold:
+// Exits tighter early in the shoe (avoiding 25-35 rounds of -EV grinding) and relaxes
+// convexly near the cut card (avoiding pointless table-hopping with 2-3 hands left).
+inline double effectiveWongOutEdge(double baseWo, bool adaptive,
+                                   double penPlayed, double targetPen,
+                                   double freshEdge) {
+    if (baseWo <= -0.20) return baseWo;  // disabled
+    if (!adaptive) return baseWo;
+    double prog = std::clamp(penPlayed / std::max(0.10, targetPen), 0.0, 1.0);
+    double safeCeiling = freshEdge - 0.0014;  // never triggers on a fresh shoe
+    double earlyWo = std::min(baseWo * 0.75, safeCeiling);
+    double lateWo = std::min(baseWo * 1.75, earlyWo - 0.0010);
+    double w = 0.45 * prog + 0.55 * prog * prog;  // strictly monotonic [0..1]
+    return earlyWo + w * (lateWo - earlyWo);
+}
+
+// Dynamic Seat Spreading selector for Classic 8D (shared identically between live preRoundMetrics
+// and Markov playAllProfile): stays on 1 seat on -EV / thin +EV and spreads to 2 or 3 seats
+// when the correlated ramp exceeds minBet AND either Schlesinger's crowding gain > 1 (m >= 1 for
+// 2 seats, m >= 3 for 3 seats) or the smaller seat count is hitting the table max-bet cap.
+inline int chooseDynamicSeats(double edge, double var, double rho, double slope,
+                              double minBet, double maxBet, double bankroll,
+                              int mOther, int dynMax, bool applyBrCap) {
+    if (dynMax <= 1 || edge <= 0.0) return 1;
+    double raw1 = (slope >= 1e8) ? (maxBet * 2.0) : (slope * (edge / std::max(0.5, var)));
+    int bestK = 1;
+    for (int ck = 2; ck <= dynMax; ++ck) {
+        if (applyBrCap) {
+            double brNeed = minBet * ((ck == 2) ? 8.0 : 14.0);
+            if (bankroll < brNeed) break;
+        }
+        double minThreshold = minBet * (1.0 + (ck - 1) * rho);
+        if (raw1 < minThreshold) break;
+
+        // Exact Schlesinger marginal shoe-EV ratio comparing ck seats vs (ck - 1) seats:
+        double gainCk   = static_cast<double>(ck) / (1.0 + (ck - 1) * rho);
+        double gainPrev = static_cast<double>(ck - 1) / (1.0 + (ck - 2) * rho);
+        double burnRatio = static_cast<double>(1 + (ck - 1) + mOther) / static_cast<double>(1 + ck + mOther);
+        bool crowdingBeneficial = (gainCk / gainPrev) * burnRatio > 1.001;
+        bool maxBetCapped = (raw1 >= maxBet * (1.0 + (ck - 2) * rho) * 0.98);
+
+        if (crowdingBeneficial || maxBetCapped) {
+            bestK = ck;
+        } else {
+            break;
+        }
+    }
+    return bestK;
+}
+
+// Covariance-aware optimal Bust It side bet given active main bet b_m and risk slope S:
+//   Maximizes EV - Var / (2*S) with Cov(Main, BustIt) = +0.8834:
+//   b_s* = max(0, (S * e_s - b_m * Cov) / v_s), requiring strictly positive risk-adjusted gain (raw > 0.52 * sbMin).
+inline double computeBustItBet(double e_s, double v_s, double b_m, double slope,
+                               double minBet, double maxBet, double bankroll,
+                               double chipStep) {
+    if (e_s <= 1e-6 || v_s <= 0.1 || bankroll <= 0.0) return 0.0;
+    double maxSb = std::min({maxBet, 0.25 * bankroll, std::max(0.0, bankroll - b_m)});
+    if (maxSb < 1e-6) return 0.0;
+    double effS = (slope >= 1e8) ? std::max(bankroll * 0.5, maxBet * 20.0) : slope;
+    double raw = (effS * e_s - b_m * kMainBustItCov) / v_s;
+    if (raw <= 0.0) return 0.0;
+    double sbMin = (chipStep > 1e-9) ? chipStep : std::min(minBet, 1.0);
+    if (sbMin > maxSb) sbMin = maxSb;
+    if (raw < 0.52 * sbMin) return 0.0;
+    double b = std::min(raw, maxSb);
+    if (chipStep > 1e-9) {
+        b = std::floor(b / chipStep + 0.5) * chipStep;
+        if (b < chipStep) return 0.0;
+        b = std::min(b, maxSb);
+    } else {
+        b = std::max(sbMin, b);
+        b = std::floor(b * 100.0 + 0.5) / 100.0;
+    }
+    return b;
+}
+
+// Upper-tail standard normal inverse Phi^-1(1 - p) (Abramowitz & Stegun 26.2.23, max err < 4.5e-4)
+inline double invNormUpper(double p) {
+    p = std::clamp(p, 1e-12, 1.0 - 1e-12);
+    bool lower = (p > 0.5);
+    double q = lower ? (1.0 - p) : p;
+    double t = std::sqrt(-2.0 * std::log(q));
+    double z = t - (2.515517 + 0.802853 * t + 0.010328 * t * t) /
+                   (1.0 + 1.432788 * t + 0.189269 * t * t + 0.001308 * t * t * t);
+    return lower ? -z : z;
+}
+
 std::string buildRampSummary(const BettingConfig& betting, double slope,
-                             double freshVar, double freshEdge, double corrFactor) {
+                             double freshVar, double freshEdge, double corrFactor,
+                             int dynSpreadMax = 1, bool includeBustIt = false) {
     const double minB = std::max(0.01, betting.minBet);
     const double maxB = std::max(minB, betting.maxBet);
     const double step = betting.chipStep;
 
     char buf[192];
+    std::string prefix;
+    if (dynSpreadMax > 1) {
+        std::snprintf(buf, sizeof(buf), "1→%ds · ", dynSpreadMax);
+        prefix = buf;
+    }
+    const std::string suffix = includeBustIt ? " + Bust It" : "";
+
     const char* negTag = (betting.skipPolicy == SkipPolicy::WongInOnly) ? "SKIP (-EV)"
                        : (betting.skipPolicy == SkipPolicy::PlayAll ? "min (-EV)" : "SKIP/min (-EV)");
 
     if (betting.bettingMode == BettingMode::Kelly) {
         std::snprintf(buf, sizeof(buf), "Kelly %.0f%% · %s–%s",
                       betting.kellyFraction * 100.0, fmtEur(minB).c_str(), fmtEur(maxB).c_str());
-        return buf;
+        return prefix + buf + suffix;
     }
     if (betting.bettingMode == BettingMode::MaxEvStep || slope >= 1e8) {
         std::snprintf(buf, sizeof(buf), "%s %s → %s (any +EV)",
                       fmtEur(minB).c_str(), negTag, fmtEur(maxB).c_str());
-        return buf;
+        return prefix + buf + suffix;
     }
 
     // Build concise unit breakpoints from minB to maxB
@@ -2140,7 +2244,7 @@ std::string buildRampSummary(const BettingConfig& betting, double slope,
         return e;
     };
 
-    std::string out;
+    std::string out = prefix;
     for (size_t i = 0; i < levels.size(); ++i) {
         if (i > 0) out += " · ";
         double b = levels[i];
@@ -2155,30 +2259,38 @@ std::string buildRampSummary(const BettingConfig& betting, double slope,
         }
         out += buf;
     }
-    return out;
+    return out + suffix;
 }
 
 }  // namespace
 
 PreRoundMetrics CdEngine::preRoundMetrics(const BettingConfig& betting) const {
+    ensureBasicStrategy();
+
     PreRoundMetrics pm{};
     int total = deck_.totalRemaining();
     const double bankroll = std::max(0.0, betting.bankroll);
     const double minBet = std::max(0.0, betting.minBet);
     const double maxBet = std::max(minBet, betting.maxBet);
     const bool isInfinite = (rules_.preset == TablePreset::Infinite);
-    const int k = isInfinite ? 1 : std::clamp(betting.playerSeats, 1, 7);
-    const int m = isInfinite ? 0 : std::clamp(betting.otherSeats, 0, 7 - k);
+    const int baseK = isInfinite ? 1 : std::clamp(betting.playerSeats, 1, 7);
+    const int m = isInfinite ? 0 : std::clamp(betting.otherSeats, 0, 7 - baseK);
     const int availSeats = isInfinite ? 1 : (7 - m);
+    const int dynMax = isInfinite ? 1 : std::clamp(betting.dynamicSpreadMax, 1, std::min(3, availSeats));
+    const bool useDynamic = (!isInfinite && dynMax > 1);
 
-    pm.activePlayerSeats = k;
+    pm.activePlayerSeats = useDynamic ? 1 : baseK;
     pm.activeOtherSeats = m;
+    pm.dynamicSpreadMax = dynMax;
     pm.spread = (minBet > 0.0) ? (maxBet / minBet) : 1.0;
 
     const int maxSk = maxConsecSkipsForPolicy(betting.skipPolicy);
     const int curSk = std::max(0, betting.consecSkips);
     pm.consecSkips = curSk;
     pm.maxConsecSkips = maxSk;
+    pm.effectiveWongOutEdge = effectiveWongOutEdge(
+        betting.wongOutEdge, betting.wongOutAdaptive,
+        penetrationPlayed(), betting.penetration, freshShoeEdge_);
 
     if (total < 12) {
         pm.betSignal = "SHOE EMPTY";
@@ -2198,20 +2310,13 @@ PreRoundMetrics CdEngine::preRoundMetrics(const BettingConfig& betting) const {
     pm.wongIn = (pm.edge > 0.0);
 
     const bool useWongOut = (betting.wongOutEdge > -0.20);
-    pm.wongOut = useWongOut && (pm.edge <= betting.wongOutEdge);
+    pm.wongOut = useWongOut && (pm.edge <= pm.effectiveWongOutEdge);
 
     const bool canSkipNow = (betting.skipPolicy == SkipPolicy::WongInOnly) ||
                             (maxSk > 0 && curSk < maxSk);
     pm.shouldSkip = !pm.wongOut && (pm.edge <= 0.0) && canSkipNow;
     pm.mustPlayAntiKick = !pm.wongOut && (pm.edge <= 0.0) &&
                           (maxSk > 0 && betting.skipPolicy != SkipPolicy::WongInOnly && curSk >= maxSk);
-
-    // Exact correlated Kelly fraction PER SEAT for k simultaneous hands sharing a dealer:
-    //   Var(sum_{i=1}^k b * X_i) = b^2 * k * V * (1 + (k - 1) * rho)
-    //   b_k* = f * (edge / (V * (1 + (k - 1) * rho))) * bankroll
-    const double corrFactor = 1.0 + (k - 1) * pm.multiHandCorr;
-    pm.kellyBetUnits = kellyFraction(pm.edge, pm.variance * corrFactor, betting.kellyFraction);
-    pm.multiHandGainPct = (k > 1) ? (static_cast<double>(k) / corrFactor - 1.0) : 0.0;
 
     // Resolve Non-Kelly OptimalRamp slope c* (cached in playAllProfile!)
     if (betting.bettingMode == BettingMode::OptimalRamp) {
@@ -2222,6 +2327,29 @@ PreRoundMetrics CdEngine::preRoundMetrics(const BettingConfig& betting) const {
         pm.effectiveRampSlope = 1e9;
         pm.rampMaxEdge = 0.0;
     }
+    const double sizingSlope = (betting.bettingMode == BettingMode::Kelly)
+        ? (betting.kellyFraction * bankroll)
+        : pm.effectiveRampSlope;
+
+    // Dynamic Seat Spreading (Classic 8D): stay 1 seat on -EV/thin +EV, automatically spread to 2 or 3 seats on +EV
+    int k = baseK;
+    if (useDynamic) {
+        if (pm.wongOut || pm.shouldSkip || pm.edge <= 0.0) {
+            k = 1;
+        } else {
+            k = chooseDynamicSeats(pm.edge, pm.variance, pm.multiHandCorr, sizingSlope,
+                                   minBet, maxBet, bankroll, m, dynMax, true);
+        }
+    }
+    pm.activePlayerSeats = k;
+    pm.dynamicSpreadActive = (useDynamic && k > 1);
+
+    // Exact correlated Kelly fraction PER SEAT for k simultaneous hands sharing a dealer:
+    //   Var(sum_{i=1}^k b * X_i) = b^2 * k * V * (1 + (k - 1) * rho)
+    //   b_k* = f * (edge / (V * (1 + (k - 1) * rho))) * bankroll
+    const double corrFactor = 1.0 + (k - 1) * pm.multiHandCorr;
+    pm.kellyBetUnits = kellyFraction(pm.edge, pm.variance * corrFactor, betting.kellyFraction);
+    pm.multiHandGainPct = (k > 1) ? (static_cast<double>(k) / corrFactor - 1.0) : 0.0;
 
     const double seatCap = (k > 0) ? (bankroll / k) : bankroll;
     if (pm.wongOut) {
@@ -2251,6 +2379,49 @@ PreRoundMetrics CdEngine::preRoundMetrics(const BettingConfig& betting) const {
     pm.recommendedUnits = (minBet > 0.0) ? (pm.recommendedBetPerSeat / minBet) : 0.0;
     pm.betFraction = (bankroll > 0.0) ? (pm.recommendedTotalBet / bankroll) : 0.0;
 
+    // Default combined round EV & variance (main-only)
+    pm.combinedRoundEv = pm.recommendedTotalBet * pm.edge;
+    pm.combinedRoundVar = pm.recommendedBetPerSeat * pm.recommendedBetPerSeat * k * pm.variance * corrFactor;
+
+    // Combined Main + Bust It covariance-aware live sizing (Infinite 8D)
+    if (isInfinite && betting.combineBustIt && !pm.wongOut) {
+        SideBetResults sb = sideBets(R_NONE, betting.kellyFraction);
+        if (sb.bustIt.applicable && sb.bustIt.ev > 1e-6) {
+            const double e_s = sb.bustIt.ev;
+            const double v_s = std::max(1.0, sb.bustIt.variance);
+            if (pm.shouldSkip) {
+                double bMainTest = std::min(minBet, bankroll);
+                double bSbTest = computeBustItBet(e_s, v_s, bMainTest, sizingSlope,
+                                                  minBet, maxBet, bankroll, betting.chipStep);
+                double netEv = bMainTest * pm.edge + bSbTest * e_s;
+                if (bSbTest > 0.0 && netEv > 0.005 * (bMainTest + bSbTest)) {
+                    pm.bustItOverrideSkip = true;
+                    pm.shouldSkip = false;
+                    pm.betSignal = "SNIPE BUST IT";
+                    pm.recommendedBetPerSeat = bMainTest;
+                    pm.recommendedBet = bMainTest;
+                    pm.recommendedTotalBet = bMainTest;
+                    pm.recommendedUnits = (minBet > 0.0) ? (bMainTest / minBet) : 0.0;
+                    pm.bustItRecBet = bSbTest;
+                    pm.betFraction = (bankroll > 0.0) ? ((bMainTest + bSbTest) / bankroll) : 0.0;
+                }
+            } else {
+                double bSb = computeBustItBet(e_s, v_s, pm.recommendedBetPerSeat, sizingSlope,
+                                              minBet, maxBet, bankroll, betting.chipStep);
+                if (bSb > 0.0) {
+                    pm.bustItRecBet = bSb;
+                    pm.betFraction = (bankroll > 0.0) ? ((pm.recommendedTotalBet + bSb) / bankroll) : 0.0;
+                }
+            }
+            if (pm.bustItRecBet > 0.0) {
+                double bm = pm.recommendedBetPerSeat;
+                double bs = pm.bustItRecBet;
+                pm.combinedRoundEv = bm * pm.edge + bs * e_s;
+                pm.combinedRoundVar = bm * bm * pm.variance + bs * bs * v_s + 2.0 * bm * bs * kMainBustItCov;
+            }
+        }
+    }
+
     // Risk-Averse certainty equivalent exposure:
     // In Kelly mode, use true bet/bankroll; in Non-Kelly micro-bankroll mode, anchor RA to the
     // ramp's equivalent Kelly bankroll scale so overbetting a micro-BR doesn't refuse core doubles.
@@ -2268,10 +2439,13 @@ PreRoundMetrics CdEngine::preRoundMetrics(const BettingConfig& betting) const {
         ? ((k * pm.recommendedBetPerSeat) / raBankroll)
         : 0.0;
 
-    // Instantaneous round N0 & Schlesinger SCORE accounting for k correlated hands:
+    // Instantaneous round N0 & Schlesinger SCORE accounting for k correlated hands (and Bust It if active):
     //   EV(round) = k * edge,  Var(round) = k * V * (1 + (k - 1) * rho)
     //   N0(rounds) = Var(round) / EV(round)^2 = (V * corrFactor) / (k * edge^2)
-    if (pm.edge > 1e-6) {
+    if (pm.bustItRecBet > 0.0 && pm.combinedRoundEv > 1e-6 && pm.combinedRoundVar > 1e-6) {
+        pm.n0 = pm.combinedRoundVar / (pm.combinedRoundEv * pm.combinedRoundEv);
+        pm.score = 1000000.0 / pm.n0;
+    } else if (pm.edge > 1e-6) {
         pm.n0 = (pm.variance * corrFactor) / (k * pm.edge * pm.edge);
         pm.score = 1000000.0 / pm.n0;
     } else {
@@ -2288,16 +2462,33 @@ PreRoundMetrics CdEngine::preRoundMetrics(const BettingConfig& betting) const {
             pm.seatHint = hintBuf;
         } else if (pm.shouldSkip) {
             pm.suggestedSeats = 1;
-            std::snprintf(hintBuf, sizeof(hintBuf), "-EV: skip hand (1 seat when forced)");
+            if (useDynamic) {
+                std::snprintf(hintBuf, sizeof(hintBuf), "Dynamic 1→%d: skip -EV (1 seat if forced)", dynMax);
+            } else {
+                std::snprintf(hintBuf, sizeof(hintBuf), "-EV: skip hand (1 seat when forced)");
+            }
             pm.seatHint = hintBuf;
         } else if (pm.edge <= 0.0) {
             pm.suggestedSeats = 1;
-            if (k > 1) {
+            if (useDynamic) {
+                std::snprintf(hintBuf, sizeof(hintBuf), "Dynamic 1→%d: stay 1 seat on -EV", dynMax);
+            } else if (k > 1) {
                 std::snprintf(hintBuf, sizeof(hintBuf),
                               "-EV: drop to 1 seat (saves %d min-bet%s/rd)",
                               k - 1, (k - 1) == 1 ? "" : "s");
             } else {
                 std::snprintf(hintBuf, sizeof(hintBuf), "-EV: 1 seat optimal");
+            }
+            pm.seatHint = hintBuf;
+        } else if (useDynamic) {
+            pm.suggestedSeats = k;
+            if (k > 1) {
+                std::snprintf(hintBuf, sizeof(hintBuf),
+                              "Dynamic SPREAD: %d seats active (ρ=%.2f, +%.0f%% EV/rd)",
+                              k, pm.multiHandCorr, pm.multiHandGainPct * 100.0);
+            } else {
+                std::snprintf(hintBuf, sizeof(hintBuf),
+                              "Dynamic 1→%d: thin +EV, hold 1 seat", dynMax);
             }
             pm.seatHint = hintBuf;
         } else {
@@ -2395,8 +2586,9 @@ PreRoundMetrics CdEngine::preRoundMetrics(double kellyFrac) const {
 // ---------------------------------------------------------------------------
 // Analytical Markov Shoe Profitability Profile
 //   Supports Play-All, 1-in-2 / 1-in-3 Anti-Kick Skipping, Wong-In,
-//   Cold-Shoe Wong-Out (absorbing barrier), Multi-Hand Covariance,
-//   and Auto-Calibrated Non-Kelly Optimal Spread Ramps.
+//   Fixed & Smart Adaptive Cold-Shoe Wong-Out (absorbing barrier),
+//   Static & Dynamic 1->2/1->3 Seat Spreading, Combined Main + Bust It
+//   Covariance-Aware Sizing, and Auto-Calibrated Non-Kelly Optimal Ramps.
 // ---------------------------------------------------------------------------
 PlayAllProfile CdEngine::playAllProfile(const BettingConfig& betting) const {
     ensureBasicStrategy();
@@ -2410,12 +2602,19 @@ PlayAllProfile CdEngine::playAllProfile(const BettingConfig& betting) const {
     const bool isInfinite = (rules_.preset == TablePreset::Infinite);
     const int kSeats = isInfinite ? 1 : std::clamp(betting.playerSeats, 1, 7);
     const int mOther = isInfinite ? 0 : std::clamp(betting.otherSeats, 0, 7 - kSeats);
+    const int availSeats = isInfinite ? 1 : (7 - mOther);
+    const int dynMax = isInfinite ? 1 : std::clamp(betting.dynamicSpreadMax, 1, std::min(3, availSeats));
+    const bool useDynamic = (!isInfinite && dynMax > 1);
+    const int baseKSeats = useDynamic ? 1 : kSeats;
     const double chipStep = std::max(0.0, betting.chipStep);
     const double wongOutEdge = betting.wongOutEdge;
+    const bool wongOutAdaptive = betting.wongOutAdaptive;
+    const bool combineBustIt = (isInfinite && betting.combineBustIt);
 
     ProfileCacheKey key{
         rulesVersion_, bankroll, kellyFrac, minBet, maxBet, pen,
-        kSeats, mOther, betting.bettingMode, betting.skipPolicy, chipStep, wongOutEdge
+        baseKSeats, mOther, betting.bettingMode, betting.skipPolicy, chipStep, wongOutEdge,
+        dynMax, wongOutAdaptive, combineBustIt
     };
     if (key == cachedProfileKey_) {
         return cachedProfile_;
@@ -2424,18 +2623,19 @@ PlayAllProfile CdEngine::playAllProfile(const BettingConfig& betting) const {
     PlayAllProfile out{};
     out.baseEdge = freshShoeEdge_;
 
-    const int totalSeats = kSeats + mOther;
-    const double cardsPerRound = 2.7 * (1.0 + totalSeats);
+    const int baseTotalSeats = baseKSeats + mOther;
+    const double baseCardsPerRound = 2.7 * (1.0 + baseTotalSeats);
     const double N0cards = 52.0 * D;
     const double maxDealt = pen * N0cards;
-    const int fullNumRounds = std::max(1, static_cast<int>(std::ceil(maxDealt / cardsPerRound)));
+    const int fullNumRounds = std::max(1, static_cast<int>(std::ceil(maxDealt / baseCardsPerRound)));
     const double rhoFresh = std::clamp(freshShoeCov_ / std::max(0.5, freshShoeVar_), 0.0, 0.99);
-    const double corrFactor = 1.0 + (kSeats - 1) * rhoFresh;
+    const double corrFactor = 1.0 + (baseKSeats - 1) * rhoFresh;
 
-    out.cardsPerRound = cardsPerRound;
+    out.cardsPerRound = baseCardsPerRound;
     out.roundsPerShoe = fullNumRounds;
-    out.playerSharePct = static_cast<double>(kSeats) / totalSeats;
+    out.playerSharePct = static_cast<double>(baseKSeats) / baseTotalSeats;
     out.multiHandCorr = rhoFresh;
+    out.avgActiveSeats = static_cast<double>(baseKSeats);
 
     // Exact calibrated full-rank CD edge response per +1 True Count unit (zero mode discontinuity!):
     //   1-card exact EOR SD = 0.4550% (8D Infinite 6CC NDAS) vs 0.4688% (8D Classic DAS),
@@ -2460,8 +2660,6 @@ PlayAllProfile CdEngine::playAllProfile(const BettingConfig& betting) const {
     const bool useWongOut = (wongOutEdge > -0.20);
 
     // Precompute round-by-round hypergeometric Markov transition kernel on RC in [-kMaxRc, +kMaxRc].
-    // This gives exact absorbing-barrier Wong-Out and exact 1-in-N skip-token state transitions
-    // in < 0.05 ms per slope evaluation!
     constexpr int kMaxRc = 44;
     constexpr int kNumRc = 2 * kMaxRc + 1;
     constexpr int kGH = 7;
@@ -2484,10 +2682,10 @@ PlayAllProfile CdEngine::playAllProfile(const BettingConfig& betting) const {
 
     std::vector<RoundGrid> rGrid(static_cast<size_t>(fullNumRounds));
     for (int r = 0; r < fullNumRounds; ++r) {
-        double dealt = std::min(maxDealt, r * cardsPerRound);
+        double dealt = std::min(maxDealt, r * baseCardsPerRound);
         double rem = std::max(12.0, N0cards - dealt);
         double dr = rem / 52.0;
-        double mCards = std::min(cardsPerRound, std::max(1.0, rem - 1.0));
+        double mCards = std::min(baseCardsPerRound, std::max(1.0, rem - 1.0));
         double stepVar = mCards * (10.0 / 13.0) * std::max(0.05, 1.0 - (mCards - 1.0) / std::max(1.0, rem - 1.0));
         double stepSd = std::sqrt(stepVar);
 
@@ -2514,27 +2712,41 @@ PlayAllProfile CdEngine::playAllProfile(const BettingConfig& betting) const {
         }
     }
 
-    // State-mass propagation over (RC, skipState) depends ONLY on skipPolicy & wongOutEdge —
-    // NOT on bet size! So we propagate ONCE to obtain exact steady-state played weights wPlayed[r][ri]!
+    // State-mass propagation over (RC, skipState) depends ONLY on skipPolicy & Wong-Out —
+    // NOT on bet size! So we propagate ONCE to obtain exact steady-state weights!
     const int nSk = wongInOnly ? 1 : (maxSkips + 1);
     std::vector<double> cur(static_cast<size_t>(kNumRc * nSk), 0.0);
     std::vector<double> nxt(static_cast<size_t>(kNumRc * nSk), 0.0);
     cur[static_cast<size_t>(kMaxRc * nSk + 0)] = 1.0;
 
     std::vector<std::array<double, kNumRc>> playedMass(static_cast<size_t>(fullNumRounds));
+    std::vector<std::array<double, kNumRc>> skippedMass;
+    if (combineBustIt) skippedMass.resize(static_cast<size_t>(fullNumRounds));
+
     double totalTableMass = 0.0;
     double totalPlayedMass = 0.0;
     double totalPosTableMass = 0.0;
+    double exitedMass = 0.0;
 
     for (int r = 0; r < fullNumRounds; ++r) {
         const auto& rg = rGrid[static_cast<size_t>(r)];
         auto& pmRow = playedMass[static_cast<size_t>(r)];
         pmRow.fill(0.0);
+        if (combineBustIt) skippedMass[static_cast<size_t>(r)].fill(0.0);
         if (r + 1 < fullNumRounds) std::fill(nxt.begin(), nxt.end(), 0.0);
+
+        double dealt = std::min(maxDealt, r * baseCardsPerRound);
+        double woThreshR = effectiveWongOutEdge(wongOutEdge, wongOutAdaptive,
+                                                dealt / N0cards, pen, freshShoeEdge_);
 
         for (int ri = 0; ri < kNumRc; ++ri) {
             double e = rg.edge[ri];
-            if (useWongOut && e <= wongOutEdge) continue;
+            if (useWongOut && e <= woThreshR) {
+                for (int sk = 0; sk < nSk; ++sk) {
+                    exitedMass += cur[static_cast<size_t>(ri * nSk + sk)];
+                }
+                continue;
+            }
 
             for (int sk = 0; sk < nSk; ++sk) {
                 double mass = cur[static_cast<size_t>(ri * nSk + sk)];
@@ -2549,6 +2761,8 @@ PlayAllProfile CdEngine::playAllProfile(const BettingConfig& betting) const {
                 if (!skipThis) {
                     pmRow[ri] += mass;
                     totalPlayedMass += mass;
+                } else if (combineBustIt) {
+                    skippedMass[static_cast<size_t>(r)][ri] += mass;
                 }
 
                 if (r + 1 < fullNumRounds) {
@@ -2563,23 +2777,12 @@ PlayAllProfile CdEngine::playAllProfile(const BettingConfig& betting) const {
         if (r + 1 < fullNumRounds) cur.swap(nxt);
     }
 
-    out.roundsPerShoe = std::max(1, static_cast<int>(std::round(totalTableMass)));
-    out.playRate = (totalTableMass > 1e-9) ? (totalPlayedMass / totalTableMass) : 0.0;
+    out.wongOutExitRate = std::clamp(exitedMass, 0.0, 1.0);
     out.positiveCountFreq = (totalTableMass > 1e-9) ? (totalPosTableMass / totalTableMass) : 0.0;
 
-    struct EvalMetrics {
-        double evTable = 0.0;
-        double evPlayed = 0.0;
-        double avgBetPlayed = 0.0;
-        double varPlayed = 1.0;
-        double scorePlayed = 0.0;
-        double rorRatio = -1e9; // evPlayed / varPlayed (higher = strictly lower RoR & higher P(2x))
-    };
-
     // Pre-aggregate played state distribution into:
-    //   (a) collapsed -EV states (always bet minBet per seat)
+    //   (a) collapsed -EV states (always bet minBet per seat on baseKSeats)
     //   (b) compact +EV state vector (e, v, mass)
-    // Makes each ramp evaluation ~1 microsecond -> enables exact global Min-RoR & Max-SCORE calibration!
     struct PosState { double e; double v; double mass; };
     std::vector<PosState> posStates;
     posStates.reserve(static_cast<size_t>(fullNumRounds * 24));
@@ -2587,6 +2790,7 @@ PlayAllProfile CdEngine::playAllProfile(const BettingConfig& betting) const {
     double negEdgeMass = 0.0;
     double negVarUnitMass = 0.0;
     double negEdge2Mass = 0.0;
+    double posOrigMass = 0.0;
 
     for (int r = 0; r < fullNumRounds; ++r) {
         const auto& rg = rGrid[static_cast<size_t>(r)];
@@ -2603,40 +2807,193 @@ PlayAllProfile CdEngine::playAllProfile(const BettingConfig& betting) const {
                 negEdge2Mass += mass * e * e;
             } else {
                 posStates.push_back({e, v, mass});
+                posOrigMass += mass;
             }
         }
     }
 
-    const double seatCap = bankroll / kSeats;
+    // Precompute exact positive-tail Bust It conditional quadrature buckets when combineBustIt is enabled
+    struct BustItBucket {
+        double eMain;
+        double vMain;
+        double eSb;
+        double vSb;
+        double mass;
+        bool wasSkipped;
+    };
+    std::vector<BustItBucket> bustItBuckets;
+    if (combineBustIt) {
+        static constexpr double kGLu[4] = {0.0694318442, 0.3300094782, 0.6699905218, 0.9305681558};
+        static constexpr double kGLw[4] = {0.1739274226, 0.3260725774, 0.3260725774, 0.1739274226};
+        constexpr double kInvSqrt2 = 0.7071067811865475244;
+        const double condSdFactor = std::sqrt(1.0 - kMainBustItEorCorr * kMainBustItEorCorr);
+        bustItBuckets.reserve(static_cast<size_t>(fullNumRounds * 40));
+
+        for (int r = 1; r < fullNumRounds; ++r) {
+            double dealt = std::min(maxDealt, r * baseCardsPerRound);
+            double rem = std::max(12.0, N0cards - dealt);
+            double sigmaBust = kBustItEor1dSd * std::sqrt((51.0 * 51.0 * dealt) / (rem * (N0cards - 1.0)));
+            if (sigmaBust < 1e-5) continue;
+            double rcVar = std::max(1.0, dealt * (10.0 / 13.0) * (rem / (N0cards - 1.0)));
+            double rcSd = std::sqrt(rcVar);
+            double sdS = sigmaBust * condSdFactor;
+
+            const auto& rg = rGrid[static_cast<size_t>(r)];
+            const auto& pmRow = playedMass[static_cast<size_t>(r)];
+            const auto& skRow = skippedMass[static_cast<size_t>(r)];
+
+            for (int ri = 0; ri < kNumRc; ++ri) {
+                double mPlay = pmRow[ri];
+                double mSkip = skRow[ri];
+                if (mPlay <= 1e-12 && mSkip <= 1e-12) continue;
+
+                double zM = static_cast<double>(ri - kMaxRc) / rcSd;
+                double muS = kFreshBustItEv + kMainBustItEorCorr * sigmaBust * zM;
+                double a = -muS / sdS;
+                double pPos = 0.5 * std::erfc(a * kInvSqrt2);
+                if (pPos < 1e-5) continue;
+
+                double eM = rg.edge[ri];
+                double vM = rg.var[ri];
+                for (int q = 0; q < 4; ++q) {
+                    double z = invNormUpper(pPos * kGLu[q]);
+                    double eS = muS + sdS * z;
+                    if (eS <= 1e-6) continue;
+                    double vS = 13.22 + 47.2 * eS;
+                    double wq = pPos * kGLw[q];
+                    if (mPlay > 1e-12) {
+                        bustItBuckets.push_back({eM, vM, eS, vS, mPlay * wq, false});
+                    }
+                    if (mSkip > 1e-12) {
+                        bustItBuckets.push_back({eM, vM, eS, vS, mSkip * wq, true});
+                    }
+                }
+            }
+        }
+    }
+
+    struct EvalMetrics {
+        double evTable = 0.0;
+        double evPlayed = 0.0;
+        double evShoe = 0.0;
+        double avgBetPlayed = 0.0;
+        double varPlayed = 1.0;
+        double scorePlayed = 0.0;
+        double rorRatio = -1e9;
+        double playRate = 0.0;
+        double avgActiveSeats = 1.0;
+        double effTableMass = 1.0;
+        double bustItFreq = 0.0;
+        double bustItEvPlayed = 0.0;
+    };
+
+    const double baseSeatCap = bankroll / baseKSeats;
     auto evalSlope = [&](double testMaxBet, double testSlope, bool useChipRound, bool applySeatCap = true) -> EvalMetrics {
-        const double bMin = applySeatCap ? std::min(minBet, seatCap) : minBet;
-        const double totMin = kSeats * bMin;
+        const double bMin = applySeatCap ? std::min(minBet, baseSeatCap) : minBet;
+        const double totMin = baseKSeats * bMin;
         double sumBet = negMass * totMin;
         double sumProfit = negEdgeMass * totMin;
         // Exact Law of Total Variance: E[Var(X|s)] + E[E[X|s]^2] - E[X]^2
-        double sumVar = (bMin * bMin * kSeats * corrFactor) * negVarUnitMass
+        double sumVar = (bMin * bMin * baseKSeats * corrFactor) * negVarUnitMass
                       + (totMin * totMin) * negEdge2Mass;
+        double sumSeats = negMass * baseKSeats;
+        double sumPosEffMass = 0.0;
 
         for (const auto& st : posStates) {
-            double raw = (testSlope >= 1e8) ? testMaxBet : (testSlope * (st.e / (st.v * corrFactor)));
+            int ck = useDynamic
+                ? chooseDynamicSeats(st.e, st.v, rhoFresh, testSlope, minBet, testMaxBet, bankroll, mOther, dynMax, applySeatCap)
+                : baseKSeats;
+            // Exact Renewal-Reward state-dependent card-burn conservation:
+            // Spreading to ck > 1 on +EV rounds consumes (1 + ck + m)/(2 + m) times as many cards/rd,
+            // proportionally shortening the expected +EV rounds before the fixed cut card.
+            double burnScale = useDynamic
+                ? (static_cast<double>(2 + mOther) / static_cast<double>(1 + ck + mOther))
+                : 1.0;
+            double effMass = st.mass * burnScale;
+            sumPosEffMass += effMass;
+
+            double cf = 1.0 + (ck - 1) * rhoFresh;
+            double raw = (testSlope >= 1e8) ? testMaxBet : (testSlope * (st.e / (st.v * cf)));
             double bSeat = useChipRound
                 ? roundBetToChip(raw, minBet, testMaxBet, chipStep)
                 : std::clamp(raw, minBet, testMaxBet);
-            if (applySeatCap) bSeat = std::min(bSeat, seatCap);
-            double totBet = kSeats * bSeat;
+            if (applySeatCap) bSeat = std::min(bSeat, bankroll / ck);
+            double totBet = ck * bSeat;
             double mu = totBet * st.e;
-            sumBet += st.mass * totBet;
-            sumProfit += st.mass * mu;
-            sumVar += st.mass * (bSeat * bSeat * kSeats * st.v * corrFactor + mu * mu);
+            sumBet += effMass * totBet;
+            sumProfit += effMass * mu;
+            sumVar += effMass * (bSeat * bSeat * ck * st.v * cf + mu * mu);
+            sumSeats += effMass * ck;
         }
 
+        double extraPlayedMass = 0.0;
+        double bustItMass = 0.0;
+        double sumBustItNetProfit = 0.0;
+
+        if (combineBustIt) {
+            for (const auto& bk : bustItBuckets) {
+                if (bk.wasSkipped) {
+                    double bMainTest = applySeatCap ? std::min(minBet, bankroll) : minBet;
+                    double bSb = computeBustItBet(bk.eSb, bk.vSb, bMainTest, testSlope,
+                                                  minBet, testMaxBet, bankroll, chipStep);
+                    double netEv = bMainTest * bk.eMain + bSb * bk.eSb;
+                    if (bSb > 0.0 && netEv > 0.005 * (bMainTest + bSb)) {
+                        extraPlayedMass += bk.mass;
+                        bustItMass += bk.mass;
+                        sumBet += bk.mass * (bMainTest + bSb);
+                        sumProfit += bk.mass * netEv;
+                        sumBustItNetProfit += bk.mass * netEv;
+                        double vComb = bMainTest * bMainTest * bk.vMain
+                                     + bSb * bSb * bk.vSb
+                                     + 2.0 * bMainTest * bSb * kMainBustItCov;
+                        sumVar += bk.mass * (vComb + netEv * netEv);
+                        sumSeats += bk.mass;
+                    }
+                } else {
+                    double bMain = bMin;
+                    if (bk.eMain > 0.0) {
+                        double rawM = (testSlope >= 1e8) ? testMaxBet : (testSlope * (bk.eMain / bk.vMain));
+                        bMain = useChipRound
+                            ? roundBetToChip(rawM, minBet, testMaxBet, chipStep)
+                            : std::clamp(rawM, minBet, testMaxBet);
+                        if (applySeatCap) bMain = std::min(bMain, bankroll);
+                    }
+                    double bSb = computeBustItBet(bk.eSb, bk.vSb, bMain, testSlope,
+                                                  minBet, testMaxBet, bankroll, chipStep);
+                    if (bSb > 0.0) {
+                        bustItMass += bk.mass;
+                        double muM = bMain * bk.eMain;
+                        double muS = bSb * bk.eSb;
+                        sumBet += bk.mass * bSb;
+                        sumProfit += bk.mass * muS;
+                        sumBustItNetProfit += bk.mass * muS;
+                        double dVar = bSb * bSb * bk.vSb
+                                    + 2.0 * bMain * bSb * kMainBustItCov
+                                    + 2.0 * muM * muS + muS * muS;
+                        sumVar += bk.mass * dVar;
+                    }
+                }
+            }
+        }
+
+        const double lostPosRounds = std::max(0.0, posOrigMass - sumPosEffMass);
+        const double effTableMass = std::max(1e-9, totalTableMass - lostPosRounds);
+        const double effPlayedMass = std::max(1e-9, (totalPlayedMass - lostPosRounds) + extraPlayedMass);
         EvalMetrics m{};
-        if (totalTableMass > 1e-9) m.evTable = sumProfit / totalTableMass;
-        if (totalPlayedMass > 1e-9) {
-            m.evPlayed = sumProfit / totalPlayedMass;
-            m.avgBetPlayed = sumBet / totalPlayedMass;
-            m.varPlayed = std::max(1e-6, sumVar / totalPlayedMass - m.evPlayed * m.evPlayed);
+        m.effTableMass = effTableMass;
+        m.evShoe = sumProfit;
+        if (totalTableMass > 1e-9) {
+            m.evTable = sumProfit / effTableMass;
+            m.playRate = std::clamp(effPlayedMass / effTableMass, 0.0, 1.0);
+            m.bustItFreq = bustItMass / effTableMass;
+        }
+        if (totalPlayedMass + extraPlayedMass > 1e-9) {
+            m.evPlayed = sumProfit / effPlayedMass;
+            m.avgBetPlayed = sumBet / effPlayedMass;
+            m.varPlayed = std::max(1e-6, sumVar / effPlayedMass - m.evPlayed * m.evPlayed);
             m.rorRatio = m.evPlayed / m.varPlayed;
+            m.avgActiveSeats = sumSeats / effPlayedMass;
+            m.bustItEvPlayed = sumBustItNetProfit / effPlayedMass;
             if (m.evPlayed > 1e-9) {
                 m.scorePlayed = 1000000.0 * m.evPlayed * m.evPlayed / m.varPlayed;
             }
@@ -2645,6 +3002,7 @@ PlayAllProfile CdEngine::playAllProfile(const BettingConfig& betting) const {
     };
 
     // Determine effective slope for the active BettingMode
+    const double rampCorr = useDynamic ? (1.0 + (dynMax - 1) * rhoFresh) : corrFactor;
     double activeSlope = 0.0;
     if (betting.bettingMode == BettingMode::Kelly) {
         activeSlope = kellyFrac * bankroll;
@@ -2652,16 +3010,14 @@ PlayAllProfile CdEngine::playAllProfile(const BettingConfig& betting) const {
         activeSlope = 1e9;
     } else {
         // OptimalRamp: Exact global Min-RoR (max EV/Var) & Max-SCORE (max EV^2/Var) calibration!
-        // By exact calculus, the global Min-RoR ramp is b*(e,v) = clamp(c* * e / (v * corrFactor), min, max)
-        // with exact fixed point c*_MinRoR = Var / (2 * EV) and c*_MaxSCORE = Var / EV!
         const double loSlope = std::max(10.0 * minBet * corrFactor, 1.0);
-        const double hiSlope = std::max(loSlope * 4.0, 12000.0 * maxBet * corrFactor);
+        const double hiSlope = std::max(loSlope * 4.0, 12000.0 * maxBet * rampCorr);
         const double logLo = std::log(loSlope);
         const double logHi = std::log(hiSlope);
 
         double cMinRor = -1.0, bestRorRatio = -1e18;
         double cMaxScore = -1.0, bestScore = -1.0;
-        double cBestEv = 1000.0 * minBet * corrFactor, bestEv = -1e18;
+        double cBestEv = 1000.0 * minBet * rampCorr, bestEv = -1e18;
 
         auto testCandidate = [&](double c) {
             EvalMetrics em = evalSlope(maxBet, c, true, true);
@@ -2713,7 +3069,7 @@ PlayAllProfile CdEngine::playAllProfile(const BettingConfig& betting) const {
             }
         }
 
-        // Pass 3: Fine 25-point local zoom around both optima (handles discrete chipStep jumps!)
+        // Pass 3: Fine 25-point local zoom around both optima (handles discrete chipStep & dynamic seat jumps!)
         auto zoomAround = [&](double center) {
             if (center <= 0.0 || center >= 1e8) return;
             double zLo = std::max(loSlope, center * 0.72);
@@ -2730,7 +3086,7 @@ PlayAllProfile CdEngine::playAllProfile(const BettingConfig& betting) const {
             if (cMaxScore < cMinRor) cMaxScore = cMinRor;
             double cMinFinite = (cMinRor >= 1e8) ? hiSlope : cMinRor;
             double cScFinite = (cMaxScore >= 1e8) ? hiSlope : cMaxScore;
-            double cHighEv = std::min(hiSlope * 2.0, std::max(cScFinite * 2.5, cScFinite + 1500.0 * minBet * corrFactor));
+            double cHighEv = std::min(hiSlope * 2.0, std::max(cScFinite * 2.5, cScFinite + 1500.0 * minBet * rampCorr));
 
             if (kellyFrac <= 0.5) {
                 double t = kellyFrac * 2.0;  // 0 -> exact cMinRor, 1 -> exact cMaxScore
@@ -2746,16 +3102,29 @@ PlayAllProfile CdEngine::playAllProfile(const BettingConfig& betting) const {
 
     EvalMetrics res = evalSlope(maxBet, activeSlope, true, true);
 
+    const double effCardsPerRound = (res.effTableMass > 1e-6)
+        ? (baseCardsPerRound * (totalTableMass / res.effTableMass))
+        : baseCardsPerRound;
+
+    out.cardsPerRound = effCardsPerRound;
+    out.roundsPerShoe = std::max(1, static_cast<int>(std::round(res.effTableMass)));
+    out.avgActiveSeats = (res.avgActiveSeats > 0.5) ? res.avgActiveSeats : static_cast<double>(baseKSeats);
+    out.playerSharePct = out.avgActiveSeats / std::max(1.0, out.avgActiveSeats + mOther);
+    out.playRate = res.playRate;
+    out.bustItFreq = res.bustItFreq;
+    out.bustItEvPer100 = 100.0 * res.bustItEvPlayed;
+
     out.optimalRampSlope = activeSlope;
     out.rampMaxEdge = (activeSlope > 1e-9 && activeSlope < 1e8)
-        ? (maxBet * freshShoeVar_ * corrFactor / activeSlope)
+        ? (maxBet * freshShoeVar_ * rampCorr / activeSlope)
         : 0.0;
-    out.rampSummary = buildRampSummary(betting, activeSlope, freshShoeVar_, freshShoeEdge_, corrFactor);
+    out.rampSummary = buildRampSummary(betting, activeSlope, freshShoeVar_, freshShoeEdge_,
+                                       rampCorr, useDynamic ? dynMax : 1, combineBustIt);
 
     out.evPerHand = res.evTable;
     out.evPer100Hands = 100.0 * res.evTable;
     out.evPer100Played = 100.0 * res.evPlayed;
-    out.evPerShoe = res.evTable * totalTableMass;
+    out.evPerShoe = res.evShoe;
     out.avgBet = res.avgBetPlayed;
     out.iba = (res.avgBetPlayed > 1e-9) ? (res.evPlayed / res.avgBetPlayed) : 0.0;
     out.sdPerHand = std::sqrt(res.varPlayed);
@@ -2796,24 +3165,24 @@ PlayAllProfile CdEngine::playAllProfile(const BettingConfig& betting) const {
         }
     }
 
-    char buf[256];
+    char buf[288];
     if (!out.profitable) {
         out.verdict = "UNPROFITABLE";
-        if (kSeats > 1) {
+        if (!useDynamic && kSeats > 1) {
             std::snprintf(buf, sizeof(buf),
-                          "Static %d-seat play is -EV (pays %dx min on -EV). Drop to 1 seat on -EV, spread on +EV.",
-                          kSeats, kSeats);
+                          "Static %d-seat play is -EV (pays %dx min on -EV). Enable Dynamic 1→%d Spread to hold 1 seat on -EV.",
+                          kSeats, kSeats, std::min(3, kSeats));
         } else if (betting.bettingMode == BettingMode::Kelly && (kellyFrac * bankroll) < minBet * 150.0) {
             std::snprintf(buf, sizeof(buf),
                           "Kelly stays clamped near min bet on €%.0f BR (%.0f%% K). Switch to Optimal Ramp + 1-in-2 Skip.",
                           bankroll, kellyFrac * 100.0);
         } else if (out.minProfitableSpread > 0) {
             std::snprintf(buf, sizeof(buf),
-                          "-EV at %.0f%% pen & 1:%.0f spread. Need >= 1:%d spread, 1-in-2 Skip, or Cold-Shoe Wong-Out.",
+                          "-EV at %.0f%% pen & 1:%.0f spread. Need >= 1:%d spread, 1-in-2 Skip, or Smart Adaptive Wong-Out.",
                           pen * 100.0, maxBet / minBet, out.minProfitableSpread);
         } else {
             std::snprintf(buf, sizeof(buf),
-                          "-EV at %.0f%% pen with current limits. Use 1-in-2 Skip, Optimal Ramp, or Cold-Shoe Wong-Out.",
+                          "-EV at %.0f%% pen with current limits. Use 1-in-2 Skip, Optimal Ramp, or Smart Adaptive Wong-Out.",
                           pen * 100.0);
         }
         out.advice = buf;
@@ -2825,8 +3194,12 @@ PlayAllProfile CdEngine::playAllProfile(const BettingConfig& betting) const {
                           out.iba * 100.0, out.riskOfRuin * 100.0);
         } else if (!useWongOut) {
             std::snprintf(buf, sizeof(buf),
-                          "+EV micro-BR (IBA %+.2f%% | P(2x) %.1f%% | RoR %.0f%%). Enable Cold-Shoe Wong-Out to cut RoR.",
+                          "+EV micro-BR (IBA %+.2f%% | P(2x) %.1f%% | RoR %.0f%%). Enable Smart Adaptive Wong-Out to cut RoR.",
                           out.iba * 100.0, out.probDoubleBankroll * 100.0, out.riskOfRuin * 100.0);
+        } else if (combineBustIt && out.bustItEvPer100 > 0.01) {
+            std::snprintf(buf, sizeof(buf),
+                          "+EV micro-BR + Bust It (+€%.2f/100 | IBA %+.2f%% | P(2x) %.1f%% | RoR %.0f%%).",
+                          out.bustItEvPer100, out.iba * 100.0, out.probDoubleBankroll * 100.0, out.riskOfRuin * 100.0);
         } else {
             std::snprintf(buf, sizeof(buf),
                           "+EV micro-BR (IBA %+.2f%% | SCORE %.1f | P(2x) %.1f%%) — positive across reloadable trips (RoR %.0f%%).",
@@ -2837,17 +3210,25 @@ PlayAllProfile CdEngine::playAllProfile(const BettingConfig& betting) const {
         out.verdict = "MARGINAL";
         if (out.riskOfRuin > 0.15) {
             std::snprintf(buf, sizeof(buf),
-                          "+EV (IBA %+.2f%% | P(2x) %.1f%%) but elevated RoR (%.1f%%). Slide toward Min-RoR (0.00), enable Wong-Out, or lower Min Bet.",
+                          "+EV (IBA %+.2f%% | P(2x) %.1f%%) but elevated RoR (%.1f%%). Slide toward Min-RoR (0.00), enable Adaptive Wong-Out, or lower Min Bet.",
                           out.iba * 100.0, out.probDoubleBankroll * 100.0, out.riskOfRuin * 100.0);
         } else {
             std::snprintf(buf, sizeof(buf),
-                          "Thin +EV (SCORE %.1f, %d rds/shoe). Cold-Shoe Wong-Out, 1-in-2 Skip, or wider spread boosts hourly win.",
+                          "Thin +EV (SCORE %.1f, %d rds/shoe). Smart Adaptive Wong-Out, 1-in-2 Skip, or wider spread boosts hourly win.",
                           out.shoeScore, out.roundsPerShoe);
         }
         out.advice = buf;
     } else {
         out.verdict = "PROFITABLE";
-        if (!isInfinite && totalSeats > 1) {
+        if (useDynamic) {
+            std::snprintf(buf, sizeof(buf),
+                          "+EV Dynamic 1→%ds (avg %.2f seats | IBA %+.2f%% | SCORE %.1f | RoR %.1f%%).",
+                          dynMax, out.avgActiveSeats, out.iba * 100.0, out.shoeScore, out.riskOfRuin * 100.0);
+        } else if (combineBustIt && out.bustItEvPer100 > 0.01) {
+            std::snprintf(buf, sizeof(buf),
+                          "+EV + Bust It (+€%.2f/100 | IBA %+.2f%% | SCORE %.1f | RoR %.1f%%).",
+                          out.bustItEvPer100, out.iba * 100.0, out.shoeScore, out.riskOfRuin * 100.0);
+        } else if (!isInfinite && baseTotalSeats > 1) {
             std::snprintf(buf, sizeof(buf),
                           "+EV (IBA %+.2f%% | SCORE %.1f | %d rds/shoe | %.0f%% share).",
                           out.iba * 100.0, out.shoeScore, out.roundsPerShoe, out.playerSharePct * 100.0);

@@ -51,6 +51,7 @@
     const cardsDisplay = $('cardsDisplay');
     const densityDisplay = $('densityDisplay');
     const shoeEdgeDisplay = $('shoeEdgeDisplay');
+    const wongThreshSub = $('wongThreshSub');
     const wongBox = $('wongBox');
     const signalBoxLabel = $('signalBoxLabel');
     const wongDisplay = $('wongDisplay');
@@ -99,6 +100,10 @@
     const wongOutSelect = $('wongOutSelect');
     const chipStepSelect = $('chipStepSelect');
     const penetrationSelect = $('penetrationSelect');
+    const dynamicSpreadSelect = $('dynamicSpreadSelect');
+    const chkCombineBustIt = $('chkCombineBustIt');
+    const bustItCombinedRow = $('bustItCombinedRow');
+    const bustItCombinedDisplay = $('bustItCombinedDisplay');
     const sliderTitleLabel = $('sliderTitleLabel');
     const kellySlider = $('kellySlider');
     const kellyFracLabel = $('kellyFracLabel');
@@ -212,6 +217,23 @@
         }
     }
 
+    function wongOutOptionValue(edge, adaptive) {
+        if (!isFinite(edge) || edge <= -0.20) return 'fixed:-1.0000';
+        return (adaptive ? 'adaptive:' : 'fixed:') + edge.toFixed(4);
+    }
+
+    function parseWongOutOption(val) {
+        const s = String(val || 'fixed:-1.0000');
+        if (s.startsWith('adaptive:')) {
+            return { wongOutEdge: parseFloat(s.slice(9)), wongOutAdaptive: true };
+        }
+        if (s.startsWith('fixed:')) {
+            return { wongOutEdge: parseFloat(s.slice(6)), wongOutAdaptive: false };
+        }
+        const num = parseFloat(s);
+        return { wongOutEdge: isFinite(num) ? num : -1.0, wongOutAdaptive: false };
+    }
+
     function connect() {
         ws = new WebSocket(wsUrl());
         ws.onopen = () => {
@@ -263,8 +285,28 @@
                 hasSaved = true;
             }
             const savedWo = parseFloat(localStorage.getItem('bj_wongOutEdge'));
+            const savedWoa = localStorage.getItem('bj_wongOutAdaptive');
             if (isFinite(savedWo) && savedWo >= -1.0 && savedWo <= 0.0) {
+                const woaBool = (savedWoa === 'true');
                 initPayload.wongOutEdge = savedWo;
+                initPayload.wongOutAdaptive = woaBool;
+                if (wongOutSelect) {
+                    const woKey = wongOutOptionValue(savedWo, woaBool);
+                    if ([...wongOutSelect.options].some(o => o.value === woKey)) wongOutSelect.value = woKey;
+                }
+                hasSaved = true;
+            }
+            const savedDsm = parseInt(localStorage.getItem('bj_dynamicSpreadMax'), 10);
+            if (isFinite(savedDsm) && savedDsm >= 1 && savedDsm <= 3) {
+                if (dynamicSpreadSelect) dynamicSpreadSelect.value = String(savedDsm);
+                initPayload.dynamicSpreadMax = savedDsm;
+                hasSaved = true;
+            }
+            const savedCbi = localStorage.getItem('bj_combineBustIt');
+            if (savedCbi === 'true' || savedCbi === 'false') {
+                const cbiBool = (savedCbi === 'true');
+                if (chkCombineBustIt) chkCombineBustIt.checked = cbiBool;
+                initPayload.combineBustIt = cbiBool;
                 hasSaved = true;
             }
             const savedCs = parseFloat(localStorage.getItem('bj_chipStep'));
@@ -607,16 +649,30 @@
         }
 
         const isLeave = !!pr.wongOut;
+        const isSnipe = !!pr.bustItOverrideSkip && !isLeave;
         const isSkip = !!pr.shouldSkip;
         const isMust = !!pr.mustPlayAntiKick;
         const isPos = !!pr.wongIn && !isLeave;
+        const bustRec = isFinite(pr.bustItRecBet) ? pr.bustItRecBet : 0;
+        const dynActive = !!pr.dynamicSpreadActive;
+
+        if (wongThreshSub) {
+            if (isFinite(t.wongOutEdge) && t.wongOutEdge > -0.20 && isFinite(pr.effectiveWongOutEdge)) {
+                wongThreshSub.style.display = 'block';
+                wongThreshSub.textContent = `Exit ≤ ${fmtPct(pr.effectiveWongOutEdge, 2)} (${t.wongOutAdaptive ? 'Adaptive' : 'Fixed'})`;
+                wongThreshSub.style.color = isLeave ? 'var(--red)' : 'var(--muted)';
+            } else {
+                wongThreshSub.style.display = 'none';
+            }
+        }
 
         wongDisplay.textContent = pr.betSignal || '—';
         wongBox.classList.toggle('wong-in', isPos);
+        wongBox.classList.toggle('wong-snipe', isSnipe);
         wongBox.classList.toggle('wong-skip', isSkip);
         wongBox.classList.toggle('wong-must', isMust);
         wongBox.classList.toggle('wong-leave', isLeave);
-        wongBox.classList.toggle('wong-out', !isPos && !isSkip && !isMust && !isLeave);
+        wongBox.classList.toggle('wong-out', !isPos && !isSnipe && !isSkip && !isMust && !isLeave);
 
         const actSeats = Math.max(1, pr.activePlayerSeats || 1);
         const othSeats = pr.activeOtherSeats || 0;
@@ -627,7 +683,11 @@
 
         if (signalBetSub) {
             if (isLeave) {
-                signalBetSub.textContent = `Cold shoe (${fmtPct(pr.edge, 2)}) → switch table!`;
+                const effWoTxt = isFinite(pr.effectiveWongOutEdge) ? ` ≤ ${fmtPct(pr.effectiveWongOutEdge, 2)}` : '';
+                signalBetSub.textContent = `Cold shoe (${fmtPct(pr.edge, 2)}${effWoTxt}) → switch!`;
+            } else if (isSnipe) {
+                const netEv = isFinite(pr.combinedRoundEv) ? pr.combinedRoundEv : 0;
+                signalBetSub.textContent = `€${recPerSeat.toFixed(2)} + €${bustRec.toFixed(2)} Bust It (Net +€${netEv.toFixed(2)} · Z)`;
             } else if (isSkip) {
                 if (sbTop.overrideSkip) {
                     signalBetSub.textContent = `OR snipe ${sbTop.bestName} + €${(t.minBet || 1).toFixed(2)} min (${fmtPct(sbTop.combinedEv, 2)})`;
@@ -639,11 +699,16 @@
                         : `€0.00 (skip ${curSk + 1}/${maxSk} — press X)`;
                 }
             } else if (isMust) {
-                signalBetSub.textContent = `€${recPerSeat.toFixed(2)} (anti-kick — press Z)`;
+                signalBetSub.textContent = bustRec > 0
+                    ? `€${recPerSeat.toFixed(2)} + €${bustRec.toFixed(2)} Bust It (press Z)`
+                    : `€${recPerSeat.toFixed(2)} (anti-kick — press Z)`;
+            } else if (actSeats > 1) {
+                const dynTag = dynActive ? '1→' : '';
+                signalBetSub.textContent = `${dynTag}${actSeats}× €${recPerSeat.toFixed(2)} = €${recTotal.toFixed(2)} (${recU.toFixed(1)}x/s)`;
+            } else if (bustRec > 0) {
+                signalBetSub.textContent = `€${recPerSeat.toFixed(2)} + €${bustRec.toFixed(2)} Bust It`;
             } else {
-                signalBetSub.textContent = (actSeats > 1)
-                    ? `${actSeats}× €${recPerSeat.toFixed(2)} = €${recTotal.toFixed(2)} (${recU.toFixed(1)}x/s)`
-                    : `€${recPerSeat.toFixed(2)} (${recU.toFixed(1)}x min)`;
+                signalBetSub.textContent = `€${recPerSeat.toFixed(2)} (${recU.toFixed(1)}x min)`;
             }
         }
 
@@ -658,6 +723,10 @@
                     skipStatusBadge.className = 'skip-badge sk-leave';
                     skipStatusBadge.textContent = `LEAVE TABLE (${fmtPct(pr.edge, 2)})`;
                     skipBarHint.textContent = 'Shoe below Wong-Out threshold — hop to fresh table & Reset Shoe.';
+                } else if (isSnipe) {
+                    skipStatusBadge.className = 'skip-badge';
+                    skipStatusBadge.textContent = `SNIPE BUST IT (${curSk}/${maxSk})`;
+                    skipBarHint.textContent = `Net +EV Bust It override → BET €${recPerSeat.toFixed(2)} + €${bustRec.toFixed(2)} Bust It, then press Z (resets skip!).`;
                 } else if (curSk >= maxSk) {
                     skipStatusBadge.className = 'skip-badge sk-must';
                     skipStatusBadge.textContent = `MUST PLAY NEXT (${curSk}/${maxSk})`;
@@ -810,10 +879,19 @@
         if (bettingModeSelect && bMode) bettingModeSelect.value = bMode;
         if (skipPolicySelect && spPolicy) skipPolicySelect.value = spPolicy;
         if (wongOutSelect && isFinite(t.wongOutEdge)) {
-            const woStr = t.wongOutEdge.toFixed(4);
-            if ([...wongOutSelect.options].some(o => o.value === woStr)) {
-                wongOutSelect.value = woStr;
+            const woKey = wongOutOptionValue(t.wongOutEdge, !!t.wongOutAdaptive);
+            if ([...wongOutSelect.options].some(o => o.value === woKey)) {
+                wongOutSelect.value = woKey;
             }
+        }
+        if (dynamicSpreadSelect && isFinite(t.dynamicSpreadMax)) {
+            const dVal = String(t.dynamicSpreadMax);
+            if ([...dynamicSpreadSelect.options].some(o => o.value === dVal)) {
+                dynamicSpreadSelect.value = dVal;
+            }
+        }
+        if (chkCombineBustIt) {
+            chkCombineBustIt.checked = !!t.combineBustIt;
         }
         if (chipStepSelect && isFinite(t.chipStep)) {
             const csVal = t.chipStep === 0 ? '0' : (t.chipStep === 0.5 ? '0.5' : String(Math.round(t.chipStep)));
@@ -853,12 +931,16 @@
         if (isLeave) {
             kellyBetDisplay.textContent = '€0.00 (LEAVE TABLE)';
             kellyBetDisplay.style.color = 'var(--red)';
+        } else if (isSnipe) {
+            kellyBetDisplay.textContent = `€${recPerSeat.toFixed(2)} + €${bustRec.toFixed(2)} Bust It (SNIPE)`;
+            kellyBetDisplay.style.color = 'var(--purple)';
         } else if (isSkip) {
             kellyBetDisplay.textContent = '€0.00 (SKIP HAND)';
             kellyBetDisplay.style.color = 'var(--accent)';
         } else if (actSeats > 1) {
+            const dynTag = dynActive ? '1→' : '';
             kellyBetDisplay.textContent = isPos
-                ? `${actSeats}× €${recPerSeat.toFixed(2)} = €${recTotal.toFixed(2)}`
+                ? `${dynTag}${actSeats}× €${recPerSeat.toFixed(2)} = €${recTotal.toFixed(2)}`
                 : `${actSeats}× €${recPerSeat.toFixed(2)} = €${recTotal.toFixed(2)} (min)`;
             kellyBetDisplay.style.color = isPos ? 'var(--green)' : (isMust ? 'var(--orange)' : 'var(--muted)');
         } else {
@@ -875,6 +957,18 @@
             }
         }
 
+        if (bustItCombinedRow && bustItCombinedDisplay) {
+            if (bustRec > 0) {
+                bustItCombinedRow.style.display = 'flex';
+                const cEv = isFinite(pr.combinedRoundEv) ? pr.combinedRoundEv : 0;
+                const cSd = Math.sqrt(Math.max(0, isFinite(pr.combinedRoundVar) ? pr.combinedRoundVar : 0));
+                bustItCombinedDisplay.textContent = `€${bustRec.toFixed(2)} · Net ${cEv >= 0 ? '+' : ''}€${cEv.toFixed(2)} (SD €${cSd.toFixed(2)})`;
+                bustItCombinedDisplay.style.color = cEv >= 0 ? 'var(--green)' : 'var(--orange)';
+            } else {
+                bustItCombinedRow.style.display = 'none';
+            }
+        }
+
         if (rampSummaryDisplay) {
             if (pa.rampSummary && bMode !== 'kelly') {
                 rampSummaryDisplay.style.display = 'block';
@@ -888,7 +982,10 @@
             const rho = isFinite(pr.multiHandCorr) ? pr.multiHandCorr : 0.37;
             const cpr = isFinite(pa.cardsPerRound) ? pa.cardsPerRound : 5.4;
             const rps = pa.roundsPerShoe || 0;
-            seatPaceDisplay.textContent = `${actSeats}+${othSeats} · ρ ${rho.toFixed(2)} · ${cpr.toFixed(1)} c/rd (${rps} rds)`;
+            const avgS = isFinite(pa.avgActiveSeats) ? pa.avgActiveSeats : actSeats;
+            seatPaceDisplay.textContent = (t.dynamicSpreadMax > 1)
+                ? `1→${t.dynamicSpreadMax} (${actSeats}+${othSeats}, avg ${avgS.toFixed(2)}) · ρ ${rho.toFixed(2)} · ${cpr.toFixed(1)} c/rd (${rps} rds)`
+                : `${actSeats}+${othSeats} · ρ ${rho.toFixed(2)} · ${cpr.toFixed(1)} c/rd (${rps} rds)`;
         }
 
         if (playAllMetaDisplay) {
@@ -902,7 +999,15 @@
                 : `${ev100t >= 0 ? '+' : ''}€${ev100t.toFixed(2)} / 100`;
             playAllMetaDisplay.textContent = `${evLabel} · RoR ${rorPct.toFixed(1)}%`;
             playAllMetaDisplay.style.color = ev100p > 0 ? 'var(--green)' : 'var(--red)';
-            playAllMetaDisplay.title = `EV/Shoe: ${evShoe >= 0 ? '+' : ''}€${evShoe.toFixed(2)} | IBA: ${fmtPct(pa.iba, 2)} | Avg Bet (played): €${fmt(pa.avgBet, 2)} | Share: ${sharePct.toFixed(0)}%`;
+            const extraTips = [];
+            if (t.combineBustIt && isFinite(pa.bustItEvPer100)) {
+                extraTips.push(`Bust It: +€${pa.bustItEvPer100.toFixed(2)}/100 (${((pa.bustItFreq || 0) * 100).toFixed(1)}% rds)`);
+            }
+            if (isFinite(t.wongOutEdge) && t.wongOutEdge > -0.20 && isFinite(pa.wongOutExitRate)) {
+                extraTips.push(`Wong-Out Exits: ${(pa.wongOutExitRate * 100).toFixed(0)}% shoes`);
+            }
+            const extraTipStr = extraTips.length > 0 ? (' | ' + extraTips.join(' | ')) : '';
+            playAllMetaDisplay.title = `EV/Shoe: ${evShoe >= 0 ? '+' : ''}€${evShoe.toFixed(2)} | IBA: ${fmtPct(pa.iba, 2)} | Avg Bet (played): €${fmt(pa.avgBet, 2)} | Share: ${sharePct.toFixed(0)}%${extraTipStr}`;
         }
 
         if (microMetaDisplay) {
@@ -951,12 +1056,19 @@
 
         // Side Bets
         const sb = t.sideBets || {};
-        if (sb.overrideSkip) {
+        if (isSnipe && bustRec > 0) {
+            const netEv = isFinite(pr.combinedRoundEv) ? pr.combinedRoundEv : 0;
+            bestSideBetBanner.className = 'sidebet-banner profitable';
+            bestSideBetBanner.textContent = `SNIPE BUST IT: €${bustRec.toFixed(2)} + €${recPerSeat.toFixed(2)} min (Net +€${netEv.toFixed(2)} · resets skip!)`;
+        } else if (sb.overrideSkip) {
             bestSideBetBanner.className = 'sidebet-banner profitable';
             bestSideBetBanner.textContent = `SNIPE +EV SIDE BET: ${sb.bestName} (${fmtPct(sb.bestEv, 2)}) + €${(t.minBet || 1).toFixed(2)} min (Net ${fmtPct(sb.combinedEv, 2)} · resets skip!)`;
         } else if (sb.anyProfitable) {
             bestSideBetBanner.className = 'sidebet-banner profitable';
-            bestSideBetBanner.textContent = `BET NOW (+EV): ${sb.bestName} (${fmtPct(sb.bestEv, 2)} | Kelly: ${fmt(sb.bestKelly * 100, 2)}% / €${fmt(sb.bestKellyAmount, 2)})`;
+            const covTxt = (t.combineBustIt && sb.bestId === 'bustIt' && bustRec > 0)
+                ? ` | Cov-Optimal: €${bustRec.toFixed(2)}`
+                : ` | Kelly: ${fmt(sb.bestKelly * 100, 2)}% / €${fmt(sb.bestKellyAmount, 2)}`;
+            bestSideBetBanner.textContent = `BET NOW (+EV): ${sb.bestName} (${fmtPct(sb.bestEv, 2)}${covTxt})`;
         } else {
             bestSideBetBanner.className = 'sidebet-banner';
             bestSideBetBanner.textContent = `SKIP SIDE BETS (Closest: ${sb.bestName || '—'} ${fmtPct(sb.bestEv, 2)})`;
@@ -1129,9 +1241,24 @@
     if (wongOutSelect) {
         wongOutSelect.addEventListener('change', (e) => {
             if (e.target && e.target.blur) e.target.blur();
-            const v = parseFloat(wongOutSelect.value);
-            localStorage.setItem('bj_wongOutEdge', String(v));
-            send({ type: 'kelly', wongOutEdge: v });
+            const parsed = parseWongOutOption(wongOutSelect.value);
+            localStorage.setItem('bj_wongOutEdge', String(parsed.wongOutEdge));
+            localStorage.setItem('bj_wongOutAdaptive', String(parsed.wongOutAdaptive));
+            send({ type: 'kelly', wongOutEdge: parsed.wongOutEdge, wongOutAdaptive: parsed.wongOutAdaptive });
+        });
+    }
+    if (dynamicSpreadSelect) {
+        dynamicSpreadSelect.addEventListener('change', (e) => {
+            if (e.target && e.target.blur) e.target.blur();
+            const dsm = parseInt(dynamicSpreadSelect.value, 10) || 1;
+            localStorage.setItem('bj_dynamicSpreadMax', String(dsm));
+            send({ type: 'kelly', dynamicSpreadMax: dsm });
+        });
+    }
+    if (chkCombineBustIt) {
+        chkCombineBustIt.addEventListener('change', () => {
+            localStorage.setItem('bj_combineBustIt', String(chkCombineBustIt.checked));
+            send({ type: 'kelly', combineBustIt: chkCombineBustIt.checked });
         });
     }
     if (chipStepSelect) {
@@ -1166,6 +1293,8 @@
             localStorage.setItem('bj_chipStep', '1');
             localStorage.setItem('bj_kellyFrac', '0.25');
             localStorage.setItem('bj_wongOutEdge', '-0.008');
+            localStorage.setItem('bj_wongOutAdaptive', 'true');
+            localStorage.setItem('bj_combineBustIt', 'true');
             send({ type: 'micro_preset', bankroll: useBr });
         });
     }

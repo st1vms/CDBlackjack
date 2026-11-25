@@ -716,6 +716,7 @@ input[type="range"] {
 body.wf-stream .hand-only { display: none !important; }
 body.wf-hand .stream-only { display: none !important; }
 body.preset-infinite .seated-only { display: none !important; }
+body:not(.preset-infinite) .infinite-only { display: none !important; }
 
 body.wf-stream .main-grid {
     grid-template-columns: 1.9fr 1fr;
@@ -1211,6 +1212,12 @@ body.wf-hand .stream-banner { display: none; }
     background: rgba(255, 71, 87, 0.14);
 }
 .signal-box.wong-leave .signal-val { color: var(--red); font-size: 1.15rem; line-height: 1.9rem; }
+
+.signal-box.wong-snipe {
+    border-color: var(--purple);
+    background: rgba(192, 132, 252, 0.14);
+}
+.signal-box.wong-snipe .signal-val { color: var(--purple); font-size: 1.15rem; line-height: 1.9rem; }
 
 /* Anti-Kick Skip Tracker Bar */
 .skip-bar {

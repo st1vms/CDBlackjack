@@ -89,7 +89,9 @@ struct ActiveHand {
 // `useCd`: true = CdEngine::evaluate() (with provably-invariant trivial fast paths),
 //          false = CdEngine::basicStrategyAction() (no Insurance).
 double playRound(Shoe& shoe, CdEngine& eng, bool useCd, bool riskAverse = false,
-                 double riskBetFrac = 0.01) {
+                 double riskBetFrac = 0.01, double* outBustItProfit = nullptr) {
+    static constexpr double kBustRet[9] = {0, 0, 0, 2.0, 3.0, 10.0, 51.0, 101.0, 251.0};
+    if (outBustItProfit) *outBustItProfit = 0.0;
     const Rules& rules = eng.rules();
     auto deal = [&]() -> Rank {
         Rank r = shoe.draw();
@@ -132,6 +134,7 @@ double playRound(Shoe& shoe, CdEngine& eng, bool useCd, bool riskAverse = false,
     // 2. American Peek check
     if (!rules.europeanNoHoleCard && dealerBj) {
         eng.recordCard(hole);
+        if (outBustItProfit) *outBustItProfit = playerBj ? 0.0 : -1.0;  // Player BJ pushes; dealer BJ never busts
         double mainProfit = playerBj ? 0.0 : -1.0;
         return mainProfit + insProfit;
     }
@@ -139,6 +142,7 @@ double playRound(Shoe& shoe, CdEngine& eng, bool useCd, bool riskAverse = false,
     // 3. Player natural Blackjack (when dealer has no BJ in Peek, or ENHC)
     if (playerBj) {
         eng.recordCard(hole);
+        if (outBustItProfit) *outBustItProfit = 0.0;  // Evolution Infinite: Player BJ pushes Bust It!
         if (dealerBj) return 0.0 + insProfit;
         return rules.blackjackPayout + insProfit;
     }
@@ -226,7 +230,7 @@ double playRound(Shoe& shoe, CdEngine& eng, bool useCd, bool riskAverse = false,
     }
 
     Hand dealerHand{up, hole};
-    if (anyNeedDealer && !dealerBj) {
+    if ((anyNeedDealer || outBustItProfit != nullptr) && !dealerBj) {
         while (true) {
             auto dt = handTotal(dealerHand);
             if (dt.total > 21) break;
@@ -236,6 +240,13 @@ double playRound(Shoe& shoe, CdEngine& eng, bool useCd, bool riskAverse = false,
         }
     }
     auto dt = handTotal(dealerHand);
+    if (outBustItProfit) {
+        if (!dealerBj && dt.total > 21) {
+            *outBustItProfit = kBustRet[std::min(8, static_cast<int>(dealerHand.size()))] - 1.0;
+        } else {
+            *outBustItProfit = -1.0;
+        }
+    }
 
     // 6. Settle all hands
     double totalProfit = insProfit;
@@ -1564,6 +1575,473 @@ void verifyMicroBankrollOneInTwo() {
           "OptimalRamp Min-RoR achieves strictly lower real-shoe RoR than Max-EV Step on Infinite 8D 50%");
 }
 
+// ---------------------------------------------------------------------------
+// [8] Real-Shoe Verification of the 3 New 8D 50% Profitability Enhancements:
+//     (8a) Dynamic 1->2 Seat Spreading OptimalRamp vs Static 1-Seat & Static 2-Seat (Classic)
+//     (8b) Smart Adaptive Shoe-Age Wong-Out vs Fixed Wong-Out (Infinite)
+//     (8c) Combined Main + Bust It Covariance-Aware Sizing & RoR (Infinite)
+// ---------------------------------------------------------------------------
+void verifyThreeProfitabilityEnhancements() {
+    std::cout << "\n=== [8] Real-Shoe Verification: Dynamic 1->2, Adaptive Wong-Out & Combined Bust It ===\n"
+              << std::flush;
+    const int nThreads = numWorkers();
+
+    // Helper matching engine.cpp effectiveWongOutEdge()
+    auto simEffWo = [](double baseWo, bool adaptive, double penPlayed, double targetPen, double freshEdge) {
+        if (baseWo <= -0.20) return baseWo;
+        if (!adaptive) return baseWo;
+        double prog = std::clamp(penPlayed / std::max(0.10, targetPen), 0.0, 1.0);
+        double safeCeiling = freshEdge - 0.0014;
+        double earlyWo = std::min(baseWo * 0.75, safeCeiling);
+        double lateWo = std::min(baseWo * 1.75, earlyWo - 0.0010);
+        double w = 0.45 * prog + 0.55 * prog * prog;
+        return earlyWo + w * (lateWo - earlyWo);
+    };
+
+    // Fast 1-card exact Bust It EOR (1D equiv, empirically verified) for fast real-shoe pre-filtering
+    auto fastBustItEorEv = [](const CdEngine& eng) -> double {
+        static constexpr double kBustEor[11] = {
+            0.0,
+            -0.0258,  // A
+            -0.0576,  // 2
+            -0.0282,  // 3
+            -0.0061,  // 4
+            +0.0091,  // 5
+            +0.0081,  // 6
+            +0.0171,  // 7
+            +0.0159,  // 8
+            +0.0143,  // 9
+            +0.0133   // 10/J/Q/K
+        };
+        const int D = eng.rules().decks;
+        const int fresh = 4 * D;
+        const double dr = std::max(0.25, eng.decksRemaining());
+        const auto& d = eng.deck().remaining;
+        double delta = 0.0;
+        for (int r = R_ACE; r <= R_9; ++r) delta += (fresh - d[r]) * kBustEor[r];
+        int tensSeen = 4 * fresh - (d[R_10] + d[R_J] + d[R_Q] + d[R_K]);
+        delta += tensSeen * kBustEor[10];
+        return -0.058835 + delta / dr;
+    };
+
+    // --- 8a. Classic 8D 50% Dynamic 1->2 OptimalRamp vs Static 1-Seat & Static 2-Seat ---
+    {
+        const Rules rules = Rules::classicPreset(false, 1);
+        const int otherPlayers = 2;
+        const int totalShoes = 28000;
+
+        BettingConfig cfgBase{5000.0, 0.50, 5.0, 100.0, 0.50, 1, otherPlayers,
+                              BettingMode::OptimalRamp, SkipPolicy::PlayAll, 5.0, -0.008, 0};
+        cfgBase.wongOutAdaptive = true;
+        BettingConfig cfgS1 = cfgBase; cfgS1.playerSeats = 1; cfgS1.dynamicSpreadMax = 1;
+        BettingConfig cfgS2 = cfgBase; cfgS2.playerSeats = 2; cfgS2.dynamicSpreadMax = 1;
+        BettingConfig cfgD2 = cfgBase; cfgD2.playerSeats = 1; cfgD2.dynamicSpreadMax = 2;
+
+        CdEngine ref(rules);
+        auto basePm = ref.preRoundMetrics(cfgS1);
+        const double baseEdge = basePm.edge;
+        const double baseVar = basePm.variance;
+        const double baseRho = basePm.multiHandCorr;
+
+        auto estS1 = ref.playAllProfile(cfgS1);
+        auto estS2 = ref.playAllProfile(cfgS2);
+        auto estD2 = ref.playAllProfile(cfgD2);
+
+        struct DAcc {
+            long long rds = 0;
+            double realP = 0.0, realP2 = 0.0, rbP = 0.0, seatSum = 0.0;
+        };
+        std::vector<std::array<DAcc, 3>> parts(static_cast<size_t>(nThreads));
+        int shoesPerT = std::max(1, totalShoes / nThreads);
+        const double slopes[3] = {estS1.optimalRampSlope, estS2.optimalRampSlope, estD2.optimalRampSlope};
+
+        auto worker = [&](int tid) {
+            std::mt19937_64 rng(0xAA010001ULL + static_cast<uint64_t>(tid) * 7919ULL);
+            Shoe shBase, sh;
+            CdEngine eng(rules);
+            std::vector<double> sp;
+            const size_t cutCards = static_cast<size_t>(52 * rules.decks * (1.0 - cfgBase.penetration));
+            std::array<DAcc, 3> acc{};
+
+            for (int s = 0; s < shoesPerT; ++s) {
+                shBase.initAndShuffle(rules.decks, rng);
+                for (int mode = 0; mode < 3; ++mode) {
+                    sh = shBase;
+                    eng.resetDeck();
+                    double sl = slopes[mode];
+                    while (sh.remaining() > cutCards) {
+                        double eEst = fastEorEdge(eng, baseEdge);
+                        double woT = simEffWo(cfgBase.wongOutEdge, true, eng.penetrationPlayed(), cfgBase.penetration, baseEdge);
+                        if (eEst <= woT) break;
+
+                        int k = (mode == 1) ? 2 : 1;
+                        if (mode == 2 && eEst > 0.0) {
+                            double raw1 = sl * (eEst / baseVar);
+                            if (raw1 >= cfgBase.minBet * (1.0 + baseRho)) k = 2;
+                        }
+                        double cf = 1.0 + (k - 1) * baseRho;
+                        double bSeat = cfgBase.minBet;
+                        if (eEst > 0.0) {
+                            double raw = sl * (eEst / (baseVar * cf));
+                            bSeat = std::clamp(std::floor(raw / 5.0 + 0.5) * 5.0, cfgBase.minBet, cfgBase.maxBet);
+                        }
+                        playMultiSeatRound(sh, eng, k + otherPlayers, sp, false);
+                        double p = 0.0;
+                        for (int i = 0; i < k; ++i) p += bSeat * sp[i];
+                        acc[mode].rds++;
+                        acc[mode].seatSum += k;
+                        acc[mode].realP += p;
+                        acc[mode].realP2 += p * p;
+                        acc[mode].rbP += (k * bSeat) * eEst;
+                    }
+                }
+            }
+            parts[tid] = acc;
+        };
+
+        std::vector<std::thread> ths;
+        for (int t = 0; t < nThreads; ++t) ths.emplace_back(worker, t);
+        for (auto& th : ths) th.join();
+
+        std::array<DAcc, 3> tot{};
+        for (const auto& pa : parts) {
+            for (int m = 0; m < 3; ++m) {
+                tot[m].rds += pa[m].rds; tot[m].seatSum += pa[m].seatSum;
+                tot[m].realP += pa[m].realP; tot[m].realP2 += pa[m].realP2;
+                tot[m].rbP += pa[m].rbP;
+            }
+        }
+        auto metrics = [&](int m) {
+            double n = static_cast<double>(tot[m].rds);
+            double ev = tot[m].rbP / n;
+            double realEv = tot[m].realP / n;
+            double var = std::max(1e-6, tot[m].realP2 / n - realEv * realEv);
+            double score = (ev > 0.0) ? (1000000.0 * ev * ev / var) : 0.0;
+            double ror = (ev > 0.0) ? std::exp(-2.0 * ev * cfgBase.bankroll / var) : 1.0;
+            return std::tuple<double, double, double, double, double>{ev * 100.0, realEv * 100.0, score, ror, tot[m].seatSum / n};
+        };
+        auto [evS1, revS1, scS1, rorS1, avgS1] = metrics(0);
+        auto [evS2, revS2, scS2, rorS2, avgS2] = metrics(1);
+        auto [evD2, revD2, scD2, rorD2, avgD2] = metrics(2);
+
+        std::cout << std::fixed << std::setprecision(2)
+                  << "  [8a] Cls 8D Static 1-Seat : RB/100=+" << evS1 << " (Real=" << std::showpos << revS1 << std::noshowpos
+                  << ") | SCORE=" << scS1 << " | RoR=" << rorS1 * 100.0 << "% | AvgSeats=" << avgS1 << " (Est " << estS1.evPer100Played << ")\n"
+                  << "  [8a] Cls 8D Static 2-Seat : RB/100=" << std::showpos << evS2 << " (Real=" << revS2 << std::noshowpos
+                  << ") | SCORE=" << scS2 << " | RoR=" << rorS2 * 100.0 << "% | AvgSeats=" << avgS2 << " (Est " << estS2.evPer100Played << ")\n"
+                  << "  [8a] Cls 8D Dynamic 1->2  : RB/100=+" << evD2 << " (Real=" << std::showpos << revD2 << std::noshowpos
+                  << ") | SCORE=" << scD2 << " | RoR=" << rorD2 * 100.0 << "% | AvgSeats=" << avgD2 << " (Est " << estD2.evPer100Played << ")\n"
+                  << std::flush;
+
+        check(evD2 > evS1 * 1.15 && scD2 > scS1 * 1.15,
+              "[8a] Real-shoe Dynamic 1->2 Max-SCORE OptimalRamp boosts EV/100 (> +15%) and SCORE (> +15%) vs Static 1-seat");
+        check(rorD2 < rorS2 && std::fabs(evD2 - estD2.evPer100Played) < estD2.evPer100Played * 0.25,
+              "[8a] Real-shoe Dynamic 1->2 cuts RoR vs Static 2-seat and closely matches renewal-calibrated playAllProfile");
+    }
+
+    // --- 8b. Smart Adaptive Shoe-Age Wong-Out vs Fixed Wong-Out (-0.80%) on Infinite 8D 50% ---
+    {
+        const Rules rules = Rules::infinitePreset();
+        const int totalShoes = 28000;
+        BettingConfig cfgFix{100.0, 0.25, 1.0, 5.0, 0.50, 1, 0,
+                             BettingMode::OptimalRamp, SkipPolicy::OneInTwo, 1.0, -0.008, 0};
+        cfgFix.wongOutAdaptive = false;
+        BettingConfig cfgAdap = cfgFix;
+        cfgAdap.wongOutAdaptive = true;
+
+        CdEngine ref(rules);
+        auto basePm = ref.preRoundMetrics(cfgFix);
+        const double baseEdge = basePm.edge;
+        const double baseVar = basePm.variance;
+        auto estFix = ref.playAllProfile(cfgFix);
+        auto estAdap = ref.playAllProfile(cfgAdap);
+
+        struct WAcc {
+            long long shoes = 0, play = 0, exits = 0, earlyExits = 0, lateExits = 0;
+            double realP = 0.0, realP2 = 0.0, rbP = 0.0, rbP2 = 0.0;
+        };
+        std::vector<std::array<WAcc, 2>> parts(static_cast<size_t>(nThreads));
+        int shoesPerT = std::max(1, totalShoes / nThreads);
+        const double slopes[2] = {estFix.optimalRampSlope, estAdap.optimalRampSlope};
+
+        auto worker = [&](int tid) {
+            std::mt19937_64 rng(0xBB020001ULL + static_cast<uint64_t>(tid) * 65537ULL);
+            Shoe shBase, sh;
+            CdEngine eng(rules);
+            const size_t cutCards = static_cast<size_t>(52 * rules.decks * (1.0 - cfgFix.penetration));
+            std::array<WAcc, 2> acc{};
+
+            for (int s = 0; s < shoesPerT; ++s) {
+                shBase.initAndShuffle(rules.decks, rng);
+                for (int m = 0; m < 2; ++m) {
+                    sh = shBase;
+                    eng.resetDeck();
+                    acc[m].shoes++;
+                    int consecSkips = 0;
+                    bool isAdap = (m == 1);
+                    while (sh.remaining() > cutCards) {
+                        double penP = eng.penetrationPlayed();
+                        double eEst = fastEorEdge(eng, baseEdge);
+                        double woT = simEffWo(cfgFix.wongOutEdge, isAdap, penP, cfgFix.penetration, baseEdge);
+                        if (eEst <= woT) {
+                            acc[m].exits++;
+                            if (penP < 0.25) acc[m].earlyExits++;
+                            if (penP > 0.38) acc[m].lateExits++;
+                            break;
+                        }
+                        if (eEst <= 0.0 && consecSkips == 0) {
+                            consecSkips = 1;
+                            playRound(sh, eng, false, false, 0.01);
+                            continue;
+                        }
+                        consecSkips = 0;
+                        double bet = cfgFix.minBet;
+                        if (eEst > 0.0) {
+                            double raw = slopes[m] * (eEst / baseVar);
+                            bet = std::clamp(std::floor(raw + 0.5), cfgFix.minBet, cfgFix.maxBet);
+                        }
+                        Rank p1 = sh.cards[sh.pos], up = sh.cards[sh.pos + 1], p2 = sh.cards[sh.pos + 2];
+                        eng.recordCard(p1); eng.recordCard(up); eng.recordCard(p2);
+                        double rb = bet * exactDealtHandEv(eng, p1, p2, up);
+                        eng.undoCard(); eng.undoCard(); eng.undoCard();
+                        double p = bet * playRound(sh, eng, true, false, 0.005);
+                        acc[m].play++;
+                        acc[m].realP += p; acc[m].realP2 += p * p;
+                        acc[m].rbP += rb;  acc[m].rbP2 += rb * rb;
+                    }
+                }
+            }
+            parts[tid] = acc;
+        };
+
+        std::vector<std::thread> ths;
+        for (int t = 0; t < nThreads; ++t) ths.emplace_back(worker, t);
+        for (auto& th : ths) th.join();
+
+        std::array<WAcc, 2> tot{};
+        for (const auto& pa : parts) {
+            for (int m = 0; m < 2; ++m) {
+                tot[m].shoes += pa[m].shoes; tot[m].play += pa[m].play;
+                tot[m].exits += pa[m].exits; tot[m].earlyExits += pa[m].earlyExits;
+                tot[m].lateExits += pa[m].lateExits;
+                tot[m].realP += pa[m].realP; tot[m].realP2 += pa[m].realP2;
+                tot[m].rbP += pa[m].rbP;     tot[m].rbP2 += pa[m].rbP2;
+            }
+        }
+        auto reportWo = [&](int m, const char* lbl, const PlayAllProfile& est) {
+            double np = static_cast<double>(tot[m].play);
+            double rbEv = tot[m].rbP / np;
+            double rbSe = std::sqrt((tot[m].rbP2 / np - rbEv * rbEv) / np);
+            double realEv = tot[m].realP / np;
+            double realVar = std::max(1e-6, tot[m].realP2 / np - realEv * realEv);
+            double ror = (rbEv > 0.0) ? std::exp(-2.0 * rbEv * cfgFix.bankroll / realVar) : 1.0;
+            double exitPct = 100.0 * tot[m].exits / tot[m].shoes;
+            double latePct = 100.0 * tot[m].lateExits / tot[m].shoes;
+            std::cout << std::fixed << std::setprecision(2)
+                      << "  [8b] " << std::setw(22) << std::left << lbl
+                      << " | RB/100p=+" << rbEv * 100.0 << " (Z=+" << rbEv / rbSe << ")"
+                      << " | RoR=" << ror * 100.0 << "% (Est " << est.riskOfRuin * 100.0 << "%)"
+                      << " | Exits=" << exitPct << "% (Est " << est.wongOutExitRate * 100.0 << "%)"
+                      << " | LateHops(>38%)=" << latePct << "%\n" << std::flush;
+            return std::tuple<double, double, double, double>{rbEv / rbSe, ror, exitPct, latePct};
+        };
+        auto [zFix, rorFix, exFix, lateFix] = reportWo(0, "Fixed WO (-0.80%)", estFix);
+        auto [zAdap, rorAdap, exAdap, lateAdap] = reportWo(1, "Smart Adaptive (-0.80%)", estAdap);
+
+        check(zAdap > 3.0 && std::fabs(rorAdap - estAdap.riskOfRuin) < 0.06 &&
+              estAdap.riskOfRuin < estFix.riskOfRuin,
+              "[8b] Smart Adaptive Wong-Out is strongly +EV (Z > 3) with lower Markov RoR matching real-shoe MC");
+        check(lateAdap < lateFix * 0.60,
+              "[8b] Smart Adaptive Wong-Out cuts pointless late-shoe table hops (>38% dealt) by > 40%");
+    }
+
+    // --- 8c. Combined Main + Bust It Real-Shoe Simulation on Infinite 8D 50% (€1-€5, 1-in-2, Adaptive WO) ---
+    {
+        const Rules rules = Rules::infinitePreset();
+        const int totalShoes = 28000;
+        BettingConfig cfgMain{100.0, 0.25, 1.0, 5.0, 0.50, 1, 0,
+                              BettingMode::OptimalRamp, SkipPolicy::OneInTwo, 1.0, -0.008, 0};
+        cfgMain.wongOutAdaptive = true;
+        cfgMain.combineBustIt = false;
+        BettingConfig cfgComb = cfgMain;
+        cfgComb.combineBustIt = true;
+
+        CdEngine ref(rules);
+        auto basePm = ref.preRoundMetrics(cfgMain);
+        const double baseEdge = basePm.edge;
+        const double baseVar = basePm.variance;
+        auto estMain = ref.playAllProfile(cfgMain);
+        auto estComb = ref.playAllProfile(cfgComb);
+
+        struct BAcc {
+            long long tbl = 0, playM = 0, playC = 0, bustBets = 0;
+            double realM = 0.0, realM2 = 0.0, rbM = 0.0, rbVarM = 0.0;
+            double realC = 0.0, realC2 = 0.0, rbC = 0.0, rbVarC = 0.0, rbSbOnly = 0.0;
+        };
+        std::vector<BAcc> parts(static_cast<size_t>(nThreads));
+        int shoesPerT = std::max(1, totalShoes / nThreads);
+        const double slopeM = estMain.optimalRampSlope;
+        const double slopeC = estComb.optimalRampSlope;
+
+        auto worker = [&](int tid) {
+            std::mt19937_64 rng(0xCC030001ULL + static_cast<uint64_t>(tid) * 100003ULL);
+            Shoe sh;
+            CdEngine eng(rules);
+            const size_t cutCards = static_cast<size_t>(52 * rules.decks * (1.0 - cfgMain.penetration));
+            BAcc acc{};
+
+            for (int s = 0; s < shoesPerT; ++s) {
+                sh.initAndShuffle(rules.decks, rng);
+                eng.resetDeck();
+                int skM = 0, skC = 0;
+
+                while (sh.remaining() > cutCards) {
+                    double eEst = fastEorEdge(eng, baseEdge);
+                    double woT = simEffWo(cfgMain.wongOutEdge, true, eng.penetrationPlayed(), cfgMain.penetration, baseEdge);
+                    if (eEst <= woT) break;
+                    acc.tbl++;
+
+                    // Check Bust It +EV only when fast linear EOR is near positive (> -0.012) to stay fast & exact
+                    double sbEv = -0.06, sbVar = 10.44;
+                    if (fastBustItEorEv(eng) > -0.012) {
+                        auto sb = eng.sideBets(R_NONE, 0.25);
+                        sbEv = sb.bustIt.ev;
+                        sbVar = std::max(1.0, sb.bustIt.variance);
+                    }
+
+                    auto calcSbBet = [&](double bm, double sl) -> double {
+                        if (sbEv <= 1e-6) return 0.0;
+                        double raw = (sl * sbEv - bm * 0.8834) / sbVar;
+                        if (raw < 0.52) return 0.0;
+                        return std::clamp(std::floor(raw + 0.5), 1.0, 5.0);
+                    };
+
+                    // Strategy M (main-only) decision
+                    bool skipM = (eEst <= 0.0 && skM == 0);
+                    double bmM = 0.0;
+                    if (skipM) {
+                        skM = 1;
+                    } else {
+                        skM = 0;
+                        bmM = cfgMain.minBet;
+                        if (eEst > 0.0) {
+                            bmM = std::clamp(std::floor(slopeM * (eEst / baseVar) + 0.5), 1.0, 5.0);
+                        }
+                    }
+
+                    // Strategy C (combined Main + Bust It) decision
+                    bool skipC = (eEst <= 0.0 && skC == 0);
+                    double bmC = 0.0, bsC = 0.0;
+                    if (skipC) {
+                        double testBs = calcSbBet(1.0, slopeC);
+                        double netEv = 1.0 * eEst + testBs * sbEv;
+                        if (testBs > 0.0 && netEv > 0.005 * (1.0 + testBs)) {
+                            skipC = false;
+                            skC = 0;
+                            bmC = 1.0;
+                            bsC = testBs;
+                        } else {
+                            skC = 1;
+                        }
+                    } else {
+                        skC = 0;
+                        bmC = cfgComb.minBet;
+                        if (eEst > 0.0) {
+                            bmC = std::clamp(std::floor(slopeC * (eEst / baseVar) + 0.5), 1.0, 5.0);
+                        }
+                        bsC = calcSbBet(bmC, slopeC);
+                    }
+
+                    // Play the ACTUAL round once and settle BOTH main hand and Bust It on the EXACT SAME dealt cards!
+                    Rank p1 = sh.cards[sh.pos], up = sh.cards[sh.pos + 1], p2 = sh.cards[sh.pos + 2];
+                    double rbMainUnit = 0.0;
+                    if (bmM > 0.0 || bmC > 0.0) {
+                        eng.recordCard(p1); eng.recordCard(up); eng.recordCard(p2);
+                        rbMainUnit = exactDealtHandEv(eng, p1, p2, up);
+                        eng.undoCard(); eng.undoCard(); eng.undoCard();
+                    }
+
+                    // Play full hand & settle EXACT Bust It on identical dealer draw (zero covariance bias!)
+                    double unitBustP = 0.0;
+                    double unitMainP = playRound(sh, eng, (bmM > 0.0 || bmC > 0.0), false, 0.005,
+                                                 (bsC > 0.0) ? &unitBustP : nullptr);
+
+                    if (bmM > 0.0) {
+                        double p = bmM * unitMainP;
+                        double rb = bmM * rbMainUnit;
+                        acc.playM++;
+                        acc.realM += p;
+                        acc.realM2 += p * p;
+                        acc.rbM += rb;
+                        acc.rbVarM += bmM * bmM * baseVar + rb * rb;
+                    }
+                    if (bmC > 0.0) {
+                        double p = bmC * unitMainP + bsC * unitBustP;
+                        double rb = bmC * rbMainUnit + bsC * sbEv;
+                        acc.playC++;
+                        acc.realC += p;
+                        acc.realC2 += p * p;
+                        acc.rbC += rb;
+                        acc.rbVarC += bmC * bmC * baseVar + bsC * bsC * sbVar
+                                    + 2.0 * bmC * bsC * 0.8834 + rb * rb;
+                        if (bsC > 0.0) {
+                            acc.bustBets++;
+                            acc.rbSbOnly += bsC * sbEv;
+                        }
+                    }
+                }
+            }
+            parts[tid] = acc;
+        };
+
+        std::vector<std::thread> ths;
+        for (int t = 0; t < nThreads; ++t) ths.emplace_back(worker, t);
+        for (auto& th : ths) th.join();
+
+        BAcc tot{};
+        for (const auto& p : parts) {
+            tot.tbl += p.tbl; tot.playM += p.playM; tot.playC += p.playC; tot.bustBets += p.bustBets;
+            tot.realM += p.realM; tot.realM2 += p.realM2; tot.rbM += p.rbM; tot.rbVarM += p.rbVarM;
+            tot.realC += p.realC; tot.realC2 += p.realC2; tot.rbC += p.rbC; tot.rbVarC += p.rbVarC;
+            tot.rbSbOnly += p.rbSbOnly;
+        }
+
+        double nm = static_cast<double>(tot.playM), nc = static_cast<double>(tot.playC);
+        double evM = tot.rbM / nm, revM = tot.realM / nm;
+        double varMReal = std::max(1e-6, tot.realM2 / nm - revM * revM);
+        double varMRb = std::max(1e-6, tot.rbVarM / nm - evM * evM);
+        double rorM = (evM > 0.0) ? std::exp(-2.0 * evM * cfgMain.bankroll / varMRb) : 1.0;
+
+        double evC = tot.rbC / nc, revC = tot.realC / nc;
+        double varCReal = std::max(1e-6, tot.realC2 / nc - revC * revC);
+        double seCReal = std::sqrt(varCReal / nc);
+        double varCRb = std::max(1e-6, tot.rbVarC / nc - evC * evC);
+        double rorC = (evC > 0.0) ? std::exp(-2.0 * evC * cfgComb.bankroll / varCRb) : 1.0;
+        double sbFreq = static_cast<double>(tot.bustBets) / tot.tbl;
+        double sbEv100 = 100.0 * tot.rbSbOnly / nc;
+        double scoreM = (evM > 0.0) ? (1000000.0 * evM * evM / varMRb) : 0.0;
+        double scoreC = (evC > 0.0) ? (1000000.0 * evC * evC / varCRb) : 0.0;
+        (void)varMReal;
+
+        std::cout << std::fixed << std::setprecision(2)
+                  << "  [8c] Inf Main-Only     : RB/100p=+" << evM * 100.0 << " (Real=" << std::showpos << revM * 100.0 << std::noshowpos
+                  << ", Est +" << estMain.evPer100Played << ") | SCORE=" << scoreM << " | RoR=" << rorM * 100.0 << "% (Est " << estMain.riskOfRuin * 100.0 << "%)\n"
+                  << "  [8c] Inf Main + BustIt : RB/100p=+" << evC * 100.0 << " (Real=" << std::showpos << revC * 100.0 << std::noshowpos
+                  << "+-" << seCReal * 100.0 << ", Est +" << estComb.evPer100Played << ") | SCORE=" << scoreC << " | RoR=" << rorC * 100.0
+                  << "% (Est " << estComb.riskOfRuin * 100.0 << "%) | BustFreq=" << sbFreq * 100.0
+                  << "% (Est " << estComb.bustItFreq * 100.0 << "%) | BustEV=+" << sbEv100 << "/100p\n" << std::flush;
+
+        check(std::fabs(revC - evC) < 3.5 * seCReal,
+              "[8c] Realized Main + Bust It profit agrees with exact Rao-Blackwellized EV within 3.5 sigma");
+        check(sbFreq > 0.004 && sbFreq < 0.045,
+              "[8c] Real-shoe Micro-BR Bust It +EV bet frequency matches Markov prediction (~0.5-4%)");
+        check(evC > evM * 1.04 && sbEv100 > 0.03,
+              "[8c] Combined Main + Bust It boosts real-shoe EV/100 played on Infinite 8D 50%");
+        check(scoreC > scoreM * 1.03 && rorC <= rorM + 0.005 && estComb.riskOfRuin < estMain.riskOfRuin,
+              "[8c] Combined covariance-aware Main + Bust It boosts real-shoe SCORE and cuts RoR vs main-only");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1576,6 +2054,7 @@ int main() {
     verifyPlayAllProfitability();
     verifyMultiHandCovarianceAndSpreading();
     verifyMicroBankrollOneInTwo();
+    verifyThreeProfitabilityEnhancements();
     std::cout << "\nAll " << g_checks << " simulation & profitability verification checks PASSED!\n";
     return 0;
 }

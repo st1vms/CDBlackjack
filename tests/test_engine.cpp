@@ -1158,6 +1158,307 @@ int main() {
         }
     }
 
+    // -----------------------------------------------------------------------
+    // 19. Dynamic Seat Spreading (1->2 / 1->3 on +EV) in Classic 8D 50%
+    // -----------------------------------------------------------------------
+    {
+        CdEngine cls(Rules::classicPreset(false, 1));
+        BettingConfig dyn2{5000.0, 0.00, 5.0, 100.0, 0.50, 2, 3,
+                           BettingMode::OptimalRamp, SkipPolicy::PlayAll, 5.0, -0.008, 0};
+        dyn2.dynamicSpreadMax = 2;
+        BettingConfig dyn3 = dyn2;
+        dyn3.playerSeats = 1;
+        dyn3.otherSeats = 4;   // 7 - 4 = 3 available seats; Schlesinger 3-vs-2 ratio > 1 even at high-TC rho~0.40
+        dyn3.dynamicSpreadMax = 3;
+
+        // Fresh -EV shoe holds 1 seat even if playerSeats==2
+        auto pmFresh = cls.preRoundMetrics(dyn2);
+        check(pmFresh.activePlayerSeats == 1 && !pmFresh.dynamicSpreadActive &&
+              std::fabs(pmFresh.recommendedTotalBet - 5.0) < 1e-9,
+              "Dynamic 1->2 holds 1 seat (1x minBet) on fresh -EV shoe");
+
+        // Thin +EV shoe (just barely > 0) stays at 1 seat rather than forcing 2 seats
+        CdEngine thinCls(Rules::classicPreset(false, 1));
+        BettingConfig dynKelly{2000.0, 0.25, 10.0, 100.0, 0.50, 1, 2,
+                               BettingMode::Kelly, SkipPolicy::PlayAll, 0.0, -1.0, 0};
+        dynKelly.dynamicSpreadMax = 2;
+        depleteLow(thinCls, 3);  // slight +EV (~+0.3%), raw1 ~ 500 * 0.003 / 1.3 ~ €1.15 < €10 * 1.37
+        auto pmThin = thinCls.preRoundMetrics(dynKelly);
+        check(pmThin.edge > 0.0 && pmThin.activePlayerSeats == 1 && !pmThin.dynamicSpreadActive,
+              "Dynamic 1->2 stays at 1 seat on thin +EV below correlated 2-seat threshold");
+
+        // Strong +EV shoe automatically spreads to 2 (or 3) seats with exact correlated sizing
+        CdEngine hotCls(Rules::classicPreset(false, 1));
+        depleteLow(hotCls, 16);
+        auto pmHot2 = hotCls.preRoundMetrics(dyn2);
+        auto pmHot3 = hotCls.preRoundMetrics(dyn3);
+        check(pmHot2.activePlayerSeats == 2 && pmHot2.dynamicSpreadActive &&
+              pmHot2.recommendedTotalBet > pmHot2.recommendedBetPerSeat * 1.99,
+              "Dynamic 1->2 automatically spreads to 2 active seats on strong +EV");
+        check(pmHot3.activePlayerSeats == 3 && pmHot3.dynamicSpreadActive,
+              "Dynamic 1->3 automatically spreads to 3 active seats on strong +EV with 4 other players");
+
+        // Schlesinger Heads-Up optimality: HU uncapped holds 1 seat, HU max-bet-capped spreads to 2 seats!
+        BettingConfig huUncap{10000.0, 0.25, 5.0, 200.0, 0.50, 1, 0,
+                              BettingMode::Kelly, SkipPolicy::PlayAll, 0.0, -1.0, 0};
+        huUncap.dynamicSpreadMax = 2;
+        BettingConfig huCap = huUncap;
+        huCap.maxBet = 20.0;
+        auto pmHuUncap = hotCls.preRoundMetrics(huUncap);
+        auto pmHuCap   = hotCls.preRoundMetrics(huCap);
+        check(pmHuUncap.activePlayerSeats == 1 && !pmHuUncap.dynamicSpreadActive,
+              "Dynamic 1->2 heads-up holds 1 seat when uncapped (Schlesinger HU theorem)");
+        check(pmHuCap.activePlayerSeats == 2 && pmHuCap.dynamicSpreadActive,
+              "Dynamic 1->2 heads-up automatically spreads to 2 seats when max-bet capped");
+
+        // Full table (6 other players -> only 1 seat available) clamps dynamicSpreadMax to 1
+        BettingConfig fullTbl = dyn3;
+        fullTbl.playerSeats = 1;
+        fullTbl.otherSeats = 6;
+        auto pmFull = hotCls.preRoundMetrics(fullTbl);
+        check(pmFull.dynamicSpreadMax == 1 && pmFull.activePlayerSeats == 1 && !pmFull.dynamicSpreadActive,
+              "Dynamic spread clamps cleanly to 1 seat when 6 other blue seats fill the table");
+
+        // Infinite mode ignores dynamicSpreadMax
+        CdEngine infEng(Rules::infinitePreset());
+        depleteLow(infEng, 16);
+        auto pmInfDyn = infEng.preRoundMetrics(dyn3);
+        check(pmInfDyn.dynamicSpreadMax == 1 && pmInfDyn.activePlayerSeats == 1 && !pmInfDyn.dynamicSpreadActive,
+              "Infinite mode ignores dynamicSpreadMax and stays at 1 seat");
+
+        // Shoe-level Markov profile:
+        // (a) In Min-RoR (0.00): Dynamic 1->2 strictly minimizes RoR (< Static 1-seat & < Static 2-seat)
+        //     and strictly beats both on SCORE and P(2x)!
+        BettingConfig stat1 = dyn2; stat1.playerSeats = 1; stat1.dynamicSpreadMax = 1;
+        BettingConfig stat2 = dyn2; stat2.playerSeats = 2; stat2.dynamicSpreadMax = 1;
+        BettingConfig dyn2_m4 = dyn3; dyn2_m4.dynamicSpreadMax = 2;
+        auto paS1 = cls.playAllProfile(stat1);
+        auto paS2 = cls.playAllProfile(stat2);
+        auto paD2 = cls.playAllProfile(dyn2);
+        auto paD2m4 = cls.playAllProfile(dyn2_m4);
+        auto paD3 = cls.playAllProfile(dyn3);
+
+        check(paD2.profitable && paD2.avgActiveSeats > 1.05 && paD2.avgActiveSeats < 1.95,
+              "Dynamic 1->2 profile is +EV with avgActiveSeats strictly in (1.05, 1.95)");
+        check(paD2.riskOfRuin < paS1.riskOfRuin && paD2.riskOfRuin < paS2.riskOfRuin,
+              "Dynamic 1->2 Min-RoR strictly achieves lower RoR than BOTH Static 1-seat and Static 2-seat");
+        check(paD2.shoeScore > paS1.shoeScore && paD2.shoeScore > paS2.shoeScore,
+              "Dynamic 1->2 Min-RoR strictly achieves higher SCORE than BOTH Static 1-seat and Static 2-seat");
+        check(paD3.avgActiveSeats > paD2m4.avgActiveSeats && paD3.riskOfRuin <= paD2m4.riskOfRuin + 1e-4,
+              "Dynamic 1->3 (m=4) spreads further than 1->2 (m=4) with equal/lower RoR");
+        check(paD2.rampSummary.find("1→2s") != std::string::npos &&
+              paD3.rampSummary.find("1→3s") != std::string::npos,
+              "Dynamic spread prefixes rampSummary with 1→2s / 1→3s");
+
+        // (b) At matched Kelly fraction (0.50): Dynamic 1->2 strictly beats Static 1-seat on EV/100 & SCORE
+        //     AND strictly beats Static 2-seat on EV/100, SCORE, AND RoR simultaneously!
+        BettingConfig kS1{10000.0, 0.50, 5.0, 100.0, 0.50, 1, 2, BettingMode::Kelly, SkipPolicy::PlayAll, 0.0, -0.008, 0};
+        BettingConfig kS2 = kS1; kS2.playerSeats = 2;
+        BettingConfig kD2 = kS1; kD2.dynamicSpreadMax = 2;
+        auto pkS1 = cls.playAllProfile(kS1);
+        auto pkS2 = cls.playAllProfile(kS2);
+        auto pkD2 = cls.playAllProfile(kD2);
+        check(pkD2.evPer100Played > pkS1.evPer100Played * 1.15 && pkD2.shoeScore > pkS1.shoeScore * 1.15,
+              "Dynamic 1->2 Kelly strictly boosts EV/100 (> +15%) and SCORE (> +15%) vs Static 1-seat");
+        check(pkD2.evPer100Played > pkS2.evPer100Played && pkD2.shoeScore > pkS2.shoeScore &&
+              pkD2.riskOfRuin < pkS2.riskOfRuin,
+              "Dynamic 1->2 Kelly strictly beats Static 2-seat on EV/100, SCORE, AND RoR");
+    }
+
+    // -----------------------------------------------------------------------
+    // 20. Smart Adaptive Shoe-Age Wong-Out
+    // -----------------------------------------------------------------------
+    {
+        CdEngine inf(Rules::infinitePreset());
+        BettingConfig adapCfg{100.0, 0.25, 1.0, 5.0, 0.50, 1, 0,
+                              BettingMode::OptimalRamp, SkipPolicy::OneInTwo, 1.0, -0.008, 0};
+        adapCfg.wongOutAdaptive = true;
+
+        BettingConfig tightAdap = adapCfg;
+        tightAdap.wongOutEdge = -0.0065;
+
+        // Fresh shoe NEVER triggers adaptive Wong-Out (even on tight -0.65%)
+        auto pm0 = inf.preRoundMetrics(adapCfg);
+        auto pm0Tight = inf.preRoundMetrics(tightAdap);
+        check(!pm0.wongOut && pm0.effectiveWongOutEdge < pm0.edge,
+              "Fresh shoe never triggers Smart Adaptive Wong-Out (-0.80%)");
+        check(!pm0Tight.wongOut && pm0Tight.effectiveWongOutEdge < pm0Tight.edge,
+              "Fresh shoe never triggers Tight Smart Adaptive Wong-Out (-0.65%)");
+
+        // Burn balanced pairs across ranks so RC stays ~0 while penetration advances from 0% -> 45%+
+        int pairCursor = 0;
+        const Rank balA[6] = {R_2, R_3, R_4, R_5, R_6, R_7};
+        const Rank balB[6] = {R_10, R_J, R_Q, R_K, R_ACE, R_8};
+        auto burnBalanced = [&](CdEngine& e, int pairs) {
+            for (int i = 0; i < pairs; ++i) {
+                int k = pairCursor++ % 6;
+                e.recordCard(balA[k]);
+                e.recordCard(balB[k]);
+            }
+        };
+        double wo0 = pm0.effectiveWongOutEdge;
+        burnBalanced(inf, 21);  // 42/416 = 10.1% dealt
+        double wo10 = inf.preRoundMetrics(adapCfg).effectiveWongOutEdge;
+        burnBalanced(inf, 31);  // 104/416 = 25.0% dealt
+        double wo25 = inf.preRoundMetrics(adapCfg).effectiveWongOutEdge;
+        burnBalanced(inf, 42);  // 188/416 = 45.2% dealt
+        double wo45 = inf.preRoundMetrics(adapCfg).effectiveWongOutEdge;
+
+        check(wo0 > wo10 && wo10 > wo25 && wo25 > wo45,
+              "Smart Adaptive Wong-Out threshold strictly relaxes from 0% -> 10% -> 25% -> 45% dealt");
+        check(wo10 > -0.0080 && wo45 < -0.0110,
+              "Smart Adaptive (-0.80% base) is tighter than -0.80% early and looser than -1.10% late");
+
+        // Fixed Wong-Out remains constant regardless of shoe depth
+        BettingConfig fixCfg = adapCfg;
+        fixCfg.wongOutAdaptive = false;
+        checkNear(inf.preRoundMetrics(fixCfg).effectiveWongOutEdge, -0.0080, 1e-9,
+                  "Fixed Wong-Out keeps effectiveWongOutEdge constant at base threshold");
+
+        // Live trigger contrast:
+        // Early shoe (~8% dealt) slightly cold (~-0.73% edge): Adaptive (-0.67%) exits, Fixed (-0.80%) stays!
+        CdEngine earlyCold(Rules::infinitePreset());
+        depleteLow(earlyCold, 3);
+        depleteHigh(earlyCold, 3);  // 30 EOR-balanced cards (7.2% dealt, edge ~ -0.50%)
+        for (Rank r : {R_10, R_J, R_Q, R_9}) earlyCold.recordCard(r);  // 34 cards (8.2%), edge ~ -0.73%
+        auto pmEarlyAdap = earlyCold.preRoundMetrics(adapCfg);
+        auto pmEarlyFix  = earlyCold.preRoundMetrics(fixCfg);
+        check(pmEarlyAdap.edge < pmEarlyAdap.effectiveWongOutEdge && pmEarlyAdap.wongOut && !pmEarlyFix.wongOut,
+              "Early cold shoe (~8% dealt, ~-0.73% edge): Adaptive exits while Fixed stays");
+
+        // Late shoe (~45% dealt) moderately cold (~-1.03% edge): Fixed (-0.80%) exits, Adaptive (-1.28%) stays!
+        CdEngine lateCold(Rules::infinitePreset());
+        for (int k = 0; k < 14; ++k) {
+            for (int rk = R_ACE; rk < R_COUNT; ++rk) lateCold.recordCard(static_cast<Rank>(rk));
+        }  // 182 exact proportional cards (43.75% dealt, exact fresh edge -0.46%)
+        for (Rank r : {R_10, R_J, R_Q, R_K, R_10}) lateCold.recordCard(r);  // 187 cards (45.0% dealt), edge ~ -1.03%
+        auto pmLateAdap = lateCold.preRoundMetrics(adapCfg);
+        auto pmLateFix  = lateCold.preRoundMetrics(fixCfg);
+        check(pmLateFix.wongOut && !pmLateAdap.wongOut,
+              "Late moderately-cold shoe (~45% dealt, ~-1.03% edge): Fixed table-hops while Adaptive finishes last hands");
+
+        // Shoe-level Markov profile tracks wongOutExitRate and improves EV & RoR vs Stay
+        CdEngine freshInf(Rules::infinitePreset());
+        BettingConfig stayCfg = adapCfg;
+        stayCfg.wongOutEdge = -1.0;
+        stayCfg.wongOutAdaptive = false;
+        auto paStay = freshInf.playAllProfile(stayCfg);
+        auto paAdap = freshInf.playAllProfile(adapCfg);
+        checkNear(paStay.wongOutExitRate, 0.0, 1e-9, "Wong-Out disabled has 0% wongOutExitRate");
+        check(paAdap.wongOutExitRate > 0.25 && paAdap.wongOutExitRate < 0.85,
+              "Smart Adaptive Wong-Out reports realistic shoe exit rate in (25%, 85%)");
+        check(paAdap.evPer100Played > paStay.evPer100Played * 1.4 && paAdap.riskOfRuin < paStay.riskOfRuin,
+              "Smart Adaptive Wong-Out boosts EV/100 played by > +40% and strictly cuts RoR vs Stay");
+    }
+
+    // -----------------------------------------------------------------------
+    // 21. Combined Main + Bust It Covariance-Aware Sizing & Combined RoR (Infinite 8D)
+    // -----------------------------------------------------------------------
+    {
+        CdEngine freshInf(Rules::infinitePreset());
+        BettingConfig combCfg{100.0, 0.25, 1.0, 5.0, 0.50, 1, 0,
+                              BettingMode::OptimalRamp, SkipPolicy::OneInTwo, 1.0, -0.008, 0};
+        combCfg.wongOutAdaptive = true;
+        combCfg.combineBustIt = true;
+
+        // Fresh shoe: Bust It is -5.88%, so bustItRecBet == 0 and normal SKIP HAND applies
+        auto pmFresh = freshInf.preRoundMetrics(combCfg);
+        checkNear(pmFresh.bustItRecBet, 0.0, 1e-9, "Fresh Infinite shoe recommends €0 Bust It");
+        check(!pmFresh.bustItOverrideSkip && pmFresh.shouldSkip,
+              "Fresh Infinite shoe with combineBustIt still skips -EV round normally");
+
+        // Skewed shoe (deplete A, 7, 8, 9 -> main hand is -EV while Bust It surges to strong +EV!)
+        CdEngine snipeInf(Rules::infinitePreset());
+        for (Rank r : {R_ACE, R_7, R_8, R_9}) {
+            for (int k = 0; k < 28; ++k) snipeInf.recordCard(r);
+        }
+        auto sbCheck = snipeInf.sideBets(R_NONE, 0.25);
+        check(sbCheck.bustIt.ev > 0.04, "A/7/8/9-depleted Infinite shoe produces > +4% Bust It EV");
+
+        // Without combineBustIt: 1-in-2 signals SKIP HAND (€0)
+        BettingConfig noComb = combCfg;
+        noComb.combineBustIt = false;
+        noComb.wongOutEdge = -1.0;  // keep at table to test skip override cleanly
+        BettingConfig withComb = noComb;
+        withComb.combineBustIt = true;
+
+        auto pmNoComb = snipeInf.preRoundMetrics(noComb);
+        auto pmSnipe  = snipeInf.preRoundMetrics(withComb);
+        check(pmNoComb.shouldSkip && pmNoComb.betSignal == "SKIP HAND",
+              "Main-only 1-in-2 skips A/7/8/9-depleted -EV shoe");
+        check(pmSnipe.bustItOverrideSkip && !pmSnipe.shouldSkip &&
+              pmSnipe.betSignal == "SNIPE BUST IT" &&
+              std::fabs(pmSnipe.recommendedBet - 1.0) < 1e-9 &&
+              pmSnipe.bustItRecBet >= 1.0 && pmSnipe.combinedRoundEv > 0.0,
+              "Combined Bust It overrides SKIP HAND into SNIPE BUST IT with net +EV");
+
+        // Positive covariance Cov(Main, BustIt) = +0.8834 increases combined variance above independent sum
+        double indepVar = pmSnipe.recommendedBet * pmSnipe.recommendedBet * pmSnipe.variance
+                        + pmSnipe.bustItRecBet * pmSnipe.bustItRecBet * sbCheck.bustIt.variance;
+        check(pmSnipe.combinedRoundVar > indepVar + 1.5 * pmSnipe.recommendedBet * pmSnipe.bustItRecBet,
+              "Combined round variance includes positive +2*b_m*b_s*Cov(Main,BustIt) covariance term");
+
+        // Covariance sizing penalty: larger main bet strictly reduces Bust It stake at same risk slope S
+        BettingConfig covLo{10000.0, 0.25, 5.0, 200.0, 0.50, 1, 0,
+                            BettingMode::Kelly, SkipPolicy::PlayAll, 0.0, -1.0, 0};
+        covLo.combineBustIt = true;
+        BettingConfig covHi = covLo;
+        covHi.minBet = 80.0;  // larger main bet forces larger covariance penalty b_m * 0.8834
+        auto pmCovLo = snipeInf.preRoundMetrics(covLo);
+        auto pmCovHi = snipeInf.preRoundMetrics(covHi);
+        check(pmCovLo.bustItRecBet > pmCovHi.bustItRecBet + 1.0,
+              "Covariance-aware sizing trims Bust It stake when main bet is larger");
+
+        // Classic mode ignores combineBustIt
+        CdEngine clsIgn(Rules::classicPreset(false, 1));
+        for (Rank r : {R_ACE, R_7, R_8, R_9}) {
+            for (int k = 0; k < 28; ++k) clsIgn.recordCard(r);
+        }
+        auto pmClsIgn = clsIgn.preRoundMetrics(withComb);
+        auto paClsIgn = clsIgn.playAllProfile(withComb);
+        checkNear(pmClsIgn.bustItRecBet, 0.0, 1e-9, "Classic mode ignores combineBustIt live");
+        checkNear(paClsIgn.bustItFreq, 0.0, 1e-9, "Classic mode ignores combineBustIt in playAllProfile");
+
+        // Shoe-level Markov profile:
+        // (a) Play-All Stay (BR=5000, exact chips): raw Bust It +EV frequency matches real-shoe ~4.5%!
+        BettingConfig stayBust{5000.0, 0.50, 5.0, 100.0, 0.50, 1, 0,
+                               BettingMode::Kelly, SkipPolicy::PlayAll, 0.0, -1.0, 0};
+        stayBust.combineBustIt = true;
+        auto paStayBust = freshInf.playAllProfile(stayBust);
+        std::cout << std::fixed << std::setprecision(4)
+                  << "  [Sec21] PlayAll Stay BustIt: freq=" << paStayBust.bustItFreq * 100.0
+                  << "% | bustEV=+" << paStayBust.bustItEvPer100 << "/100p\n";
+        check(paStayBust.bustItFreq > 0.025 && paStayBust.bustItFreq < 0.065,
+              "Infinite 8D 50% Play-All Stay Bust It frequency matches empirical ~4.5% (within 2.5-6.5%)");
+        check(paStayBust.bustItEvPer100 > 0.25,
+              "Infinite 8D 50% Play-All Stay Bust It contributes substantial incremental EV/100");
+
+        // (b) Micro-BR (€1-€5, 1-in-2, Adaptive WO, €1 chips): Combined Main + Bust It boosts EV/100, SCORE, P(2x) & cuts RoR!
+        BettingConfig baseMicro = combCfg;
+        baseMicro.combineBustIt = false;
+        auto paMainOnly = freshInf.playAllProfile(baseMicro);
+        auto paCombined = freshInf.playAllProfile(combCfg);
+        std::cout << std::fixed << std::setprecision(4)
+                  << "  [Sec21] Micro-BR MainOnly: EV/100p=" << paMainOnly.evPer100Played
+                  << " | RoR=" << paMainOnly.riskOfRuin * 100.0 << "% | SCORE=" << paMainOnly.shoeScore << "\n"
+                  << "  [Sec21] Micro-BR Combined: EV/100p=" << paCombined.evPer100Played
+                  << " | RoR=" << paCombined.riskOfRuin * 100.0 << "% | SCORE=" << paCombined.shoeScore
+                  << " | freq=" << paCombined.bustItFreq * 100.0 << "% | bustEV=+" << paCombined.bustItEvPer100 << "\n";
+
+        check(paCombined.bustItFreq > 0.004 && paCombined.bustItFreq < 0.060,
+              "Infinite 8D 50% Micro-BR Adaptive WO Bust It plays selective high-+EV spots (0.4-6%)");
+        check(paCombined.bustItEvPer100 > 0.02,
+              "Infinite 8D 50% Micro-BR combineBustIt adds positive incremental Bust It EV/100");
+        check(paCombined.evPer100Played > paMainOnly.evPer100Played,
+              "Combined Main + Bust It strictly raises EV/100 played vs main-only");
+        check(paCombined.shoeScore > paMainOnly.shoeScore &&
+              paCombined.riskOfRuin < paMainOnly.riskOfRuin &&
+              paCombined.probDoubleBankroll > paMainOnly.probDoubleBankroll,
+              "Combined Main + Bust It strictly improves SCORE, lowers RoR, and raises P(2x)");
+        check(paCombined.rampSummary.find("+ Bust It") != std::string::npos,
+              "Combined Bust It appends '+ Bust It' to rampSummary");
+    }
+
     std::cout << "All " << g_passed << " verification checks passed!\n";
     return 0;
 }

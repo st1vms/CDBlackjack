@@ -36,12 +36,12 @@ vanilla-JS frontend — no external runtime dependencies.
   - **Classic (8D 50%)**: 8D, S17, DAS, 1 Split, Peek, 50% pen (Perfect Pairs + 21+3, 7-seat multi-hand covariance bar).
 - **Exact Min-RoR / Max-SCORE Optimal Ramp, Kelly & Anti-Kick (`1-in-2`) Profitability Engine**:
   - Supports **Optimal Ramp (Non-Kelly)** (calibrated Markov shoe solver using dense log sweep + exact Lagrangian fixed point `c*_MinRoR = Var / (2·EV)` and `c*_MaxSCORE = Var / EV` + local discrete chip refinement to strictly minimize RoR across `[Min Bet, Max Bet]`), **Kelly (Bankroll-Scaled)**, and **Max-EV Step (Bang-Bang)** sizing.
-  - Supports **Table Presence / Anti-Kick Policies** (`Play-All`, `1-in-2 Anti-Kick`, `1-in-3`, `Wong-In Only`) with a live `Played (Z)` / `Skipped (X)` tracker (`SKIP HAND` vs `MIN BET (MUST PLAY)`), optional **Cold-Shoe Wong-Out** (`Leave ≤ -0.6% / -0.8% / -1.0%`), **Side-Bet Skip Overrides** (e.g., `+EV` *Bust It* on Infinite 8D), and exact Gambler's Ruin `P(2x)` telemetry.
-  - **7-Seat Table Position Bar (`7 ← 1`)** in Classic 8D 50% mode
+  - Supports **Table Presence / Anti-Kick Policies** (`Play-All`, `1-in-2 Anti-Kick`, `1-in-3`, `Wong-In Only`) with a live `Played (Z)` / `Skipped (X)` tracker (`SKIP HAND` vs `MIN BET (MUST PLAY)`), **Smart Adaptive Shoe-Age Wong-Out** (tighter early exit to avoid 25–35 rounds of `-EV` grinding, smoothly relaxed near the 50% cut card to avoid pointless late-shoe hops, alongside fixed thresholds), **Combined Main + `Bust It` Covariance-Aware Sizing & RoR** on Infinite 8D (`Cov(Main, BustIt) = +0.8834`, automatic `SNIPE BUST IT` skip override when net `+EV`, and Markov shoe-level combined EV/RoR modeling), and exact Gambler's Ruin `P(2x)` telemetry.
+  - **7-Seat Table Position Bar (`7 ← 1`) & Dynamic Seat Spreading (`1→2` / `1→3`)** in Classic 8D 50% mode
     (left-click = Your Seat green, right-click = Other Player blue, click
     again = neutral) drives exact **Multi-Hand Covariance Kelly** (`Cov ≈ 0.49`,
     `ρ ≈ 0.37` — the exact 73% rule, `+46% EV/rd` on 2 seats / `+72% EV/rd` on
-    3 seats at equal RoR) and **Schlesinger table-crowding analysis**
+    3 seats at equal RoR), **Dynamic `1→2` / `1→3` Seat Spreading** (holds 1 seat on `-EV`/thin `+EV` and automatically spreads to 2–3 seats on strong `+EV` with exact Markov EV/SCORE/RoR modeling), and **Schlesinger table-crowding analysis**
     (`cards/round`, `rounds/shoe`, `EV/shoe`, and optimal seat-spreading hints).
 - **Complete Deviation Detection & Hit-Bust Zone Verification**:
   - Computes exact rule-aware fresh-shoe Total-Dependent Basic Strategy for any

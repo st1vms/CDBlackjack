@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Blackjack CD Advantage Engine</title>
-    <link rel="stylesheet" href="style.css?v=11">
+    <link rel="stylesheet" href="style.css?v=12">
 </head>
 <body class="wf-stream preset-infinite">
     <div class="app">
@@ -135,6 +135,7 @@
             <div class="stat-box">
                 <div class="stat-label">Shoe Edge (Pre-Round)</div>
                 <div class="stat-value" id="shoeEdgeDisplay">-0.46%</div>
+                <div class="stat-sub-line" id="wongThreshSub" style="display:none;"></div>
             </div>
             <div class="stat-box signal-box" id="wongBox">
                 <div class="stat-label" id="signalBoxLabel">Bet Signal</div>
@@ -241,7 +242,7 @@
             <section class="panel" id="panelSideKelly">
                 <div class="panel-hdr-row">
                     <h2 id="betPanelTitle">Betting &amp; Ramp</h2>
-                    <button type="button" class="micro-preset-btn" id="btnMicroPreset" title="Configure optimal non-Kelly micro-bankroll setup: €1–€5 Optimal Ramp, 1-in-2 Anti-Kick Skip, €1 chips, and Cold-Shoe Wong-Out (-0.8%)">Micro-BR 1–5€ (1-in-2)</button>
+                    <button type="button" class="micro-preset-btn" id="btnMicroPreset" title="Configure optimal non-Kelly micro-bankroll setup: €1–€5 Optimal Ramp, 1-in-2 Anti-Kick Skip, €1 chips, Smart Adaptive Wong-Out (-0.8%), and Combined Bust It (+EV &amp; RoR)">Micro-BR 1–5€ (1-in-2)</button>
                 </div>
                 <div class="kelly-box">
                     <div class="kelly-grid-3">
@@ -281,10 +282,12 @@
                         <label class="kelly-field">
                             <span>Cold-Shoe Exit</span>
                             <select id="wongOutSelect" class="pen-select">
-                                <option value="-1.0000" selected>Stay at Table (Off)</option>
-                                <option value="-0.0100">Leave ≤ -1.0% (~TC -1)</option>
-                                <option value="-0.0080">Leave ≤ -0.8% (Rec.)</option>
-                                <option value="-0.0060">Leave ≤ -0.6% (Tight)</option>
+                                <option value="fixed:-1.0000" selected>Stay at Table (Off)</option>
+                                <option value="adaptive:-0.0080">Smart Adaptive (-0.8% Rec.)</option>
+                                <option value="adaptive:-0.0065">Smart Adaptive (-0.65% Tight)</option>
+                                <option value="fixed:-0.0100">Fixed ≤ -1.0% (~TC -1)</option>
+                                <option value="fixed:-0.0080">Fixed ≤ -0.8%</option>
+                                <option value="fixed:-0.0060">Fixed ≤ -0.6% (Tight)</option>
                             </select>
                         </label>
                         <label class="kelly-field">
@@ -306,6 +309,18 @@
                             <option value="0.60">60% (Deep Cut)</option>
                         </select>
                     </div>
+                    <div class="kelly-row seated-only">
+                        <label for="dynamicSpreadSelect" title="Hold 1 seat on -EV/thin +EV and automatically spread to 2 or 3 correlated seats on +EV">Seat Spread (+EV)</label>
+                        <select id="dynamicSpreadSelect" class="pen-select">
+                            <option value="1" selected>Static (Green Seats)</option>
+                            <option value="2">Dynamic 1→2 Seats (+EV)</option>
+                            <option value="3">Dynamic 1→3 Seats (+EV)</option>
+                        </select>
+                    </div>
+                    <div class="kelly-row infinite-only">
+                        <label for="chkCombineBustIt" title="Size +EV Bust It side bets alongside main bets using exact Cov(Main,BustIt)=+0.883 and include combined EV &amp; RoR in shoe profile">Combine Bust It (+EV &amp; RoR)</label>
+                        <input type="checkbox" id="chkCombineBustIt">
+                    </div>
                     <div class="kelly-row" id="sliderLabelRow">
                         <label for="kellySlider" id="sliderTitleLabel">Risk appetite</label>
                         <span class="kelly-frac" id="kellyFracLabel">Quarter-Kelly (0.25)</span>
@@ -318,6 +333,10 @@
                     <div class="kelly-row">
                         <span class="kelly-label" id="recBetLabel">Recommended Bet</span>
                         <span class="kelly-val kelly-highlight" id="kellyBetDisplay">€5.00 (1.0x min)</span>
+                    </div>
+                    <div class="kelly-row infinite-only" id="bustItCombinedRow" style="display:none;">
+                        <span class="kelly-label">Bust It Stake · Net EV</span>
+                        <span class="kelly-val kelly-highlight" id="bustItCombinedDisplay">—</span>
                     </div>
                     <div class="ramp-strip" id="rampSummaryDisplay" style="display:none;"></div>
                     <div class="kelly-row seated-only">
@@ -515,6 +534,6 @@
         </div>
     </div>
 
-    <script src="app.js?v=11"></script>
+    <script src="app.js?v=12"></script>
 </body>
 </html>

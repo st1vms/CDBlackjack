@@ -456,6 +456,13 @@ std::string buildTelemetryJson(const SessionState& st) {
     out += ",\"shouldSkip\":" + std::string(t.preRound.shouldSkip ? "true" : "false");
     out += ",\"mustPlayAntiKick\":" + std::string(t.preRound.mustPlayAntiKick ? "true" : "false");
     out += ",\"wongOut\":" + std::string(t.preRound.wongOut ? "true" : "false");
+    out += ",\"effectiveWongOutEdge\":" + jsonNum(t.preRound.effectiveWongOutEdge, 4);
+    out += ",\"dynamicSpreadMax\":" + std::to_string(t.preRound.dynamicSpreadMax);
+    out += ",\"dynamicSpreadActive\":" + std::string(t.preRound.dynamicSpreadActive ? "true" : "false");
+    out += ",\"bustItRecBet\":" + jsonNum(t.preRound.bustItRecBet, 2);
+    out += ",\"combinedRoundEv\":" + jsonNum(t.preRound.combinedRoundEv, 4);
+    out += ",\"combinedRoundVar\":" + jsonNum(t.preRound.combinedRoundVar, 4);
+    out += ",\"bustItOverrideSkip\":" + std::string(t.preRound.bustItOverrideSkip ? "true" : "false");
     out += ",\"consecSkips\":" + std::to_string(t.preRound.consecSkips);
     out += ",\"maxConsecSkips\":" + std::to_string(t.preRound.maxConsecSkips);
     out += ",\"effectiveRampSlope\":" + jsonNum(t.preRound.effectiveRampSlope, 1);
@@ -486,6 +493,10 @@ std::string buildTelemetryJson(const SessionState& st) {
     out += ",\"minProfitableSpread\":" + std::to_string(t.playAll.minProfitableSpread);
     out += ",\"optimalRampSlope\":" + jsonNum(t.playAll.optimalRampSlope, 1);
     out += ",\"rampMaxEdge\":" + jsonNum(t.playAll.rampMaxEdge, 5);
+    out += ",\"avgActiveSeats\":" + jsonNum(t.playAll.avgActiveSeats, 2);
+    out += ",\"bustItFreq\":" + jsonNum(t.playAll.bustItFreq, 4);
+    out += ",\"bustItEvPer100\":" + jsonNum(t.playAll.bustItEvPer100, 2);
+    out += ",\"wongOutExitRate\":" + jsonNum(t.playAll.wongOutExitRate, 4);
     out += ",\"rampSummary\":\"" + jsonEscape(t.playAll.rampSummary) + "\"";
     out += ",\"verdict\":\"" + jsonEscape(t.playAll.verdict) + "\"";
     out += ",\"advice\":\"" + jsonEscape(t.playAll.advice) + "\"";
@@ -511,9 +522,10 @@ std::string buildTelemetryJson(const SessionState& st) {
     out += ",\"bestEv\":" + jsonNum(t.sideBets.bestSideBetEv);
     out += ",\"bestKelly\":" + jsonNum(t.sideBets.bestSideBetKelly);
     out += ",\"bestKellyAmount\":" + jsonNum(t.sideBets.bestSideBetKelly * bankroll, 2);
-    bool sbOverrideSkip = t.preRound.shouldSkip && t.sideBets.anySideBetProfitable &&
-                          t.sideBets.bestSideBetKelly > 0.0 &&
-                          ((t.preRound.edge + t.sideBets.bestSideBetEv) > 0.005);
+    bool sbOverrideSkip = t.preRound.bustItOverrideSkip ||
+                          (t.preRound.shouldSkip && t.sideBets.anySideBetProfitable &&
+                           t.sideBets.bestSideBetKelly > 0.0 &&
+                           ((t.preRound.edge + t.sideBets.bestSideBetEv) > 0.005));
     out += ",\"anyProfitable\":" + std::string(t.sideBets.anySideBetProfitable ? "true" : "false");
     out += ",\"overrideSkip\":" + std::string(sbOverrideSkip ? "true" : "false");
     out += ",\"combinedEv\":" + jsonNum(t.preRound.edge + t.sideBets.bestSideBetEv, 4);
@@ -528,6 +540,9 @@ std::string buildTelemetryJson(const SessionState& st) {
     out += ",\"skipPolicy\":\"" + std::string(bj::skipPolicyName(st.betting.skipPolicy)) + "\"";
     out += ",\"chipStep\":" + jsonNum(st.betting.chipStep, 2);
     out += ",\"wongOutEdge\":" + jsonNum(st.betting.wongOutEdge, 4);
+    out += ",\"wongOutAdaptive\":" + std::string(st.betting.wongOutAdaptive ? "true" : "false");
+    out += ",\"dynamicSpreadMax\":" + std::to_string(st.betting.dynamicSpreadMax);
+    out += ",\"combineBustIt\":" + std::string(st.betting.combineBustIt ? "true" : "false");
     out += ",\"consecSkips\":" + std::to_string(st.betting.consecSkips);
     out += ",\"riskAverse\":" + std::string(st.riskAverse ? "true" : "false");
     out += ",\"gridPreDeal\":" + std::string(st.gridPreDeal ? "true" : "false");
@@ -822,6 +837,18 @@ int main(int argc, char** argv) {
                 if (jsonGetDouble(msg, "wongOutEdge", wo)) {
                     state->betting.wongOutEdge = std::clamp(wo, -1.0, 0.0);
                 }
+                bool woa;
+                if (jsonGetBool(msg, "wongOutAdaptive", woa)) {
+                    state->betting.wongOutAdaptive = woa;
+                }
+                int dsm;
+                if (jsonGetInt(msg, "dynamicSpreadMax", dsm)) {
+                    state->betting.dynamicSpreadMax = std::clamp(dsm, 1, 3);
+                }
+                bool cbi;
+                if (jsonGetBool(msg, "combineBustIt", cbi)) {
+                    state->betting.combineBustIt = cbi;
+                }
                 int csk;
                 if (jsonGetInt(msg, "consecSkips", csk)) {
                     int maxSk = std::max(0, bj::maxConsecSkipsForPolicy(state->betting.skipPolicy));
@@ -841,7 +868,9 @@ int main(int argc, char** argv) {
                 state->betting.skipPolicy = bj::SkipPolicy::OneInTwo;
                 state->betting.chipStep = 1.0;
                 state->betting.kellyFraction = 0.25;  // Balanced Min-RoR / Max-SCORE
-                state->betting.wongOutEdge = -0.008;  // Cold-shoe exit (~TC <= -1)
+                state->betting.wongOutEdge = -0.008;  // Smart Adaptive cold-shoe exit
+                state->betting.wongOutAdaptive = true;
+                state->betting.combineBustIt = true;
                 state->betting.consecSkips = 0;
             } else if (type == "round_played") {
                 state->betting.consecSkips = 0;

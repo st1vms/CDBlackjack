@@ -191,15 +191,20 @@ struct BettingConfig {
     double minBet = 5.0;          // Table minimum bet (€/$)
     double maxBet = 100.0;        // Table max bet / spread cap (€/$)
     double penetration = 0.50;    // Shoe penetration fraction (0.25..0.90)
-    int playerSeats = 1;          // Simultaneous player (green) seats on seated tables (1..7)
-    int otherSeats = 0;           // Other players' (blue) seats on seated tables (0..6)
+    int playerSeats = 1;          // Simultaneous player (green) seats on Classic tables (1..7)
+    int otherSeats = 0;           // Other players' (blue) seats on Classic tables (0..6)
 
     // Non-Kelly Micro-Bankroll, Anti-Kick Skip-Hand & Cold-Shoe Wong-Out extensions
     BettingMode bettingMode = BettingMode::Kelly;
     SkipPolicy skipPolicy = SkipPolicy::PlayAll;
     double chipStep = 0.0;        // Chip rounding increment (0 = exact cents; e.g. 0.5, 1.0, 5.0)
-    double wongOutEdge = -1.0;    // Cold-shoe table-exit threshold (e.g. -0.008; <= -0.20 disables)
+    double wongOutEdge = -1.0;    // Cold-shoe table-exit base threshold (e.g. -0.008; <= -0.20 disables)
     int consecSkips = 0;          // Live consecutive skipped rounds (0 = skip token ready)
+
+    // 8D 50% Pen Profitability Extensions:
+    int dynamicSpreadMax = 1;     // Classic 8D: 1 = static playerSeats; 2 = dynamic 1->2 on +EV; 3 = dynamic 1->3 on +EV
+    bool wongOutAdaptive = false; // True = shoe-age-aware exit (tighter early in shoe, relaxed right before shuffle)
+    bool combineBustIt = false;   // Infinite 8D: include covariance-aware +EV Bust It side-bet sizing & combined RoR
 };
 
 // ---------------------------------------------------------------------------
@@ -393,12 +398,20 @@ struct PreRoundMetrics {
     bool wongIn = false;             // true iff edge > 0 (positive-EV shoe)
     bool shouldSkip = false;         // true iff skipPolicy allows skipping this -EV round
     bool mustPlayAntiKick = false;   // true iff -EV round where consecSkips >= maxSkips (must play minBet)
-    bool wongOut = false;            // true iff wongOutEdge enabled and edge <= wongOutEdge
+    bool wongOut = false;            // true iff wongOutEdge enabled and edge <= effectiveWongOutEdge
+    double effectiveWongOutEdge = -1.0; // Active exit threshold at current shoe depth (adaptive or fixed)
+    int dynamicSpreadMax = 1;        // Effective dynamic max seats (1 = static, 2 = 1->2, 3 = 1->3)
+    bool dynamicSpreadActive = false;// true iff dynamic spreading is currently recommending >1 seats
+    // Combined Main + Bust It live covariance-aware sizing (Infinite 8D when combineBustIt == true)
+    double bustItRecBet = 0.0;       // Recommended covariance-adjusted Bust It stake (€/$)
+    double combinedRoundEv = 0.0;    // Combined expected profit (€/$) of main + Bust It this round
+    double combinedRoundVar = 0.0;   // Combined variance (€^2) including +2*b_m*b_s*Cov(Main,BustIt)
+    bool bustItOverrideSkip = false; // true iff +EV Bust It overrides SKIP HAND (net +EV & resets skip)
     int consecSkips = 0;             // Current consecutive skipped rounds
     int maxConsecSkips = 0;          // Allowed consecutive skips under active SkipPolicy
     double effectiveRampSlope = 0.0; // Effective slope c used in OptimalRamp mode (0 in Kelly)
     double rampMaxEdge = 0.0;        // Positive edge where bet reaches maxBet in OptimalRamp mode
-    std::string betSignal;           // "BET +EV", "SKIP HAND", "MIN BET (MUST PLAY)", "LEAVE TABLE", "MIN BET (-EV)", "SHOE EMPTY"
+    std::string betSignal;           // "BET +EV", "SNIPE BUST IT", "SKIP HAND", "MIN BET (MUST PLAY)", "LEAVE TABLE (-EV)", "MIN BET (-EV)", "SHOE EMPTY"
 };
 
 // ---------------------------------------------------------------------------
@@ -427,6 +440,10 @@ struct PlayAllProfile {
     double probDoubleBankroll = 0.5; // Gambler's Ruin P(2B before 0) = 1 / (1 + RoR) (0.5 if EV=0, <0.5 if -EV)
     double optimalRampSlope = 0.0;   // Auto-calibrated ramp slope c* (used in OptimalRamp mode)
     double rampMaxEdge = 0.0;        // Edge where OptimalRamp hits maxBet (e.g. 0.0075 = +0.75%)
+    double avgActiveSeats = 1.0;     // Average green seats played per played round (reflects dynamic 1->2/1->3)
+    double bustItFreq = 0.0;         // Fraction of played/table rounds where Bust It is bet (Infinite combined mode)
+    double bustItEvPer100 = 0.0;     // Incremental EV per 100 played rounds contributed by Bust It (€/$)
+    double wongOutExitRate = 0.0;    // Fraction of shoes exited early via Cold-Shoe Wong-Out (0..1)
     std::string rampSummary;         // Compact human-readable unit ramp ladder
     std::string verdict;             // "PROFITABLE", "MARGINAL", or "UNPROFITABLE"
     std::string advice;              // Concrete recommendation (spread / penetration / skip / bankroll / seats)
@@ -651,13 +668,19 @@ private:
         SkipPolicy skipPolicy = SkipPolicy::PlayAll;
         double chipStep = -1.0;
         double wongOutEdge = -1.0;
+        int dynamicSpreadMax = 1;
+        bool wongOutAdaptive = false;
+        bool combineBustIt = false;
         bool operator==(const ProfileCacheKey& o) const {
             return rulesVer == o.rulesVer && bankroll == o.bankroll &&
                    kellyFraction == o.kellyFraction && minBet == o.minBet &&
                    maxBet == o.maxBet && penetration == o.penetration &&
                    playerSeats == o.playerSeats && otherSeats == o.otherSeats &&
                    bettingMode == o.bettingMode && skipPolicy == o.skipPolicy &&
-                   chipStep == o.chipStep && wongOutEdge == o.wongOutEdge;
+                   chipStep == o.chipStep && wongOutEdge == o.wongOutEdge &&
+                   dynamicSpreadMax == o.dynamicSpreadMax &&
+                   wongOutAdaptive == o.wongOutAdaptive &&
+                   combineBustIt == o.combineBustIt;
         }
     };
     mutable ProfileCacheKey cachedProfileKey_{};

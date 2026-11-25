@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Blackjack CD Advantage Engine</title>
-    <link rel="stylesheet" href="style.css?v=14">
+    <link rel="stylesheet" href="style.css?v=15">
 </head>
 <body class="wf-stream preset-infinite">
     <div class="app">
@@ -77,7 +77,9 @@
             <!-- Round Bankroll Update Bar -->
             <div class="settle-bar" id="settleBar">
                 <span class="seat-bar-label">Round Bet (€):</span>
-                <input type="number" id="roundBetInput" min="0" step="0.5" value="5.00" class="bankroll-input round-bet-input" title="Default = suggested total bet across seats. Edit to override; stays locked until Win or Loss is clicked.">
+                <input type="number" id="roundBetInput" min="0" step="0.5" value="5.00" class="bankroll-input round-bet-input" title="Default = suggested total bet across seats. Edit, Lock, or 2× to lock until Win or Loss is clicked.">
+                <button type="button" class="act-btn act-lock" id="btnLockBet" title="Lock current Round Bet so streamed cards don't overwrite it (click again to unlock)">Lock</button>
+                <button type="button" class="act-btn act-double-bet" id="btnDoubleBet" title="Double Round Bet (2×) and lock it until Win or Loss is clicked">2×</button>
                 <button type="button" class="act-btn act-win" id="btnRoundWin" title="Add Round Bet to Bankroll and unlock next suggestion (W)">Win (W)</button>
                 <button type="button" class="act-btn act-loss" id="btnRoundLoss" title="Subtract Round Bet from Bankroll and unlock next suggestion (L)">Loss (L)</button>
             </div>
@@ -544,6 +546,6 @@
         </div>
     </div>
 
-    <script src="app.js?v=14"></script>
+    <script src="app.js?v=15"></script>
 </body>
 </html>

@@ -64,9 +64,12 @@
     const btnRoundSkipped = $('btnRoundSkipped');
     const btnMicroPreset = $('btnMicroPreset');
     const roundBetInput = $('roundBetInput');
+    const btnLockBet = $('btnLockBet');
+    const btnDoubleBet = $('btnDoubleBet');
     const btnRoundWin = $('btnRoundWin');
     const btnRoundLoss = $('btnRoundLoss');
     let roundBetLocked = false;
+    let lastSuggestedRoundBet = 5.0;
     let pendingSyncBankroll = false;
 
     const splitTabs = $('splitTabs');
@@ -459,6 +462,17 @@
         renderAutoFlowBtn();
     }
 
+    function setRoundBetLocked(locked) {
+        roundBetLocked = !!locked;
+        if (roundBetInput) {
+            roundBetInput.classList.toggle('bet-locked', roundBetLocked);
+        }
+        if (btnLockBet) {
+            btnLockBet.textContent = roundBetLocked ? 'Locked' : 'Lock';
+            btnLockBet.classList.toggle('locked', roundBetLocked);
+        }
+    }
+
     function submitRoundOutcome(result) {
         if (!roundBetInput) return;
         const amt = parseFloat(roundBetInput.value);
@@ -468,8 +482,7 @@
             return;
         }
         roundBetInput.blur();
-        roundBetLocked = false;
-        roundBetInput.classList.remove('bet-locked');
+        setRoundBetLocked(false);
         pendingSyncBankroll = true;
         send({ type: 'round_outcome', result: result, amount: Math.round(amt * 100) / 100 });
         if (workflow === 'hand') setMode('SHARED');
@@ -702,10 +715,10 @@
         const recTotal = isFinite(pr.recommendedTotalBet) ? pr.recommendedTotalBet : (actSeats * recPerSeat);
         const recU = isFinite(pr.recommendedUnits) ? pr.recommendedUnits : 1;
 
-        // Round Bet input (default = suggested total bet across seats + Bust It; locked on edit until Win/Loss)
-        const suggestedTotal = Math.round((recTotal + bustRec) * 100) / 100;
+        // Round Bet input (default = suggested total bet across seats + Bust It; locked on edit/Lock/2× until Win/Loss)
+        lastSuggestedRoundBet = Math.round((recTotal + bustRec) * 100) / 100;
         if (roundBetInput && !roundBetLocked && document.activeElement !== roundBetInput) {
-            roundBetInput.value = suggestedTotal.toFixed(2);
+            roundBetInput.value = lastSuggestedRoundBet.toFixed(2);
         }
         if (pendingSyncBankroll && isFinite(t.bankroll)) {
             localStorage.setItem('bj_bankroll', String(Math.round(t.bankroll * 100) / 100));
@@ -1314,11 +1327,30 @@
     }
     if (roundBetInput) {
         roundBetInput.addEventListener('input', () => {
-            roundBetLocked = true;
-            roundBetInput.classList.add('bet-locked');
+            setRoundBetLocked(true);
         });
         roundBetInput.addEventListener('keydown', (e) => {
             if (e.key === 'Enter') roundBetInput.blur();
+        });
+    }
+    if (btnLockBet) {
+        btnLockBet.addEventListener('click', () => {
+            if (roundBetLocked) {
+                setRoundBetLocked(false);
+                if (roundBetInput) roundBetInput.value = lastSuggestedRoundBet.toFixed(2);
+            } else {
+                setRoundBetLocked(true);
+            }
+        });
+    }
+    if (btnDoubleBet) {
+        btnDoubleBet.addEventListener('click', () => {
+            if (!roundBetInput) return;
+            const cur = parseFloat(roundBetInput.value);
+            const base = (isFinite(cur) && cur >= 0) ? cur : lastSuggestedRoundBet;
+            const doubled = Math.round(base * 2 * 100) / 100;
+            roundBetInput.value = doubled.toFixed(2);
+            setRoundBetLocked(true);
         });
     }
     if (btnRoundWin) {

@@ -784,6 +784,14 @@ body.wf-hand .stream-banner { display: none; }
     border: 1px solid rgba(255, 71, 87, 0.4);
     color: #ff9aa3;
 }
+.grid-ins.ra-em {
+    background: rgba(192, 132, 252, 0.14);
+    border: 1px solid var(--purple);
+    color: var(--purple);
+}
+.charlie-grid-block {
+    margin-top: 10px;
+}
 .grid-dev-count {
     padding: 4px 9px;
     border-radius: 5px;

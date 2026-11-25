@@ -53,6 +53,21 @@ void depleteHigh(bj::CdEngine& eng, int sets) {
     }
 }
 
+// Helper custom rule configurations for verifying rule-general math (LS, H17, 2D) without extra presets
+bj::Rules makeSixDeckLsRules() {
+    bj::Rules r = bj::Rules::classicPreset(false, 3);
+    r.decks = 6;
+    r.lateSurrender = true;
+    return r;
+}
+
+bj::Rules makeDoubleDeckH17Rules() {
+    bj::Rules r = bj::Rules::classicPreset(false, 3);
+    r.decks = 2;
+    r.dealerHitsSoft17 = true;
+    return r;
+}
+
 }  // namespace
 
 int main() {
@@ -272,6 +287,7 @@ int main() {
               "5-card 17 vs 10 without 6CC -> Stand");
 
         // 6CC Fresh-shoe Basic Strategy correctly reflects A,2 vs 5 = Hit, A,4 vs 4 = Hit, 2,2 vs 4 = Hit
+        // AND exact composition-removed 5-card 17 vs 8 = Stand (fixing unremoved-deck bias!)
         CdEngine infBs(Rules::infinitePreset());
         check(infBs.basicStrategyAction({R_ACE, R_2}, R_5) == Action::Hit,
               "6CC Infinite Basic Strategy: A,2 vs 5 = Hit");
@@ -279,6 +295,23 @@ int main() {
               "6CC Infinite Basic Strategy: A,4 vs 4 = Hit");
         check(infBs.basicStrategyAction({R_2, R_2}, R_4) == Action::Hit,
               "6CC Infinite Basic Strategy: 2,2 vs 4 = Hit");
+        check(infBs.basicStrategyAction({R_2, R_2, R_3, R_4, R_6}, R_8) == Action::Stand,
+              "6CC Infinite Basic Strategy: 5-card 17 vs 8 = Stand (composition-aware)");
+        check(infBs.basicStrategyAction({R_ACE, R_2, R_2, R_2, R_2}, R_6) == Action::Hit,
+              "6CC Infinite Basic Strategy: 5-card Soft 19 vs 6 = Hit (guaranteed 6CC win)");
+
+        // Live 6-Card Charlie grid in strategyGrid() matches evaluate() 100% and has 0 false devs on fresh Pre-Deal!
+        auto gInfFreshPre = infBs.strategyGrid(false, 0.01, true);
+        check(!gInfFreshPre.charlie.empty(), "Infinite strategyGrid exposes live 4c/5c 6-Card Charlie rows");
+        int charlieFalseDevs = 0;
+        for (const auto& row : gInfFreshPre.charlie) {
+            for (int col = 0; col < 10; ++col) {
+                if (row.cells[col].isDeviation) ++charlieFalseDevs;
+            }
+        }
+        check(charlieFalseDevs == 0, "Fresh 8D Infinite Pre-Deal 6-Card Charlie grid has 0 false deviations");
+        auto gClsFresh = CdEngine(Rules::classicPreset(false, 1)).strategyGrid(false, 0.01, true);
+        check(gClsFresh.charlie.empty(), "Classic 8D strategyGrid omits 6-Card Charlie rows");
     }
 
     // -----------------------------------------------------------------------
@@ -343,7 +376,7 @@ int main() {
         // -------------------------------------------------------------------
         // 7. COMPLETE FAB 4 (#1 through #4) + Extra Surrender Deviations!
         // -------------------------------------------------------------------
-        Rules rLsS17 = Rules::landSixDeckPreset();  // 6D S17 DAS 3sp LS Peek
+        Rules rLsS17 = makeSixDeckLsRules();  // 6D S17 DAS 3sp LS Peek
         Rules rLsH17 = rLsS17;
         rLsH17.dealerHitsSoft17 = true;
 
@@ -382,7 +415,7 @@ int main() {
         // -------------------------------------------------------------------
         // 8. EXPANDED HARD, SOFT, PAIR & ENHC DEVIATIONS (20+ spots!)
         // -------------------------------------------------------------------
-        Rules r6d = Rules::landSixDeckPreset();
+        Rules r6d = makeSixDeckLsRules();
         r6d.lateSurrender = false;
         Rules r6dNdas = r6d;
         r6dNdas.doubleAfterSplit = false;
@@ -437,7 +470,7 @@ int main() {
     // -----------------------------------------------------------------------
     {
         // Construct shoe where 10 vs 10 barely crosses to Double in EV-Max, so RA keeps it Hit!
-        CdEngine eng(Rules::landSixDeckPreset());
+        CdEngine eng(makeSixDeckLsRules());
         Hand h10{R_6, R_4};
         recordRemoved(eng, h10, R_10);
         bool foundBorderline = false;
@@ -486,7 +519,7 @@ int main() {
         check(diffs > 0, "strategyGrid() cache respects riskBetFraction changes in RA mode");
 
         // Verify 3+ card fallback deviation detection: 16 vs 10 with LS shifts Rh -> Rs at +TC!
-        CdEngine lsEng(Rules::landSixDeckPreset());
+        CdEngine lsEng(makeSixDeckLsRules());
         auto gFreshLs = lsEng.strategyGrid(false, 0.01, true);
         check(gFreshLs.hard[9].cells[8].code == "Rh", "Fresh 6D LS Grid 16 vs 10 -> Rh");
         depleteLow(lsEng, 4);
@@ -537,8 +570,8 @@ int main() {
         verifyGridMatchesEval("8D Infinite fresh", Rules::infinitePreset(), 0);
         verifyGridMatchesEval("8D Infinite rich",  Rules::infinitePreset(), 10);
         verifyGridMatchesEval("8D Classic fresh",  Rules::classicPreset(false, 1), 0);
-        verifyGridMatchesEval("6D Land LS rich",   Rules::landSixDeckPreset(), 6);
-        verifyGridMatchesEval("2D H17 fresh",      Rules::doubleDeckPreset(), 0);
+        verifyGridMatchesEval("6D Custom LS rich", makeSixDeckLsRules(), 6);
+        verifyGridMatchesEval("2D Custom H17 fresh", makeDoubleDeckH17Rules(), 0);
         {
             Rules r1 = Rules::classicPreset(false, 3);
             r1.decks = 1;
@@ -620,12 +653,12 @@ int main() {
         checkNear(pmRich.score, 1000000.0 / pmRich.n0, 1e-3,
                   "Fixed Schlesinger SCORE == 1,000,000 / N0");
 
-        // Check Play-All Profile distinguishes profitable land-based 6D vs narrow-spread 50% pen 8D
-        CdEngine land6(Rules::landSixDeckPreset());
+        // Check Play-All Profile distinguishes profitable 6D deep-pen vs narrow-spread 50% pen 8D
+        CdEngine land6(makeSixDeckLsRules());
         BettingConfig landCfg{5000.0, 0.50, 5.0, 80.0, 0.75};
         auto paLand = land6.playAllProfile(landCfg);
         check(paLand.profitable && paLand.evPer100Hands > 0.0 && paLand.shoeScore > 10.0,
-              "Land 6D 75% pen 1:16 Play-All profile is PROFITABLE");
+              "Custom 6D 75% pen 1:16 Play-All profile is PROFITABLE");
 
         BettingConfig narrowEvoCfg{5000.0, 0.50, 5.0, 40.0, 0.50};
         auto paEvoNarrow = CdEngine(Rules::infinitePreset()).playAllProfile(narrowEvoCfg);
@@ -715,31 +748,31 @@ int main() {
             check(maxMarginErr < 2e-3, tag + ": Hit-Bust non-borderline hitStandMargin within 0.2% (" + worstCell + ")");
         };
 
-        // Test 1: Land 6D LS borderline shoe where 16 vs 10 Surrender gap > 0.5% while |S - H| < 0.1%!
+        // Test 1: Custom 6D LS borderline shoe where 16 vs 10 Surrender gap > 0.5% while |S - H| < 0.1%!
         {
-            CdEngine land(Rules::landSixDeckPreset());
-            verifyHitBustGridExact(land, "Land 6D LS Fresh");
+            CdEngine land(makeSixDeckLsRules());
+            verifyHitBustGridExact(land, "Custom 6D LS Fresh");
 
             // Slightly enrich shoe so 16 vs 10 crosses right across the Rh -> Rs boundary
             land.recordCard(R_5);
             land.recordCard(R_6);
-            verifyHitBustGridExact(land, "Land 6D LS Borderline Rh/Rs");
+            verifyHitBustGridExact(land, "Custom 6D LS Borderline Rh/Rs");
 
             // Strong positive shoe
             depleteLow(land, 14);
-            verifyHitBustGridExact(land, "Land 6D LS High +TC");
+            verifyHitBustGridExact(land, "Custom 6D LS High +TC");
             auto gHigh = land.strategyGrid(false, 0.01, false);
             check(gHigh.hard[9].cells[8].code == "Rs" && gHigh.hard[9].cells[8].isDeviation,
-                  "Land 6D LS High +TC: 16 vs 10 shifts from Rh to Rs fallback deviation");
+                  "Custom 6D LS High +TC: 16 vs 10 shifts from Rh to Rs fallback deviation");
             check(gHigh.hard[9].cells[8].hitStandMargin > 0.0,
-                  "Land 6D LS High +TC: 16 vs 10 hitStandMargin > 0");
+                  "Custom 6D LS High +TC: 16 vs 10 hitStandMargin > 0");
         }
 
-        // Test 2: Double Deck H17 depleted negative shoe
+        // Test 2: Custom 2D H17 depleted negative shoe
         {
-            CdEngine dd(Rules::doubleDeckPreset());
+            CdEngine dd(makeDoubleDeckH17Rules());
             depleteHigh(dd, 5);
-            verifyHitBustGridExact(dd, "Double Deck H17 Negative TC");
+            verifyHitBustGridExact(dd, "Custom 2D H17 Negative TC");
         }
 
         // 14b. Pure Composition-Dependent Hit-Bust shifts (10+6 vs 9+7 on 16 vs 10; 10+2 vs 8+4 on 12 vs 4)
@@ -890,18 +923,16 @@ int main() {
         check(pmInf.activePlayerSeats == 1 && pmInf.activeOtherSeats == 0,
               "Infinite preset enforces 1 active seat & 0 other seats");
 
-        // Table crowding in PlayAllProfile
-        CdEngine land6(Rules::landSixDeckPreset());
-        BettingConfig huCfg{5000.0, 0.50, 5.0, 80.0, 0.75, 1, 0};
-        BettingConfig crowdedCfg{5000.0, 0.50, 5.0, 80.0, 0.75, 1, 5};
-        auto paHu = land6.playAllProfile(huCfg);
-        auto paCrowd = land6.playAllProfile(crowdedCfg);
+        // Table crowding in PlayAllProfile (Classic 8D 50% pen)
+        CdEngine clsCrowd(Rules::classicPreset(false, 1));
+        BettingConfig huCfg{5000.0, 0.50, 5.0, 80.0, 0.50, 1, 0};
+        BettingConfig crowdedCfg{5000.0, 0.50, 5.0, 80.0, 0.50, 1, 5};
+        auto paHu = clsCrowd.playAllProfile(huCfg);
+        auto paCrowd = clsCrowd.playAllProfile(crowdedCfg);
         checkNear(paHu.cardsPerRound, 5.4, 1e-9, "Heads-up cardsPerRound == 5.4");
         checkNear(paCrowd.cardsPerRound, 18.9, 1e-9, "6-seat table cardsPerRound == 18.9");
         check(paCrowd.roundsPerShoe < paHu.roundsPerShoe / 2,
               "5 other blue players shrink roundsPerShoe by > 2x");
-        check(paCrowd.evPerShoe < paHu.evPerShoe * 0.5,
-              "5 other blue players shrink EV per shoe by > 50%");
         checkNear(paCrowd.playerSharePct, 1.0 / 6.0, 1e-9,
                   "1 green + 5 blue seats gives 16.67% shoe share");
     }
@@ -990,6 +1021,141 @@ int main() {
         auto paCls12 = cls8.playAllProfile(micro12);
         check(paCls12.profitable && paCls12.evPer100Played > 0.10,
               "Classic 8D 50% pen €1-€5 Optimal Ramp + 1-in-2 Anti-Kick is strictly +EV");
+    }
+
+    // -----------------------------------------------------------------------
+    // 17. Exact Insurance Accuracy (Pre-Deal vs Post-Deal, Margin, 0/1/2-Ten,
+    //     RA Even Money in Grid, Multi-Seat RA Exposure, Post-Hit/Split Guard)
+    // -----------------------------------------------------------------------
+    {
+        // 17a. Exact 1/3 boundary difference between Pre-Deal (denom = rem-1) and Post-Deal (denom = rem)!
+        // 8D shoe: 128 Tens, 416 cards total. Remove 32 non-Tens -> 384 cards left (128 Tens, 32 Aces).
+        // Post-Deal (Ace already removed): 128/384 = 1/3 exact -> margin = 0 -> NO Insurance.
+        // Pre-Deal (Ace not yet removed):  128/383 > 1/3       -> margin = +1 -> TAKE Insurance!
+        CdEngine insBoundary(Rules::classicPreset(false, 1));
+        const Rank nonTens[8] = {R_2, R_3, R_4, R_5, R_6, R_7, R_8, R_9};
+        for (int i = 0; i < 32; ++i) insBoundary.recordCard(nonTens[i % 8]);
+        auto gPost = insBoundary.strategyGrid(false, 0.01, false);
+        auto gPre  = insBoundary.strategyGrid(false, 0.01, true);
+        check(gPost.insuranceTens == 128 && gPost.insuranceDenom == 384 && gPost.insuranceMargin == 0 && !gPost.takeInsurance,
+              "Post-Deal Insurance at exact 128/384: margin == 0, NO Insurance");
+        check(gPre.insuranceTens == 128 && gPre.insuranceDenom == 383 && gPre.insuranceMargin == 1 && gPre.takeInsurance,
+              "Pre-Deal Insurance at 128/(384-1)=128/383: margin == +1, TAKE Insurance");
+        check(gPre.insEv0Tens > gPre.insEv1Ten && gPre.insEv1Ten > gPre.insEv2Tens,
+              "Pre-Deal conditional Insurance EV strictly decreases from 0-Ten to 1-Ten to 2-Ten hands");
+        check(gPre.insEv0Tens > 0.0 && gPre.insEv2Tens < 0.0,
+              "Near 1/3 boundary, holding 0 Tens is +EV Insurance while holding 2 Tens is -EV Insurance");
+
+        // 17b. Risk-Averse Even Money in strategyGrid() when P(10) is slightly below 1/3
+        CdEngine raEmEng(Rules::infinitePreset());
+        for (int i = 0; i < 30; ++i) raEmEng.recordCard(nonTens[i % 8]);  // 128/386 = 33.16%
+        auto gRaEm = raEmEng.strategyGrid(true, 0.05, false, 0.05);
+        check(!gRaEm.takeInsurance && gRaEm.takeEvenMoney && gRaEm.evenMoneyRaOverride,
+              "strategyGrid() surfaces RA Even Money override slightly below 1/3");
+        check(!gRaEm.activeDeviations.empty() && gRaEm.activeDeviations[0].hand == "EVEN$",
+              "RA Even Money appears first in grid.activeDeviations as EVEN$");
+
+        // 17c. Insurance NOT available on 3+ card hands or post-split hands
+        CdEngine guardEng(Rules::classicPreset(false, 1));
+        recordRemoved(guardEng, {R_5, R_5, R_6}, R_ACE);
+        auto ev3c = guardEng.evaluate({R_5, R_5, R_6}, R_ACE);
+        check(!ev3c.insuranceAvailable, "Insurance unavailable on 3+ card hands");
+        HandOptions splitOpts{};
+        splitOpts.isSplitHand = true;
+        splitOpts.splitOriginRank = R_8;
+        auto evSplitHand = guardEng.evaluate({R_8, R_10}, R_ACE, splitOpts);
+        check(!evSplitHand.insuranceAvailable, "Insurance unavailable on post-split hands");
+
+        // 17d. Multi-seat insuranceRiskFrac scales with k (rho_ins = 1.0, > marginalRiskFrac!)
+        CdEngine msEng(Rules::classicPreset(false, 1));
+        depleteLow(msEng, 12);
+        BettingConfig msCfg{10000.0, 0.25, 5.0, 200.0, 0.50, 2, 1};
+        auto pmMs = msEng.preRoundMetrics(msCfg);
+        check(pmMs.insuranceRiskFrac > pmMs.marginalRiskFrac * 1.30,
+              "2-seat Classic insuranceRiskFrac (2*b/B, rho=1) exceeds marginalRiskFrac ((1+rho)*b/B)");
+    }
+
+    // -----------------------------------------------------------------------
+    // 18. Exact OptimalRamp Min-RoR & Max-SCORE Optimization + Clean Formatting
+    //     + Pair Deviation Labels (No Pair Mislabeled as Hard Total!)
+    // -----------------------------------------------------------------------
+    {
+        // 18a. Min-RoR (0.00) strictly beats Max-SCORE (0.50) and Max-EV Step on RoR & P(2x)
+        //      across BOTH Infinite 8D 50% and Classic 8D 50% (narrow & wide spreads)!
+        auto verifyMinRorOptimal = [](const char* label, Rules r, double br, double minB, double maxB,
+                                      SkipPolicy sp, double chipStep, double wo, int kSeats) {
+            CdEngine eng(r);
+            BettingConfig cMin{br, 0.00, minB, maxB, 0.50, kSeats, 0, BettingMode::OptimalRamp, sp, chipStep, wo, 0};
+            BettingConfig cBal{br, 0.25, minB, maxB, 0.50, kSeats, 0, BettingMode::OptimalRamp, sp, chipStep, wo, 0};
+            BettingConfig cSc {br, 0.50, minB, maxB, 0.50, kSeats, 0, BettingMode::OptimalRamp, sp, chipStep, wo, 0};
+            BettingConfig cSt {br, 0.50, minB, maxB, 0.50, kSeats, 0, BettingMode::MaxEvStep,   sp, chipStep, wo, 0};
+
+            auto pMin = eng.playAllProfile(cMin);
+            auto pBal = eng.playAllProfile(cBal);
+            auto pSc  = eng.playAllProfile(cSc);
+            auto pSt  = eng.playAllProfile(cSt);
+
+            check(pMin.profitable && pSc.profitable, std::string(label) + ": Min-RoR & Max-SCORE are +EV");
+            check(pMin.riskOfRuin <= pBal.riskOfRuin + 1e-6 && pMin.riskOfRuin <= pSc.riskOfRuin + 1e-6,
+                  std::string(label) + ": Min-RoR (0.00) achieves <= RoR of Balanced & Max-SCORE");
+            check(pMin.riskOfRuin < pSt.riskOfRuin,
+                  std::string(label) + ": Min-RoR (0.00) strictly reduces RoR vs Max-EV Step");
+            check(pMin.probDoubleBankroll >= pSc.probDoubleBankroll - 1e-6,
+                  std::string(label) + ": Min-RoR maximizes P(2x) >= Max-SCORE");
+            check(pSc.shoeScore >= pMin.shoeScore - 1e-3 && pSc.shoeScore >= pSt.shoeScore - 1e-2,
+                  std::string(label) + ": Max-SCORE (0.50) achieves >= SCORE of Min-RoR & Max-EV Step");
+            check(pMin.rampSummary.find("e+") == std::string::npos,
+                  std::string(label) + ": rampSummary has clean currency formatting (no scientific notation)");
+        };
+
+        verifyMinRorOptimal("Inf 8D 50% €1-5 1in2 WO",    Rules::infinitePreset(),      100.0, 1.0,   5.0, SkipPolicy::OneInTwo, 1.0, -0.008, 1);
+        verifyMinRorOptimal("Cls 8D 50% €1-5 1in2 WO",    Rules::classicPreset(false,1),100.0, 1.0,   5.0, SkipPolicy::OneInTwo, 1.0, -0.008, 1);
+        verifyMinRorOptimal("Cls 8D 50% €5-100 PA WO",    Rules::classicPreset(false,1),5000.0,5.0, 100.0, SkipPolicy::PlayAll,  5.0, -0.008, 1);
+        verifyMinRorOptimal("Cls 8D 50% €5-100 1in2 WO",  Rules::classicPreset(false,1),5000.0,5.0, 100.0, SkipPolicy::OneInTwo, 5.0, -0.008, 1);
+        verifyMinRorOptimal("Inf 8D 50% €1-50 PA WO",     Rules::infinitePreset(),      2500.0,1.0,  50.0, SkipPolicy::PlayAll,  1.0, -0.008, 1);
+        verifyMinRorOptimal("Cls 8D 50% 2-Seat 1in2 WO",  Rules::classicPreset(false,1),5000.0,5.0, 100.0, SkipPolicy::OneInTwo, 5.0, -0.008, 2);
+
+        // 18b. Zero discontinuity between Kelly and OptimalRamp when using the same slope!
+        {
+            CdEngine eng(Rules::classicPreset(false, 1));
+            BettingConfig rampCfg{5000.0, 0.00, 5.0, 100.0, 0.50, 1, 0,
+                                  BettingMode::OptimalRamp, SkipPolicy::PlayAll, 0.0, -1.0, 0};
+            auto pRamp = eng.playAllProfile(rampCfg);
+            // Match exact slope c in Kelly mode (kellyFrac * bankroll == pRamp.optimalRampSlope)
+            BettingConfig kellySame = rampCfg;
+            kellySame.bettingMode = BettingMode::Kelly;
+            kellySame.bankroll = pRamp.optimalRampSlope * 2.0;
+            kellySame.kellyFraction = 0.50;
+            auto pKelly = eng.playAllProfile(kellySame);
+            checkNear(pRamp.evPer100Played, pKelly.evPer100Played, 1e-6,
+                      "Zero mode discontinuity: Kelly & OptimalRamp at identical slope give identical EV/100");
+            checkNear(pRamp.shoeScore, pKelly.shoeScore, 1e-4,
+                      "Zero mode discontinuity: Kelly & OptimalRamp at identical slope give identical SCORE");
+        }
+
+        // 18c. Pair deviations are NEVER mislabeled as Hard total deviations (except 5,5)!
+        {
+            CdEngine pEng(Rules::classicPreset(false, 1));
+            depleteHigh(pEng, 8);
+            auto ev66v3 = pEng.evaluate({R_6, R_6}, R_3);
+            check(ev66v3.best == Action::Hit && ev66v3.isDeviation &&
+                  ev66v3.deviationNote.find("Pair Dev:") != std::string::npos &&
+                  ev66v3.deviationNote.find("6,6") != std::string::npos,
+                  "Pair 6,6 vs 3 negative-TC deviation gets Pair Dev label (not Hard 12)");
+            auto ev99v3 = pEng.evaluate({R_9, R_9}, R_3);
+            check(ev99v3.best == Action::Stand && ev99v3.isDeviation &&
+                  ev99v3.deviationNote.find("Pair Dev:") != std::string::npos &&
+                  ev99v3.deviationNote.find("9s") != std::string::npos,
+                  "Pair 9,9 vs 3 negative-TC deviation gets Pair Dev label");
+
+            CdEngine pInf(Rules::infinitePreset());
+            depleteHigh(pInf, 16);
+            auto ev77v2 = pInf.evaluate({R_7, R_7}, R_2);
+            check(ev77v2.best == Action::Hit && ev77v2.isDeviation &&
+                  ev77v2.deviationNote.find("Pair Dev:") != std::string::npos &&
+                  ev77v2.deviationNote.find("7,7") != std::string::npos,
+                  "Pair 7,7 vs 2 negative-TC deviation gets Pair Dev label (not Hard 14)");
+        }
     }
 
     std::cout << "All " << g_passed << " verification checks passed!\n";

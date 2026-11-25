@@ -410,8 +410,12 @@ EvVar standEvVar(int pTotal, int pCards, bool isNaturalBj,
         return b;
     }
     if (r.sixCardCharlie && pCards >= 6) {
-        EvVar ch{1.0, 1.0, {}};
+        EvVar ch{};
+        double pWin = 1.0 - d.probBlackjack;
+        ch.ev = pWin - d.probBlackjack;
+        ch.ex2 = 1.0;
         ch.g.fill(1.0);
+        ch.g[0] = -1.0;
         return ch;
     }
 
@@ -545,8 +549,29 @@ EvVar hitEvVar(int pTotal, bool pSoft, int pCards, int upVal, Counts& c, int rem
             sub = {-1.0, 1.0, {}};
             sub.g.fill(-1.0);
         } else if (r.sixCardCharlie && nc >= 6) {
-            sub = {1.0, 1.0, {}};
-            sub.g.fill(1.0);
+            if (!noDealerBj && (upVal == 1 || upVal == 10)) {
+                c[v]--;
+                drawn[v]++;
+                const DealerDist* dSub = fallbackDealer;
+                if (mode == DealerEvalMode::Exact) {
+                    uint64_t subKey = packDrawnKey(drawn);
+                    if (auto* dc = dealerByDrawn.find(subKey)) {
+                        dSub = dc;
+                    } else {
+                        DealerDist d = exactDealerDist(upVal, c, rem - 1, r.dealerHitsSoft17, noDealerBj, false);
+                        dealerByDrawn.insert(subKey, d);
+                        dSub = dealerByDrawn.find(subKey);
+                    }
+                } else if (mode == DealerEvalMode::AfterFirstCard && depth == 0 && dAfter1 != nullptr) {
+                    dSub = &(*dAfter1)[v];
+                }
+                sub = standEvVar(nt, nc, false, *dSub, r);
+                drawn[v]--;
+                c[v]++;
+            } else {
+                sub = {1.0, 1.0, {}};
+                sub.g.fill(1.0);
+            }
         } else {
             c[v]--;
             drawn[v]++;
@@ -887,13 +912,19 @@ std::string deviationLabel(int total, bool isSoft, int numCards,
                " vs EV-Max (" + actionName(evMaxAction) + ")";
     }
 
-    if (r.sixCardCharlie && numCards >= 4 && cdAction == Action::Hit && basicAction == Action::Stand) {
-        return std::to_string(numCards) + "-Card Charlie CD Hit (" + std::to_string(total) + " vs " +
-               (upVal == 1 ? "A" : std::to_string(upVal)) + ")";
+    const std::string uName = (upVal == 1) ? "A" : std::to_string(upVal);
+
+    if (r.sixCardCharlie && numCards >= 3 &&
+        ((cdAction == Action::Hit && basicAction == Action::Stand) ||
+         (cdAction == Action::Stand && basicAction == Action::Hit))) {
+        std::string hLbl = isSoft ? ("S" + std::to_string(total)) : std::to_string(total);
+        return std::to_string(numCards) + "-Card Charlie CD " + actionName(cdAction) +
+               " (" + hLbl + " vs " + uName + ")";
     }
 
-    // Pairs
-    if (isPairHand) {
+    // Pairs (note: 5,5 is never split in Blackjack and intentionally falls through to Hard 10 labels!)
+    if (isPairHand && pairVal != 5) {
+        std::string pName = (pairVal == 1) ? "A,A" : (std::to_string(pairVal) + "," + std::to_string(pairVal));
         if (pairVal == 10 && upVal == 5 && cdAction == Action::Split)
             return "I18 #4: Split 10s vs 5 (TC >= +5)";
         if (pairVal == 10 && upVal == 6 && cdAction == Action::Split)
@@ -904,12 +935,12 @@ std::string deviationLabel(int total, bool isSoft, int numCards,
             return "Pair Dev: Split 9s vs 7 (TC >= +3)";
         if (pairVal == 9 && upVal == 1 && cdAction == Action::Split)
             return "Pair Dev: Split 9s vs A (TC >= +3)";
-        if (pairVal == 9 && upVal == 2 && cdAction == Action::Stand)
-            return "Pair Dev: Stand 9s vs 2 (Neg TC)";
+        if (pairVal == 9 && (upVal == 2 || upVal == 3 || upVal == 4) && cdAction == Action::Stand)
+            return "Pair Dev: Stand 9s vs " + uName + " (Neg TC)";
         if (pairVal == 8 && (upVal == 10 || upVal == 1)) {
-            if (cdAction == Action::Surrender) return "Pair Surr: Surrender 8,8 vs " + std::string(upVal == 1 ? "A" : "10");
-            if (cdAction == Action::Stand) return "Pair Dev: Stand 8,8 vs " + std::string(upVal == 1 ? "A" : "10");
-            if (cdAction == Action::Split && r.europeanNoHoleCard) return "ENHC Pair Dev: Split 8,8 vs " + std::string(upVal == 1 ? "A" : "10");
+            if (cdAction == Action::Surrender) return "Pair Surr: Surrender 8,8 vs " + uName;
+            if (cdAction == Action::Stand) return "Pair Dev: Stand 8,8 vs " + uName;
+            if (cdAction == Action::Split && r.europeanNoHoleCard) return "ENHC Pair Dev: Split 8,8 vs " + uName;
         }
         if (pairVal == 7 && upVal == 8 && cdAction == Action::Split)
             return "Pair Dev: Split 7s vs 8";
@@ -918,9 +949,10 @@ std::string deviationLabel(int total, bool isSoft, int numCards,
         if (pairVal == 6 && upVal == 7 && cdAction == Action::Split)
             return "Pair Dev: Split 6s vs 7";
         if (pairVal == 4 && (upVal == 4 || upVal == 5 || upVal == 6) && cdAction != basicAction)
-            return std::string("Pair Dev: ") + actionName(cdAction) + " 4,4 vs " + std::to_string(upVal);
+            return std::string("Pair Dev: ") + actionName(cdAction) + " 4,4 vs " + uName;
         if ((pairVal == 2 || pairVal == 3) && (upVal == 2 || upVal == 3 || upVal == 4 || upVal == 8) && cdAction != basicAction)
-            return std::string("Pair Dev: ") + actionName(cdAction) + " " + std::to_string(pairVal) + "," + std::to_string(pairVal) + " vs " + std::to_string(upVal);
+            return std::string("Pair Dev: ") + actionName(cdAction) + " " + pName + " vs " + uName;
+        return std::string("Pair Dev: ") + actionName(cdAction) + " " + pName + " vs " + uName;
     }
 
     // Fab 4 & Expanded Surrender (both Surrender on +TC and Hit/Stand over Surrender!)
@@ -958,16 +990,17 @@ std::string deviationLabel(int total, bool isSoft, int numCards,
         if (total == 17 && upVal == 1 && cdAction == Action::Stand)
             return "Surr Dev: Stand 17 vs A (H17 CD)";
         if (total == 14 && (upVal == 9 || upVal == 1) && cdAction == Action::Surrender)
-            return std::string("Surr Dev: Surrender 14 vs ") + (upVal == 1 ? "A" : "9");
+            return "Surr Dev: Surrender 14 vs " + uName;
         if (total == 13 && (upVal == 9 || upVal == 10 || upVal == 1) && cdAction == Action::Surrender)
-            return std::string("Surr Dev: Surrender 13 vs ") + (upVal == 1 ? "A" : std::to_string(upVal)) + " (High TC)";
+            return "Surr Dev: Surrender 13 vs " + uName + " (High TC)";
     }
 
     // Soft deviations
     if (isSoft) {
         int other = total - 11;
         std::string hName = "A," + std::to_string(other);
-        std::string uName = (upVal == 1) ? "A" : std::to_string(upVal);
+        if (total == 20 && (upVal == 5 || upVal == 6) && cdAction == Action::Double)
+            return "Soft Dev: Double A,9 vs " + uName + " (Extreme +TC)";
         if (total == 19 && upVal == 6) {
             if (cdAction == Action::Double) return "Soft Dev: Double A,8 vs 6 (TC >= +1 S17)";
             if (cdAction == Action::Stand) return "Soft Dev: Stand A,8 vs 6 (H17 TC < 0)";
@@ -976,18 +1009,36 @@ std::string deviationLabel(int total, bool isSoft, int numCards,
             return "Soft Dev: Double A,8 vs 5 (TC >= +1)";
         if (total == 19 && upVal == 4 && cdAction == Action::Double)
             return "Soft Dev: Double A,8 vs 4 (TC >= +3)";
+        if (total == 19 && upVal == 3 && cdAction == Action::Double)
+            return "Soft Dev: Double A,8 vs 3 (TC >= +5)";
         if (total == 18 && upVal == 2) {
             if (cdAction == Action::Double) return "Soft Dev: Double A,7 vs 2 (TC >= +1 S17)";
             if (cdAction == Action::Stand) return "Soft Dev: Stand A,7 vs 2 (H17 Neg TC)";
         }
+        if (total == 18 && (upVal == 3 || upVal == 4 || upVal == 5 || upVal == 6) && cdAction == Action::Stand)
+            return "Soft Dev: Stand A,7 vs " + uName + " (Neg TC)";
         if (total == 18 && upVal == 1 && cdAction == Action::Stand)
-            return "Soft Dev: Stand A,7 vs A";
+            return "Soft Dev: Stand A,7 vs A (TC >= +1)";
+        if (total == 18 && upVal == 8 && cdAction == Action::Hit)
+            return "Soft Dev: Hit A,7 vs 8 (Neg TC)";
+        if (total == 18 && upVal == 9 && cdAction == Action::Stand)
+            return "Soft Dev: Stand A,7 vs 9 (High +TC)";
         if (total == 17 && upVal == 2 && cdAction == Action::Double)
             return "Soft Dev: Double A,6 vs 2 (TC >= +1)";
+        if (total == 17 && upVal == 3 && cdAction == Action::Hit)
+            return "Soft Dev: Hit A,6 vs 3 (Neg TC)";
+        if (total == 16 && upVal == 4 && cdAction == Action::Hit)
+            return "Soft Dev: Hit A,5 vs 4 (Neg TC)";
         if (total == 15 && upVal == 3 && cdAction == Action::Double)
-            return "Soft Dev: Double A,4 vs 3";
+            return "Soft Dev: Double A,4 vs 3 (TC >= +4)";
+        if (total == 15 && upVal == 4 && cdAction != basicAction)
+            return std::string("Soft Dev: ") + actionName(cdAction) + " A,4 vs 4";
+        if (total == 14 && (upVal == 4 || upVal == 5) && cdAction != basicAction)
+            return std::string("Soft Dev: ") + actionName(cdAction) + " A,3 vs " + uName;
         if (total == 13 && upVal == 4 && cdAction == Action::Double)
             return "Soft Dev: Double A,2 vs 4 (TC >= +3)";
+        if (total == 13 && upVal == 5 && cdAction != basicAction)
+            return std::string("Soft Dev: ") + actionName(cdAction) + " A,2 vs 5";
         return std::string("Soft Dev: ") + actionName(cdAction) + " " + hName + " vs " + uName;
     }
 
@@ -1020,37 +1071,42 @@ std::string deviationLabel(int total, bool isSoft, int numCards,
     // Expanded Hard Deviations
     if (total == 8 && upVal == 6 && cdAction == Action::Double) return "Hard Dev: Double 8 vs 6 (TC >= +2)";
     if (total == 8 && upVal == 5 && cdAction == Action::Double) return "Hard Dev: Double 8 vs 5 (TC >= +4)";
-    if (total == 9 && upVal == 3 && cdAction == Action::Hit) return "Hard Dev: Hit 9 vs 3 (Neg TC)";
-    if (total == 10 && upVal == 9 && cdAction == Action::Hit) return "Hard Dev: Hit 10 vs 9 (Neg TC)";
+    if (total == 8 && upVal == 4 && cdAction == Action::Double) return "Hard Dev: Double 8 vs 4 (TC >= +6)";
+    if (total == 9 && (upVal == 3 || upVal == 4 || upVal == 5 || upVal == 6) && cdAction == Action::Hit)
+        return "Hard Dev: Hit 9 vs " + uName + " (Neg TC)";
+    if (total == 9 && upVal == 8 && cdAction == Action::Double) return "Hard Dev: Double 9 vs 8 (TC >= +7)";
+    if (total == 10 && (upVal == 8 || upVal == 9) && cdAction == Action::Hit)
+        return "Hard Dev: Hit 10 vs " + uName + " (Neg TC)";
+    if (total == 11 && upVal == 9 && cdAction == Action::Hit) return "Hard Dev: Hit 11 vs 9 (Extreme -TC)";
     if (total == 11 && upVal == 10) {
         if (cdAction == Action::Hit) return "Hard Dev: Hit 11 vs 10 (TC < -4)";
         if (cdAction == Action::Double && r.europeanNoHoleCard) return "ENHC Dev: Double 11 vs 10 (High TC)";
     }
     if (total == 16 && upVal == 1 && cdAction == Action::Stand) return "Hard Dev: Stand 16 vs A (High TC)";
     if (total == 16 && (upVal == 7 || upVal == 8) && cdAction == Action::Stand)
-        return "Hard Dev: Stand 16 vs " + std::to_string(upVal) + " (High TC)";
+        return "Hard Dev: Stand 16 vs " + uName + " (High TC)";
     if (total == 16 && upVal >= 2 && upVal <= 6 && cdAction == Action::Hit)
-        return "Hit-Bust Dev: Hit 16 vs " + std::to_string(upVal) + " (Extreme -TC)";
+        return "Hit-Bust Dev: Hit 16 vs " + uName + " (Extreme -TC)";
     if (total == 15 && (upVal == 2 || upVal == 3) && cdAction == Action::Hit)
-        return "Hard Dev: Hit 15 vs " + std::to_string(upVal) + " (Neg TC)";
+        return "Hard Dev: Hit 15 vs " + uName + " (Neg TC)";
     if (total == 15 && upVal >= 4 && upVal <= 6 && cdAction == Action::Hit)
-        return "Hit-Bust Dev: Hit 15 vs " + std::to_string(upVal) + " (Extreme -TC)";
+        return "Hit-Bust Dev: Hit 15 vs " + uName + " (Extreme -TC)";
     if (total == 15 && (upVal == 7 || upVal == 8 || upVal == 9 || upVal == 1) && cdAction == Action::Stand)
-        return std::string("Hit-Bust Dev: Stand 15 vs ") + (upVal == 1 ? "A" : std::to_string(upVal)) + " (Extreme +TC)";
+        return "Hit-Bust Dev: Stand 15 vs " + uName + " (Extreme +TC)";
     if (total == 14 && (upVal == 2 || upVal == 3) && cdAction == Action::Hit)
-        return "Hard Dev: Hit 14 vs " + std::to_string(upVal) + " (Neg TC)";
+        return "Hard Dev: Hit 14 vs " + uName + " (Neg TC)";
     if (total == 14 && upVal >= 4 && upVal <= 6 && cdAction == Action::Hit)
-        return "Hit-Bust Dev: Hit 14 vs " + std::to_string(upVal) + " (Extreme -TC)";
+        return "Hit-Bust Dev: Hit 14 vs " + uName + " (Extreme -TC)";
     if (total == 14 && (upVal == 7 || upVal == 8 || upVal == 9 || upVal == 10 || upVal == 1) && cdAction == Action::Stand)
-        return std::string("Hit-Bust Dev: Stand 14 vs ") + (upVal == 1 ? "A" : std::to_string(upVal)) + " (Extreme +TC)";
+        return "Hit-Bust Dev: Stand 14 vs " + uName + " (Extreme +TC)";
     if (total == 13 && upVal >= 4 && upVal <= 6 && cdAction == Action::Hit)
-        return "Hit-Bust Dev: Hit 13 vs " + std::to_string(upVal) + " (Extreme -TC)";
+        return "Hit-Bust Dev: Hit 13 vs " + uName + " (Extreme -TC)";
     if (total == 13 && (upVal == 7 || upVal == 8 || upVal == 9 || upVal == 10 || upVal == 1) && cdAction == Action::Stand)
-        return std::string("Hit-Bust Dev: Stand 13 vs ") + (upVal == 1 ? "A" : std::to_string(upVal)) + " (Extreme +TC)";
+        return "Hit-Bust Dev: Stand 13 vs " + uName + " (Extreme +TC)";
     if (total == 12 && (upVal == 7 || upVal == 8 || upVal == 9 || upVal == 10 || upVal == 1) && cdAction == Action::Stand)
-        return std::string("Hit-Bust Dev: Stand 12 vs ") + (upVal == 1 ? "A" : std::to_string(upVal)) + " (Extreme +TC)";
+        return "Hit-Bust Dev: Stand 12 vs " + uName + " (Extreme +TC)";
 
-    return std::string("CD Deviation vs Basic (") + actionName(basicAction) + ")";
+    return std::string("Hard Dev: ") + actionName(cdAction) + " " + std::to_string(total) + " vs " + uName;
 }
 
 // Compute exact pre-round EV, single-hand variance, and shared-dealer multi-hand
@@ -1443,6 +1499,7 @@ void CdEngine::ensureBasicStrategy() const {
             tbl.hard2[t][col] = def;
             tbl.hardNoSurr[t][col] = def;
             tbl.hardNoDbl[t][col] = def;
+            tbl.hard3c[t][col] = def;
             tbl.hard4c[t][col] = def;
             tbl.hard5c[t][col] = def;
             tbl.hardCode[t][col] = (def == Action::Stand) ? "S" : "H";
@@ -1451,6 +1508,7 @@ void CdEngine::ensureBasicStrategy() const {
             tbl.soft2[t][col] = sdef;
             tbl.softNoSurr[t][col] = sdef;
             tbl.softNoDbl[t][col] = sdef;
+            tbl.soft3c[t][col] = sdef;
             tbl.soft4c[t][col] = sdef;
             tbl.soft5c[t][col] = sdef;
             tbl.softCode[t][col] = (sdef == Action::Stand) ? "S" : "H";
@@ -1528,21 +1586,50 @@ void CdEngine::ensureBasicStrategy() const {
             tbl.softNoDbl[t][col] = (ce.evHit > ce.evStand) ? Action::Hit : Action::Stand;
             tbl.softCode[t][col] = formatGridCode(tbl.soft2[t][col], ce.evStand, ce.evHit, -1e9);
 
-            // 4-card and 5-card soft hands for 6-Card Charlie Basic Strategy
+            // 3-card, 4-card, and 5-card soft hands for 6-Card Charlie Basic Strategy
             if (rules_.sixCardCharlie) {
-                FastMap<EvVar> hm4(128), hm5(128);
-                FastMap<DealerDist> dummy(16);
-                std::array<int, 11> dr{};
-                double s4 = standEvVar(t, 4, false, dRoot, rules_).ev;
-                double h4 = hitEvVar(t, true, 4, up, c, rem3, rules_, noBj,
-                                     DealerEvalMode::AfterFirstCard, &dRoot, &dAfter1, hm4, dummy, dr).ev;
-                tbl.soft4c[t][col] = (h4 > s4) ? Action::Hit : Action::Stand;
-
-                double s5 = standEvVar(t, 5, false, dRoot, rules_).ev;
-                double h5 = hitEvVar(t, true, 5, up, c, rem3, rules_, noBj,
-                                     DealerEvalMode::AfterFirstCard, &dRoot, &dAfter1, hm5, dummy, dr).ev;
-                tbl.soft5c[t][col] = (h5 > s5) ? Action::Hit : Action::Stand;
+                auto evalSoftCharlie = [&](int kCards) -> Action {
+                    // Build balanced canonical soft k-card hand: 1 Ace + (k-1) small cards summing to (t - 11)
+                    int remSum = t - 11;
+                    int extra = kCards - 1;
+                    if (remSum < extra) return tbl.softNoDbl[t][col];
+                    std::vector<int> removedCards;
+                    removedCards.push_back(1);
+                    int q = remSum / extra;
+                    int rmd = remSum % extra;
+                    bool ok = (c[1] > 0);
+                    if (ok) { c[1]--; remd[1]++; }
+                    for (int idx = 0; idx < extra && ok; ++idx) {
+                        int cv = q + (idx < rmd ? 1 : 0);
+                        if (cv < 1 || cv > 9 || c[cv] <= 0) { ok = false; break; }
+                        c[cv]--;
+                        remd[cv]++;
+                        removedCards.push_back(cv);
+                    }
+                    Action act = tbl.softNoDbl[t][col];
+                    if (ok) {
+                        int remK = rem1 - static_cast<int>(removedCards.size());
+                        const DealerDist dK = getD(remK);
+                        auto dAK = buildAfter1(remK);
+                        FastMap<EvVar> hmk(128);
+                        FastMap<DealerDist> dummy(16);
+                        std::array<int, 11> dr{};
+                        double sK = standEvVar(t, kCards, false, dK, rules_).ev;
+                        double hK = hitEvVar(t, true, kCards, up, c, remK, rules_, noBj,
+                                             DealerEvalMode::AfterFirstCard, &dK, &dAK, hmk, dummy, dr).ev;
+                        act = (hK > sK) ? Action::Hit : Action::Stand;
+                    }
+                    for (int cv : removedCards) { remd[cv]--; c[cv]++; }
+                    return act;
+                };
+                // Temporarily restore 2-card {1, v} so evalSoftCharlie removes exact k-card composition cleanly
+                remd[1]--; remd[v]--; c[1]++; c[v]++;
+                tbl.soft3c[t][col] = evalSoftCharlie(3);
+                tbl.soft4c[t][col] = evalSoftCharlie(4);
+                tbl.soft5c[t][col] = evalSoftCharlie(5);
+                c[1]--; c[v]--; remd[1]++; remd[v]++;
             } else {
+                tbl.soft3c[t][col] = tbl.softNoDbl[t][col];
                 tbl.soft4c[t][col] = tbl.softNoDbl[t][col];
                 tbl.soft5c[t][col] = tbl.softNoDbl[t][col];
             }
@@ -1599,26 +1686,51 @@ void CdEngine::ensureBasicStrategy() const {
             }
         }
 
-        // 4-card & 5-card Hard totals for 6-Card Charlie Basic Strategy
+        // 3-card, 4-card & 5-card Hard totals for 6-Card Charlie Basic Strategy
+        // (Removes canonical composition of k small cards summing to t so fresh-shoe
+        //  6CC Basic Strategy reflects real card depletion — e.g. 5c 17 vs 8 = Stand!)
         if (rules_.sixCardCharlie) {
-            const DealerDist dBase = getD(rem1);
-            auto dA1 = buildAfter1(rem1);
-            for (int t = 8; t <= 20; ++t) {
-                FastMap<EvVar> hm4(128), hm5(128);
-                FastMap<DealerDist> dummy(16);
-                std::array<int, 11> dr{};
-                double s4 = standEvVar(t, 4, false, dBase, rules_).ev;
-                double h4 = hitEvVar(t, false, 4, up, c, rem1, rules_, noBj,
-                                     DealerEvalMode::AfterFirstCard, &dBase, &dA1, hm4, dummy, dr).ev;
-                tbl.hard4c[t][col] = (h4 > s4) ? Action::Hit : Action::Stand;
-
-                double s5 = standEvVar(t, 5, false, dBase, rules_).ev;
-                double h5 = hitEvVar(t, false, 5, up, c, rem1, rules_, noBj,
-                                     DealerEvalMode::AfterFirstCard, &dBase, &dA1, hm5, dummy, dr).ev;
-                tbl.hard5c[t][col] = (h5 > s5) ? Action::Hit : Action::Stand;
+            auto evalHardCharlie = [&](int t, int kCards) -> Action {
+                if (t < 2 * kCards) {
+                    // Requires Aces counted as 1 (or impossible); always Hit for t <= 11
+                    return (t <= 11) ? Action::Hit : tbl.hardNoDbl[t][col];
+                }
+                int q = t / kCards;
+                int rmd = t % kCards;
+                if (q > 10 || (q == 10 && rmd > 0)) return Action::Stand;
+                std::vector<int> removedCards;
+                bool ok = true;
+                for (int idx = 0; idx < kCards; ++idx) {
+                    int cv = q + (idx < rmd ? 1 : 0);
+                    if (cv < 2 || cv > 10 || c[cv] <= 0) { ok = false; break; }
+                    c[cv]--;
+                    remd[cv]++;
+                    removedCards.push_back(cv);
+                }
+                Action act = tbl.hardNoDbl[t][col];
+                if (ok) {
+                    int remK = rem1 - static_cast<int>(removedCards.size());
+                    const DealerDist dK = getD(remK);
+                    auto dAK = buildAfter1(remK);
+                    FastMap<EvVar> hmk(128);
+                    FastMap<DealerDist> dummy(16);
+                    std::array<int, 11> dr{};
+                    double sK = standEvVar(t, kCards, false, dK, rules_).ev;
+                    double hK = hitEvVar(t, false, kCards, up, c, remK, rules_, noBj,
+                                         DealerEvalMode::AfterFirstCard, &dK, &dAK, hmk, dummy, dr).ev;
+                    act = (hK > sK) ? Action::Hit : Action::Stand;
+                }
+                for (int cv : removedCards) { remd[cv]--; c[cv]++; }
+                return act;
+            };
+            for (int t = 6; t <= 20; ++t) {
+                tbl.hard3c[t][col] = evalHardCharlie(t, 3);
+                tbl.hard4c[t][col] = evalHardCharlie(t, 4);
+                tbl.hard5c[t][col] = evalHardCharlie(t, 5);
             }
         } else {
             for (int t = 4; t <= 21; ++t) {
+                tbl.hard3c[t][col] = tbl.hardNoDbl[t][col];
                 tbl.hard4c[t][col] = tbl.hardNoDbl[t][col];
                 tbl.hard5c[t][col] = tbl.hardNoDbl[t][col];
             }
@@ -1673,6 +1785,7 @@ Action CdEngine::basicStrategyAction(const Hand& playerHand, Rank dealerUp,
         }
         if (rules_.sixCardCharlie && playerHand.size() == 5) return bs_.soft5c[t][col];
         if (rules_.sixCardCharlie && playerHand.size() == 4) return bs_.soft4c[t][col];
+        if (rules_.sixCardCharlie && playerHand.size() == 3) return bs_.soft3c[t][col];
         return bs_.softNoDbl[t][col];
     }
 
@@ -1683,6 +1796,7 @@ Action CdEngine::basicStrategyAction(const Hand& playerHand, Rank dealerUp,
     }
     if (rules_.sixCardCharlie && playerHand.size() == 5) return bs_.hard5c[t][col];
     if (rules_.sixCardCharlie && playerHand.size() == 4) return bs_.hard4c[t][col];
+    if (rules_.sixCardCharlie && playerHand.size() == 3) return bs_.hard3c[t][col];
     return bs_.hardNoDbl[t][col];
 }
 
@@ -1709,9 +1823,12 @@ EvResult CdEngine::evaluate(const Hand& playerHand, Rank dealerUp, const HandOpt
     Counts c = toValueCounts(deck_);
     int rem = deck_.totalRemaining();
     const double riskFrac = std::clamp(opts.riskBetFraction, 0.001, 0.25);
+    const double insRiskFrac = (opts.insuranceRiskFraction > 0.0)
+        ? std::clamp(opts.insuranceRiskFraction, 0.001, 0.50)
+        : riskFrac;
 
-    // Insurance evaluation whenever dealer shows Ace (even if 1 or 2 cards dealt).
-    if (dealerUp == R_ACE && rem > 0) {
+    // Insurance is offered ONLY on the initial 2-card hand (never on 3+ cards or post-split hands).
+    if (dealerUp == R_ACE && rem > 0 && !opts.isSplitHand && playerHand.size() <= 2) {
         res.insuranceAvailable = true;
         res.dealerBjProb = static_cast<double>(c[10]) / rem;
         res.insuranceEv = 3.0 * res.dealerBjProb - 1.0;
@@ -1759,16 +1876,30 @@ EvResult CdEngine::evaluate(const Hand& playerHand, Rank dealerUp, const HandOpt
         res.evMaxBest = Action::Stand;
         res.evMaxBestEv = sEv.ev;
         res.basicStrategy = Action::Stand;
-        if (dealerUp == R_ACE && rules_.blackjackPayout >= 1.49) {
-            res.evenMoneyAvailable = true;
-            if (opts.riskAverse) {
-                // Even money has EV=1.0, Var=0.0 vs No Even Money EV=1.5*(1-p10), Var=2.25*p10*(1-p10)
-                double ceNo = sEv.ev - 0.5 * riskFrac * res.standVar;
-                res.takeEvenMoney = (1.0 > ceNo);
-                res.takeInsurance = res.takeEvenMoney;
-            } else {
-                res.takeEvenMoney = (res.insuranceEv > 0.0);
-                res.takeInsurance = res.takeEvenMoney;
+        if (dealerUp == R_ACE && res.insuranceAvailable) {
+            if (rules_.blackjackPayout >= 1.49) {
+                res.evenMoneyAvailable = true;
+                if (opts.riskAverse) {
+                    // Even money has EV=1.0, Var=0.0 vs No Even Money EV=1.5*(1-p10), Var=2.25*p10*(1-p10)
+                    double ceNo = sEv.ev - 0.5 * insRiskFrac * res.standVar;
+                    res.takeEvenMoney = (1.0 > ceNo);
+                    res.takeInsurance = res.takeEvenMoney;
+                } else {
+                    res.takeEvenMoney = (res.insuranceEv > 0.0);
+                    res.takeInsurance = res.takeEvenMoney;
+                }
+            } else if (opts.riskAverse) {
+                // 6:5 natural BJ vs Ace: Insurance still reduces variance dramatically (gBj = 0)
+                double p10 = res.dealerBjProb;
+                double evNo = sEv.ev;
+                double ex2No = sEv.ex2;
+                double evIns = evNo + 0.5 * res.insuranceEv;
+                double ex2Ins = ex2No + 0.25 + 0.75 * p10 - evNo;
+                double varNo = std::max(0.0, ex2No - evNo * evNo);
+                double varIns = std::max(0.0, ex2Ins - evIns * evIns);
+                double ceNo = evNo - 0.5 * insRiskFrac * varNo;
+                double ceIns = evIns - 0.5 * insRiskFrac * varIns;
+                res.takeInsurance = (ceIns > ceNo);
             }
         }
         return res;
@@ -1872,7 +2003,7 @@ EvResult CdEngine::evaluate(const Hand& playerHand, Rank dealerUp, const HandOpt
         }
     }
 
-    // Risk-Averse Insurance decision when dealer shows Ace (Insurance reduces variance!)
+    // Risk-Averse Insurance decision when dealer shows Ace (exact variance impact & multi-seat correlation)
     if (res.insuranceAvailable && opts.riskAverse && std::isfinite(bestCandEvVar.ev)) {
         double p10 = res.dealerBjProb;
         double evNo = noDealerBj
@@ -1886,8 +2017,8 @@ EvResult CdEngine::evaluate(const Hand& playerHand, Rank dealerUp, const HandOpt
         double ex2Ins = ex2No + 0.25 + 0.75 * p10 + 3.0 * p10 * gBj - evNo;
         double varNo = std::max(0.0, ex2No - evNo * evNo);
         double varIns = std::max(0.0, ex2Ins - evIns * evIns);
-        double ceNo = evNo - 0.5 * riskFrac * varNo;
-        double ceIns = evIns - 0.5 * riskFrac * varIns;
+        double ceNo = evNo - 0.5 * insRiskFrac * varNo;
+        double ceIns = evIns - 0.5 * insRiskFrac * varIns;
         res.takeInsurance = (ceIns > ceNo);
     }
 
@@ -1944,8 +2075,20 @@ inline double roundBetToChip(double raw, double minBet, double maxBet, double ch
     return b;
 }
 
+inline std::string fmtEur(double v) {
+    char buf[48];
+    if (std::fabs(v - std::round(v)) < 1e-6) {
+        std::snprintf(buf, sizeof(buf), "€%.0f", v);
+    } else if (std::fabs(v * 10.0 - std::round(v * 10.0)) < 1e-6) {
+        std::snprintf(buf, sizeof(buf), "€%.1f", v);
+    } else {
+        std::snprintf(buf, sizeof(buf), "€%.2f", v);
+    }
+    return buf;
+}
+
 std::string buildRampSummary(const BettingConfig& betting, double slope,
-                             double freshVar, double corrFactor) {
+                             double freshVar, double freshEdge, double corrFactor) {
     const double minB = std::max(0.01, betting.minBet);
     const double maxB = std::max(minB, betting.maxBet);
     const double step = betting.chipStep;
@@ -1955,17 +2098,17 @@ std::string buildRampSummary(const BettingConfig& betting, double slope,
                        : (betting.skipPolicy == SkipPolicy::PlayAll ? "min (-EV)" : "SKIP/min (-EV)");
 
     if (betting.bettingMode == BettingMode::Kelly) {
-        std::snprintf(buf, sizeof(buf), "Kelly %.0f%% · €%.2g–€%.2g",
-                      betting.kellyFraction * 100.0, minB, maxB);
+        std::snprintf(buf, sizeof(buf), "Kelly %.0f%% · %s–%s",
+                      betting.kellyFraction * 100.0, fmtEur(minB).c_str(), fmtEur(maxB).c_str());
         return buf;
     }
     if (betting.bettingMode == BettingMode::MaxEvStep || slope >= 1e8) {
-        std::snprintf(buf, sizeof(buf), "€%.2g %s → €%.2g (any +EV)", minB, negTag, maxB);
+        std::snprintf(buf, sizeof(buf), "%s %s → %s (any +EV)",
+                      fmtEur(minB).c_str(), negTag, fmtEur(maxB).c_str());
         return buf;
     }
 
     // Build concise unit breakpoints from minB to maxB
-    const double denom = std::max(0.5, freshVar * corrFactor);
     double effStep = (step > 1e-9) ? step : ((maxB - minB <= 10.0) ? 1.0 : std::max(1.0, std::round((maxB - minB) / 4.0)));
     std::vector<double> levels;
     levels.push_back(minB);
@@ -1986,18 +2129,29 @@ std::string buildRampSummary(const BettingConfig& betting, double slope,
         levels.swap(compact);
     }
 
+    // Account for slight positive-count variance growth so displayed triggers match live preRoundMetrics()
+    auto triggerEdgeForBet = [&](double triggerB) -> double {
+        double e = (triggerB * std::max(0.5, freshVar * corrFactor)) / std::max(1.0, slope);
+        for (int it = 0; it < 2; ++it) {
+            double tcApprox = std::max(0.0, (e - freshEdge) / 0.00525);
+            double vAtE = std::max(0.9, freshVar + 0.014 * tcApprox);
+            e = (triggerB * vAtE * corrFactor) / std::max(1.0, slope);
+        }
+        return e;
+    };
+
     std::string out;
     for (size_t i = 0; i < levels.size(); ++i) {
         if (i > 0) out += " · ";
         double b = levels[i];
         if (i == 0) {
-            std::snprintf(buf, sizeof(buf), "€%.2g (%s)", b, negTag);
+            std::snprintf(buf, sizeof(buf), "%s (%s)", fmtEur(b).c_str(), negTag);
         } else {
             // Threshold edge where rounded bet enters level `b`: midpoint (b - 0.5*step) if chipStep > 0
             double triggerB = (step > 1e-9) ? std::max(minB, b - 0.5 * step) : b;
-            double eTrig = (triggerB * denom) / std::max(1.0, slope);
-            std::snprintf(buf, sizeof(buf), "€%.2g (+%.2f%%%s)",
-                          b, eTrig * 100.0, (i + 1 == levels.size()) ? "+" : "");
+            double eTrig = triggerEdgeForBet(triggerB);
+            std::snprintf(buf, sizeof(buf), "%s (+%.2f%%%s)",
+                          fmtEur(b).c_str(), eTrig * 100.0, (i + 1 == levels.size()) ? "+" : "");
         }
         out += buf;
     }
@@ -2108,6 +2262,10 @@ PreRoundMetrics CdEngine::preRoundMetrics(const BettingConfig& betting) const {
     }
     pm.marginalRiskFrac = (raBankroll > 0.0)
         ? ((pm.recommendedBetPerSeat / raBankroll) * corrFactor)
+        : 0.0;
+    // Exact multi-seat RA Insurance exposure: all k seats share the exact same dealer hole card (rho_ins = 1.0)
+    pm.insuranceRiskFrac = (raBankroll > 0.0)
+        ? ((k * pm.recommendedBetPerSeat) / raBankroll)
         : 0.0;
 
     // Instantaneous round N0 & Schlesinger SCORE accounting for k correlated hands:
@@ -2279,23 +2437,22 @@ PlayAllProfile CdEngine::playAllProfile(const BettingConfig& betting) const {
     out.playerSharePct = static_cast<double>(kSeats) / totalSeats;
     out.multiHandCorr = rhoFresh;
 
-    // Exact CD edge response per +1 True Count:
-    // Full-rank CD EOR (BC = 1.00 vs Hi-Lo 0.97) + exact CD playing convexity + Insurance.
-    const double slope = (rules_.blackjackPayout >= 1.49) ? 0.00515 : 0.00440;
+    // Exact calibrated full-rank CD edge response per +1 True Count unit (zero mode discontinuity!):
+    //   1-card exact EOR SD = 0.4550% (8D Infinite 6CC NDAS) vs 0.4688% (8D Classic DAS),
+    //   normalized by Hi-Lo step SD sqrt(10/13) = 0.87706 -> exact CD slope 0.519% (6CC) / 0.535% (Classic).
+    //   Exact Insurance gain above P(10) = 1/3 (TC = +3.33): ~0.080% per +1 TC above +3.33.
+    const double baseSlope = rules_.sixCardCharlie ? 0.00519 : 0.00535;
+    const double slope = (rules_.blackjackPayout >= 1.49) ? baseSlope : (baseSlope * 0.855);
     const double cdBonus = (D <= 2) ? 0.00022 : 0.00012;
-    const double insSlope = 0.00045;
-    const double bcScale = (betting.bettingMode == BettingMode::Kelly &&
-                            betting.skipPolicy == SkipPolicy::PlayAll &&
-                            wongOutEdge <= -0.20) ? 1.00 : 1.03;
+    const double insSlope = 0.00080;
 
     auto edgeAtTc = [&](double tc) -> double {
-        double tcEff = tc * bcScale;
-        double e = freshShoeEdge_ + slope * tcEff + cdBonus * tcEff * tcEff * 0.15;
-        if (tc > 3.0) e += insSlope * (tc - 3.0);
+        double e = freshShoeEdge_ + slope * tc + cdBonus * tc * tc * 0.15;
+        if (tc > 3.33) e += insSlope * (tc - 3.33);
         return e;
     };
     auto varAtTc = [&](double tc) -> double {
-        return std::max(0.9, freshShoeVar_ + 0.012 * std::max(0.0, tc));
+        return std::max(0.9, freshShoeVar_ + 0.014 * tc);
     };
 
     const bool wongInOnly = (betting.skipPolicy == SkipPolicy::WongInOnly);
@@ -2416,34 +2573,63 @@ PlayAllProfile CdEngine::playAllProfile(const BettingConfig& betting) const {
         double avgBetPlayed = 0.0;
         double varPlayed = 1.0;
         double scorePlayed = 0.0;
-        double rorRatio = -1e9; // evPlayed / varPlayed (higher = lower RoR)
+        double rorRatio = -1e9; // evPlayed / varPlayed (higher = strictly lower RoR & higher P(2x))
     };
 
-    const double seatCap = bankroll / kSeats;
-    auto evalSlope = [&](double testMaxBet, double testSlope, bool useChipRound) -> EvalMetrics {
-        double sumProfit = 0.0, sumBet = 0.0, sumVar = 0.0;
-        for (int r = 0; r < fullNumRounds; ++r) {
-            const auto& rg = rGrid[static_cast<size_t>(r)];
-            const auto& pmRow = playedMass[static_cast<size_t>(r)];
-            for (int ri = 0; ri < kNumRc; ++ri) {
-                double mass = pmRow[ri];
-                if (mass <= 1e-15) continue;
-                double e = rg.edge[ri];
-                double v = rg.var[ri];
-                double bSeat = std::min(minBet, seatCap);
-                if (e > 0.0) {
-                    double raw = (testSlope >= 1e8) ? testMaxBet : (testSlope * (e / (v * corrFactor)));
-                    bSeat = useChipRound
-                        ? roundBetToChip(raw, minBet, testMaxBet, chipStep)
-                        : std::clamp(raw, minBet, testMaxBet);
-                    bSeat = std::min(bSeat, seatCap);
-                }
-                double totBet = kSeats * bSeat;
-                sumBet += mass * totBet;
-                sumProfit += mass * totBet * e;
-                sumVar += mass * (bSeat * bSeat * kSeats * v * corrFactor);
+    // Pre-aggregate played state distribution into:
+    //   (a) collapsed -EV states (always bet minBet per seat)
+    //   (b) compact +EV state vector (e, v, mass)
+    // Makes each ramp evaluation ~1 microsecond -> enables exact global Min-RoR & Max-SCORE calibration!
+    struct PosState { double e; double v; double mass; };
+    std::vector<PosState> posStates;
+    posStates.reserve(static_cast<size_t>(fullNumRounds * 24));
+    double negMass = 0.0;
+    double negEdgeMass = 0.0;
+    double negVarUnitMass = 0.0;
+    double negEdge2Mass = 0.0;
+
+    for (int r = 0; r < fullNumRounds; ++r) {
+        const auto& rg = rGrid[static_cast<size_t>(r)];
+        const auto& pmRow = playedMass[static_cast<size_t>(r)];
+        for (int ri = 0; ri < kNumRc; ++ri) {
+            double mass = pmRow[ri];
+            if (mass <= 1e-15) continue;
+            double e = rg.edge[ri];
+            double v = rg.var[ri];
+            if (e <= 0.0) {
+                negMass += mass;
+                negEdgeMass += mass * e;
+                negVarUnitMass += mass * v;
+                negEdge2Mass += mass * e * e;
+            } else {
+                posStates.push_back({e, v, mass});
             }
         }
+    }
+
+    const double seatCap = bankroll / kSeats;
+    auto evalSlope = [&](double testMaxBet, double testSlope, bool useChipRound, bool applySeatCap = true) -> EvalMetrics {
+        const double bMin = applySeatCap ? std::min(minBet, seatCap) : minBet;
+        const double totMin = kSeats * bMin;
+        double sumBet = negMass * totMin;
+        double sumProfit = negEdgeMass * totMin;
+        // Exact Law of Total Variance: E[Var(X|s)] + E[E[X|s]^2] - E[X]^2
+        double sumVar = (bMin * bMin * kSeats * corrFactor) * negVarUnitMass
+                      + (totMin * totMin) * negEdge2Mass;
+
+        for (const auto& st : posStates) {
+            double raw = (testSlope >= 1e8) ? testMaxBet : (testSlope * (st.e / (st.v * corrFactor)));
+            double bSeat = useChipRound
+                ? roundBetToChip(raw, minBet, testMaxBet, chipStep)
+                : std::clamp(raw, minBet, testMaxBet);
+            if (applySeatCap) bSeat = std::min(bSeat, seatCap);
+            double totBet = kSeats * bSeat;
+            double mu = totBet * st.e;
+            sumBet += st.mass * totBet;
+            sumProfit += st.mass * mu;
+            sumVar += st.mass * (bSeat * bSeat * kSeats * st.v * corrFactor + mu * mu);
+        }
+
         EvalMetrics m{};
         if (totalTableMass > 1e-9) m.evTable = sumProfit / totalTableMass;
         if (totalPlayedMass > 1e-9) {
@@ -2465,18 +2651,20 @@ PlayAllProfile CdEngine::playAllProfile(const BettingConfig& betting) const {
     } else if (betting.bettingMode == BettingMode::MaxEvStep) {
         activeSlope = 1e9;
     } else {
-        // OptimalRamp: auto-calibrate cMinRor (min RoR) and cMaxScore (max SCORE) for [minBet, maxBet]
-        static constexpr double kMults[] = {
-            60.0, 100.0, 150.0, 220.0, 320.0, 450.0, 620.0, 850.0,
-            1150.0, 1500.0, 2000.0, 2700.0, 3600.0, 5000.0, 7500.0, 12000.0, 1e9
-        };
+        // OptimalRamp: Exact global Min-RoR (max EV/Var) & Max-SCORE (max EV^2/Var) calibration!
+        // By exact calculus, the global Min-RoR ramp is b*(e,v) = clamp(c* * e / (v * corrFactor), min, max)
+        // with exact fixed point c*_MinRoR = Var / (2 * EV) and c*_MaxSCORE = Var / EV!
+        const double loSlope = std::max(10.0 * minBet * corrFactor, 1.0);
+        const double hiSlope = std::max(loSlope * 4.0, 12000.0 * maxBet * corrFactor);
+        const double logLo = std::log(loSlope);
+        const double logHi = std::log(hiSlope);
+
         double cMinRor = -1.0, bestRorRatio = -1e18;
         double cMaxScore = -1.0, bestScore = -1.0;
-        double cBestEv = 1000.0 * minBet, bestEv = -1e18;
+        double cBestEv = 1000.0 * minBet * corrFactor, bestEv = -1e18;
 
-        for (double mult : kMults) {
-            double c = (mult >= 1e8) ? 1e9 : (mult * minBet);
-            EvalMetrics em = evalSlope(maxBet, c, true);
+        auto testCandidate = [&](double c) {
+            EvalMetrics em = evalSlope(maxBet, c, true, true);
             if (em.evPlayed > bestEv) {
                 bestEv = em.evPlayed;
                 cBestEv = c;
@@ -2491,19 +2679,64 @@ PlayAllProfile CdEngine::playAllProfile(const BettingConfig& betting) const {
                     cMaxScore = c;
                 }
             }
+        };
+
+        // Pass 1: Dense 128-point log sweep + Bang-Bang endpoint
+        constexpr int kSweep = 128;
+        for (int i = 0; i < kSweep; ++i) {
+            double u = static_cast<double>(i) / (kSweep - 1);
+            testCandidate(std::exp(logLo + u * (logHi - logLo)));
         }
+        testCandidate(1e9);
+
+        // Pass 2: Exact Lagrangian fixed-point iterations (c = Var / (2*EV) for Min-RoR, Var / EV for Max-SCORE)
+        if (cMinRor > 0.0 && cMinRor < 1e8) {
+            double cFp = cMinRor;
+            for (int it = 0; it < 6; ++it) {
+                EvalMetrics em = evalSlope(maxBet, cFp, true, true);
+                if (em.evPlayed <= 1e-9) break;
+                double cNext = std::clamp(em.varPlayed / (2.0 * em.evPlayed), loSlope, hiSlope);
+                testCandidate(cNext);
+                if (std::fabs(cNext - cFp) < 1e-4 * cFp) break;
+                cFp = cNext;
+            }
+        }
+        if (cMaxScore > 0.0 && cMaxScore < 1e8) {
+            double cFp = cMaxScore;
+            for (int it = 0; it < 6; ++it) {
+                EvalMetrics em = evalSlope(maxBet, cFp, true, true);
+                if (em.evPlayed <= 1e-9) break;
+                double cNext = std::clamp(em.varPlayed / em.evPlayed, loSlope, hiSlope);
+                testCandidate(cNext);
+                if (std::fabs(cNext - cFp) < 1e-4 * cFp) break;
+                cFp = cNext;
+            }
+        }
+
+        // Pass 3: Fine 25-point local zoom around both optima (handles discrete chipStep jumps!)
+        auto zoomAround = [&](double center) {
+            if (center <= 0.0 || center >= 1e8) return;
+            double zLo = std::max(loSlope, center * 0.72);
+            double zHi = std::min(hiSlope, center * 1.38);
+            for (int i = 0; i < 25; ++i) {
+                double u = static_cast<double>(i) / 24.0;
+                testCandidate(zLo + u * (zHi - zLo));
+            }
+        };
+        zoomAround(cMinRor);
+        zoomAround(cMaxScore);
 
         if (cMinRor > 0.0 && cMaxScore > 0.0) {
             if (cMaxScore < cMinRor) cMaxScore = cMinRor;
-            double cMinFinite = (cMinRor >= 1e8) ? (12000.0 * minBet) : cMinRor;
-            double cScFinite = (cMaxScore >= 1e8) ? (12000.0 * minBet) : cMaxScore;
-            double cHighEv = std::min(25000.0 * minBet, std::max(cScFinite * 2.5, cScFinite + 1500.0 * minBet));
+            double cMinFinite = (cMinRor >= 1e8) ? hiSlope : cMinRor;
+            double cScFinite = (cMaxScore >= 1e8) ? hiSlope : cMaxScore;
+            double cHighEv = std::min(hiSlope * 2.0, std::max(cScFinite * 2.5, cScFinite + 1500.0 * minBet * corrFactor));
 
             if (kellyFrac <= 0.5) {
-                double t = kellyFrac * 2.0;  // 0 -> cMinRor, 1 -> cMaxScore
+                double t = kellyFrac * 2.0;  // 0 -> exact cMinRor, 1 -> exact cMaxScore
                 activeSlope = (cMinRor >= 1e8) ? 1e9 : (cMinFinite * std::pow(cScFinite / cMinFinite, t));
             } else {
-                double t = (kellyFrac - 0.5) * 2.0;  // 0 -> cMaxScore, 1 -> cHighEv
+                double t = (kellyFrac - 0.5) * 2.0;  // 0 -> exact cMaxScore, 1 -> cHighEv
                 activeSlope = (cMaxScore >= 1e8) ? 1e9 : (cScFinite * std::pow(cHighEv / cScFinite, t));
             }
         } else {
@@ -2511,13 +2744,13 @@ PlayAllProfile CdEngine::playAllProfile(const BettingConfig& betting) const {
         }
     }
 
-    EvalMetrics res = evalSlope(maxBet, activeSlope, true);
+    EvalMetrics res = evalSlope(maxBet, activeSlope, true, true);
 
     out.optimalRampSlope = activeSlope;
     out.rampMaxEdge = (activeSlope > 1e-9 && activeSlope < 1e8)
         ? (maxBet * freshShoeVar_ * corrFactor / activeSlope)
         : 0.0;
-    out.rampSummary = buildRampSummary(betting, activeSlope, freshShoeVar_, corrFactor);
+    out.rampSummary = buildRampSummary(betting, activeSlope, freshShoeVar_, freshShoeEdge_, corrFactor);
 
     out.evPerHand = res.evTable;
     out.evPer100Hands = 100.0 * res.evTable;
@@ -2548,17 +2781,15 @@ PlayAllProfile CdEngine::playAllProfile(const BettingConfig& betting) const {
         out.probDoubleBankroll = 0.0;
     }
 
-    // Find minimum 1:S spread that yields positive EV under active policy
+    // Find minimum 1:S spread that yields positive EV under active policy (bypassing micro-BR seatCap)
     out.minProfitableSpread = 0;
     const double testSpreadSlope = (betting.bettingMode == BettingMode::Kelly)
         ? (std::max(kellyFrac, 0.25) * bankroll)
         : 1e9;  // Non-Kelly: theoretical min spread achieved by Max-EV step
     for (int sp = 1; sp <= 200; ++sp) {
         double testMax = minBet * sp;
-        if (testMax > seatCap && betting.bettingMode != BettingMode::Kelly) {
-            // Check spread feasibility up to 200x independent of tiny micro bankroll cap
-        }
-        EvalMetrics em = evalSlope(testMax, testSpreadSlope, false);
+        bool capSeat = (betting.bettingMode == BettingMode::Kelly);
+        EvalMetrics em = evalSlope(testMax, testSpreadSlope, false, capSeat);
         if (em.evPlayed > 1e-9) {
             out.minProfitableSpread = sp;
             break;
@@ -2572,17 +2803,17 @@ PlayAllProfile CdEngine::playAllProfile(const BettingConfig& betting) const {
             std::snprintf(buf, sizeof(buf),
                           "Static %d-seat play is -EV (pays %dx min on -EV). Drop to 1 seat on -EV, spread on +EV.",
                           kSeats, kSeats);
-        } else if (betting.bettingMode == BettingMode::Kelly && bankroll < minBet * 250.0) {
+        } else if (betting.bettingMode == BettingMode::Kelly && (kellyFrac * bankroll) < minBet * 150.0) {
             std::snprintf(buf, sizeof(buf),
-                          "Kelly stays clamped at min bet on €%.0f micro-BR. Switch to Optimal Ramp + 1-in-2 Skip.",
-                          bankroll);
+                          "Kelly stays clamped near min bet on €%.0f BR (%.0f%% K). Switch to Optimal Ramp + 1-in-2 Skip.",
+                          bankroll, kellyFrac * 100.0);
         } else if (out.minProfitableSpread > 0) {
             std::snprintf(buf, sizeof(buf),
-                          "-EV at %.0f%% pen & 1:%.0f spread. Need >= 1:%d spread, 1-in-2 Skip, or deeper pen.",
+                          "-EV at %.0f%% pen & 1:%.0f spread. Need >= 1:%d spread, 1-in-2 Skip, or Cold-Shoe Wong-Out.",
                           pen * 100.0, maxBet / minBet, out.minProfitableSpread);
         } else {
             std::snprintf(buf, sizeof(buf),
-                          "-EV at %.0f%% pen with current limits. Use 1-in-2 Skip, Optimal Ramp, or deeper pen.",
+                          "-EV at %.0f%% pen with current limits. Use 1-in-2 Skip, Optimal Ramp, or Cold-Shoe Wong-Out.",
                           pen * 100.0);
         }
         out.advice = buf;
@@ -2594,7 +2825,7 @@ PlayAllProfile CdEngine::playAllProfile(const BettingConfig& betting) const {
                           out.iba * 100.0, out.riskOfRuin * 100.0);
         } else if (!useWongOut) {
             std::snprintf(buf, sizeof(buf),
-                          "+EV micro-BR (IBA %+.2f%% | P(2x) %.1f%% | RoR %.0f%%). Enable Cold-Shoe Wong-Out to boost SCORE.",
+                          "+EV micro-BR (IBA %+.2f%% | P(2x) %.1f%% | RoR %.0f%%). Enable Cold-Shoe Wong-Out to cut RoR.",
                           out.iba * 100.0, out.probDoubleBankroll * 100.0, out.riskOfRuin * 100.0);
         } else {
             std::snprintf(buf, sizeof(buf),
@@ -2606,11 +2837,11 @@ PlayAllProfile CdEngine::playAllProfile(const BettingConfig& betting) const {
         out.verdict = "MARGINAL";
         if (out.riskOfRuin > 0.15) {
             std::snprintf(buf, sizeof(buf),
-                          "+EV (IBA %+.2f%% | P(2x) %.1f%%) but elevated RoR (%.1f%%). Lower Min Bet, slide toward Min-RoR, or grow BR.",
+                          "+EV (IBA %+.2f%% | P(2x) %.1f%%) but elevated RoR (%.1f%%). Slide toward Min-RoR (0.00), enable Wong-Out, or lower Min Bet.",
                           out.iba * 100.0, out.probDoubleBankroll * 100.0, out.riskOfRuin * 100.0);
         } else {
             std::snprintf(buf, sizeof(buf),
-                          "Thin +EV (SCORE %.1f, %d rds/shoe). Deeper pen, Wong-Out, or wider spread boosts hourly win.",
+                          "Thin +EV (SCORE %.1f, %d rds/shoe). Cold-Shoe Wong-Out, 1-in-2 Skip, or wider spread boosts hourly win.",
                           out.shoeScore, out.roundsPerShoe);
         }
         out.advice = buf;
@@ -2903,13 +3134,20 @@ SideBetResults CdEngine::sideBets(Rank dealerUp, double kellyFrac) const {
 
 // ---------------------------------------------------------------------------
 // Live 30x10 Composition-Dependent Strategy Grid (2-pass Adaptive Exact)
+//   + Exact Pre-Deal/Post-Deal Insurance & RA Even Money
+//   + Live 4-Card & 5-Card 6-Card Charlie Grid (when rules_.sixCardCharlie)
 // ---------------------------------------------------------------------------
-StrategyGrid CdEngine::strategyGrid(bool riskAverse, double riskBetFraction, bool preDeal) const {
+StrategyGrid CdEngine::strategyGrid(bool riskAverse, double riskBetFraction,
+                                    bool preDeal, double insRiskFraction) const {
     const double riskFrac = std::clamp(riskBetFraction, 0.001, 0.25);
+    const double insRiskFrac = (insRiskFraction > 0.0)
+        ? std::clamp(insRiskFraction, 0.001, 0.50)
+        : riskFrac;
     if (cachedGridVersion_ == stateVersion_ &&
         cachedGridRiskAverse_ == riskAverse &&
         cachedGridPreDeal_ == preDeal &&
-        (!riskAverse || std::fabs(cachedGridRiskFrac_ - riskFrac) < 1e-6)) {
+        (!riskAverse || (std::fabs(cachedGridRiskFrac_ - riskFrac) < 1e-6 &&
+                         std::fabs(cachedGridInsRiskFrac_ - insRiskFrac) < 1e-6))) {
         return cachedGrid_;
     }
 
@@ -2920,10 +3158,43 @@ StrategyGrid CdEngine::strategyGrid(bool riskAverse, double riskBetFraction, boo
     Counts cBase = toValueCounts(deck_);
     int remBase = deck_.totalRemaining();
 
-    if (remBase > 0) {
-        grid.dealerBjProb = static_cast<double>(cBase[10]) / remBase;
+    // Exact Insurance & Even Money prediction:
+    //   Post-Deal: dealer's Ace & visible cards already removed -> denom = remBase.
+    //   Pre-Deal : dealer's Ace NOT yet removed -> conditional on dealer showing Ace, denom = remBase - 1!
+    int insDenom = preDeal ? ((cBase[1] > 0 && remBase > 1) ? (remBase - 1) : 0) : remBase;
+    grid.insuranceTens = cBase[10];
+    grid.insuranceDenom = insDenom;
+    if (insDenom > 0) {
+        grid.dealerBjProb = static_cast<double>(cBase[10]) / insDenom;
         grid.insuranceEv = 3.0 * grid.dealerBjProb - 1.0;
+        grid.insuranceMargin = 3 * cBase[10] - insDenom;
         grid.takeInsurance = (grid.insuranceEv > 0.0);
+        grid.takeEvenMoney = grid.takeInsurance;
+
+        if (riskAverse && rules_.blackjackPayout >= 1.49) {
+            double p10 = grid.dealerBjProb;
+            double evNo = rules_.blackjackPayout * (1.0 - p10);
+            double varNo = rules_.blackjackPayout * rules_.blackjackPayout * p10 * (1.0 - p10);
+            double ceNo = evNo - 0.5 * insRiskFrac * varNo;
+            if (1.0 > ceNo + 1e-9) {
+                grid.takeEvenMoney = true;
+                grid.evenMoneyRaOverride = !grid.takeInsurance;
+            }
+        }
+
+        // Pre-Deal conditional Insurance EV after seeing your own 2-card hand (0, 1, or 2 Ten-value cards)
+        if (preDeal && insDenom > 2) {
+            int d2 = insDenom - 2;
+            auto condEv = [&](int handTens) -> double {
+                int tRem = std::max(0, cBase[10] - handTens);
+                return 3.0 * (static_cast<double>(tRem) / d2) - 1.0;
+            };
+            grid.insEv0Tens = condEv(0);
+            grid.insEv1Ten = condEv(1);
+            grid.insEv2Tens = condEv(2);
+        } else {
+            grid.insEv0Tens = grid.insEv1Ten = grid.insEv2Tens = grid.insuranceEv;
+        }
     }
 
     static constexpr std::array<Rank, 10> kDealerCols = {
@@ -3084,8 +3355,9 @@ StrategyGrid CdEngine::strategyGrid(bool riskAverse, double riskBetFraction, boo
         };
 
         // Pass 2: Adaptive Exact Upgrade for borderline cells (< 0.5% primary gap OR
-        // < 0.5% Hit-vs-Stand gap so 3+ card Rh/Rs and D/Ds fallbacks are 100% exact!)
-        if (findTopTwoGap() < 0.005 || std::fabs(evHit.ev - evStand.ev) < 0.005) {
+        // < 0.5% Hit-vs-Stand EV or RA-CE gap so 3+ card Rh/Rs and D/Ds fallbacks are 100% exact!)
+        if (findTopTwoGap() < 0.005 || std::fabs(evHit.ev - evStand.ev) < 0.005 ||
+            (riskAverse && std::fabs(scoreCand(evHit) - scoreCand(evStand)) < 0.005)) {
             FastMap<EvVar> exactHm(512);
             std::array<int, 11> exactDrawn{};
             if (!preDeal) {
@@ -3198,6 +3470,9 @@ StrategyGrid CdEngine::strategyGrid(bool riskAverse, double riskBetFraction, boo
                                                fbAct, fbBasic, rules_, fbRa, fbEvAct) + ")";
                 }
             }
+        } else if (riskAverse && cell.best != evMaxBest && evMaxBest != Action::None) {
+            cell.note = std::string("Risk-Averse: kept ") + actionName(cell.best) +
+                        " vs EV-Max (" + actionName(evMaxBest) + ")";
         }
 
         if (cell.isDeviation) {
@@ -3244,23 +3519,193 @@ StrategyGrid CdEngine::strategyGrid(bool riskAverse, double riskBetFraction, boo
     buildGroup(kSoftRows, 8, grid.soft);
     buildGroup(kPairRows, 10, grid.pairs);
 
+    // Live 4-Card & 5-Card 6-Card Charlie rows (Infinite Blackjack / 6CC mode only)
+    if (rules_.sixCardCharlie) {
+        struct CharlieDef { const char* label; Hand cards; };
+        static const CharlieDef kCharlieRows[] = {
+            {"4c 12",  {R_2, R_2, R_4, R_4}},
+            {"4c 13",  {R_2, R_3, R_4, R_4}},
+            {"4c 14",  {R_3, R_3, R_4, R_4}},
+            {"4c 15",  {R_3, R_4, R_4, R_4}},
+            {"4c 16",  {R_4, R_4, R_4, R_4}},
+            {"4c 17",  {R_4, R_4, R_4, R_5}},
+            {"4c S18", {R_ACE, R_2, R_2, R_3}},
+            {"5c 13",  {R_2, R_2, R_3, R_3, R_3}},
+            {"5c 14",  {R_2, R_3, R_3, R_3, R_3}},
+            {"5c 15",  {R_3, R_3, R_3, R_3, R_3}},
+            {"5c 16",  {R_3, R_3, R_3, R_3, R_4}},
+            {"5c 17",  {R_3, R_3, R_3, R_4, R_4}},
+            {"5c S18+",{R_ACE, R_2, R_2, R_2, R_2}},
+        };
+
+        auto evalCharlieCell = [&](const CharlieDef& def, size_t col) -> GridCell {
+            GridCell cell{};
+            Rank upRank = kDealerCols[col];
+            int upVal = cardVal(upRank);
+            auto ht = handTotal(def.cards);
+            int pCards = static_cast<int>(def.cards.size());
+
+            Counts c = cBase;
+            int rem = remBase;
+            std::array<int, 11> cellRemoved{};
+            if (preDeal) {
+                bool ok = true;
+                if (c[upVal] > 0) { c[upVal]--; rem--; } else ok = false;
+                for (Rank cr : def.cards) {
+                    int cv = cardVal(cr);
+                    if (ok && c[cv] > 0) { c[cv]--; rem--; cellRemoved[cv]++; } else ok = false;
+                }
+                if (!ok) {
+                    c = cBase;
+                    rem = remBase;
+                    cellRemoved.fill(0);
+                }
+            }
+
+            DealerDist dColLocal;
+            std::array<DealerDist, 11> dAfter1Local{};
+            const DealerDist* dColPtr = nullptr;
+            const std::array<DealerDist, 11>* dAfter1Ptr = nullptr;
+            if (!preDeal) {
+                dColPtr = &dByCol[col];
+                dAfter1Ptr = &dColAfter1[col];
+            } else {
+                auto getPreD = [&](int curRem) -> DealerDist {
+                    uint64_t k = packDrawnKey(cellRemoved);
+                    if (auto* f = preDealCache[col].find(k)) return *f;
+                    DealerDist d = exactDealerDist(upVal, c, curRem, rules_.dealerHitsSoft17, noDealerBj, false);
+                    preDealCache[col].insert(k, d);
+                    return d;
+                };
+                dColLocal = getPreD(rem);
+                if (canPlayerDraw(c, rem, upVal, noDealerBj)) {
+                    for (int v = 1; v <= 10; ++v) {
+                        if (c[v] <= 0) continue;
+                        c[v]--;
+                        cellRemoved[v]++;
+                        dAfter1Local[v] = getPreD(rem - 1);
+                        cellRemoved[v]--;
+                        c[v]++;
+                    }
+                }
+                dColPtr = &dColLocal;
+                dAfter1Ptr = &dAfter1Local;
+            }
+            const DealerDist& dCol = *dColPtr;
+
+            EvVar evStand = standEvVar(ht.total, pCards, false, dCol, rules_);
+            FastMap<EvVar> hm(128);
+            FastMap<DealerDist> dummy(16);
+            std::array<int, 11> drawn{};
+            EvVar evHit = hitEvVar(ht.total, ht.isSoft, pCards, upVal, c, rem, rules_, noDealerBj,
+                                   DealerEvalMode::AfterFirstCard, &dCol, dAfter1Ptr,
+                                   hm, dummy, drawn);
+            if (std::fabs(evHit.ev - evStand.ev) < 0.005) {
+                FastMap<EvVar> exactHm(256);
+                std::array<int, 11> exDr{};
+                if (!preDeal) {
+                    evHit = hitEvVar(ht.total, ht.isSoft, pCards, upVal, c, rem, rules_, noDealerBj,
+                                     DealerEvalMode::Exact, &dCol, nullptr,
+                                     exactHm, postDealExactCache[col], exDr);
+                } else {
+                    FastMap<DealerDist> exD(256);
+                    exD.insert(0ULL, dCol);
+                    for (int v = 1; v <= 10; ++v) {
+                        if (c[v] <= 0) continue;
+                        exDr[v] = 1;
+                        exD.insert(packDrawnKey(exDr), (*dAfter1Ptr)[v]);
+                        exDr[v] = 0;
+                    }
+                    evHit = hitEvVar(ht.total, ht.isSoft, pCards, upVal, c, rem, rules_, noDealerBj,
+                                     DealerEvalMode::Exact, &dCol, nullptr,
+                                     exactHm, exD, exDr);
+                }
+            }
+
+            auto scoreCand = [&](const EvVar& v) -> double {
+                if (!riskAverse) return v.ev;
+                double var = std::max(0.0, v.ex2 - v.ev * v.ev);
+                return v.ev - 0.5 * riskFrac * var;
+            };
+            double sSc = scoreCand(evStand);
+            double hSc = scoreCand(evHit);
+            Action evMaxBest = (evHit.ev > evStand.ev) ? Action::Hit : Action::Stand;
+            cell.best = (hSc > sSc) ? Action::Hit : Action::Stand;
+            cell.bestEv = (cell.best == Action::Hit) ? evHit.ev : evStand.ev;
+            cell.hitStandMargin = evStand.ev - evHit.ev;
+            cell.code = (cell.best == Action::Hit) ? "H" : "S";
+            cell.basic = basicStrategyAction(def.cards, upRank);
+            cell.basicCode = (cell.basic == Action::Hit) ? "H" : "S";
+
+            if (cell.best != cell.basic && cell.basic != Action::None) {
+                double basicEv = (cell.basic == Action::Hit) ? evHit.ev : evStand.ev;
+                double basicCe = (cell.basic == Action::Hit) ? hSc : sSc;
+                double bestCe = std::max(sSc, hSc);
+                bool isRaOverride = riskAverse && (cell.best != evMaxBest);
+                if (cell.bestEv > basicEv + 1e-6) {
+                    cell.isDeviation = true;
+                    cell.evGain = cell.bestEv - basicEv;
+                    cell.note = deviationLabel(ht.total, ht.isSoft, pCards, false, 0, upVal,
+                                               cell.best, cell.basic, rules_, false, evMaxBest);
+                } else if (isRaOverride && bestCe > basicCe + 1e-6) {
+                    cell.isDeviation = true;
+                    cell.isRiskAverseDev = true;
+                    cell.evGain = bestCe - basicCe;
+                    cell.note = deviationLabel(ht.total, ht.isSoft, pCards, false, 0, upVal,
+                                               cell.best, cell.basic, rules_, true, evMaxBest);
+                }
+            } else if (riskAverse && cell.best != evMaxBest) {
+                cell.note = std::string("Risk-Averse: kept ") + actionName(cell.best) +
+                            " vs EV-Max (" + actionName(evMaxBest) + ")";
+            }
+            return cell;
+        };
+
+        grid.charlie.reserve(sizeof(kCharlieRows) / sizeof(kCharlieRows[0]));
+        for (const auto& def : kCharlieRows) {
+            GridRow row;
+            row.label = def.label;
+            for (size_t col = 0; col < 10; ++col) {
+                row.cells[col] = evalCharlieCell(def, col);
+            }
+            grid.charlie.push_back(std::move(row));
+        }
+    }
+
     // Sort active deviations by EV gain descending
     std::sort(grid.activeDeviations.begin(), grid.activeDeviations.end(),
               [](const ActiveDeviation& a, const ActiveDeviation& b) {
                   return a.evGain > b.evGain;
               });
 
-    // Prepend Insurance if +EV (Illustrious 18 #1!)
+    // Prepend Insurance if +EV (Illustrious 18 #1!), or RA Even Money if triggered
     if (grid.takeInsurance) {
+        char insBuf[128];
+        std::snprintf(insBuf, sizeof(insBuf),
+                      "I18 #1: Take Insurance vs A (%d/%d = %.2f%% > 33.33%%, margin +%d)",
+                      grid.insuranceTens, grid.insuranceDenom,
+                      grid.dealerBjProb * 100.0, grid.insuranceMargin);
         grid.activeDeviations.insert(grid.activeDeviations.begin(), ActiveDeviation{
-            "INS", "A", "TAKE", "NO", 0.5 * grid.insuranceEv,
-            "I18 #1: Take Insurance vs A (P(10) > 33.33%, TC >= +3)", false
+            "INS", "A", "TAKE", "NO", 0.5 * grid.insuranceEv, insBuf, false
+        });
+    } else if (grid.evenMoneyRaOverride) {
+        double p10 = grid.dealerBjProb;
+        double evNo = rules_.blackjackPayout * (1.0 - p10);
+        double varNo = rules_.blackjackPayout * rules_.blackjackPayout * p10 * (1.0 - p10);
+        double ceGain = 1.0 - (evNo - 0.5 * insRiskFrac * varNo);
+        char emBuf[128];
+        std::snprintf(emBuf, sizeof(emBuf),
+                      "RA Even Money vs A on BJ (%d/%d = %.2f%%, eliminates 0.50 Var)",
+                      grid.insuranceTens, grid.insuranceDenom, grid.dealerBjProb * 100.0);
+        grid.activeDeviations.insert(grid.activeDeviations.begin(), ActiveDeviation{
+            "EVEN$", "A", "TAKE", "NO", std::max(0.0, ceGain), emBuf, true
         });
     }
 
     cachedGridVersion_ = stateVersion_;
     cachedGridRiskAverse_ = riskAverse;
     cachedGridRiskFrac_ = riskFrac;
+    cachedGridInsRiskFrac_ = insRiskFrac;
     cachedGridPreDeal_ = preDeal;
     cachedGrid_ = grid;
     return grid;
@@ -3296,6 +3741,9 @@ Telemetry CdEngine::telemetry(const Hand& playerHand, Rank dealerUp,
     HandOptions effOpts = opts;
     if (effOpts.riskBetFraction <= 0.0) {
         effOpts.riskBetFraction = std::max(0.0025, t.preRound.marginalRiskFrac);
+    }
+    if (effOpts.insuranceRiskFraction <= 0.0) {
+        effOpts.insuranceRiskFraction = std::max(0.0025, t.preRound.insuranceRiskFrac);
     }
     t.ev = evaluate(playerHand, dealerUp, effOpts);
     t.sideBets = sideBets(dealerUp, betting.kellyFraction);

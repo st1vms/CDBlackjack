@@ -3,8 +3,9 @@
 //
 // Computes exact Combinatorial Expected Value (EV) and Variance for every legal
 // move (Hit, Stand, Double, Split, Surrender) and Insurance given the exact
-// remaining deck composition, supporting Evolution Infinite Blackjack, Classic
-// Live Blackjack (Evolution/Sisal), Land-Based 6D/8D, and 1D/2D variants.
+// remaining deck composition, focused on maximizing profitability for:
+//   - Evolution Infinite Blackjack (8D, S17, NDAS, 1 Split, 6CC, Peek, 50% pen)
+//   - Classic 8D 50% Pen Blackjack (8D, S17, DAS, 1 Split, Peek, 50% pen)
 //
 // All EVs are expressed in units of the base bet (a 1:1 win = +1.0).
 
@@ -74,38 +75,28 @@ inline int hiLoTag(Rank r) {
 }
 
 // ---------------------------------------------------------------------------
-// Table presets & configurable rules
+// Table presets & configurable rules (8D 50% Pen focus: Infinite & Classic)
 // ---------------------------------------------------------------------------
 enum class TablePreset : int {
-    Infinite = 0,    // Evolution Infinite Blackjack (8D, S17, NDAS, 1 split, 6CC, Peek)
-    Classic = 1,     // Classic Live Blackjack (Evolution/Sisal: 8D, S17, DAS, 1 split, Peek)
-    LandSixDeck = 2, // Land-Based 6D Shoe (6D, S17, DAS, 3 splits, LS, Peek)
-    DoubleDeck = 3   // Double Deck (2D, H17, DAS, 3 splits, Peek)
+    Infinite = 0, // Evolution Infinite Blackjack (8D, S17, NDAS, 1 split, 6CC, Peek, 50% pen)
+    Classic = 1   // Classic 8D Live Blackjack (Evolution/Sisal: 8D, S17, DAS, 1 split, Peek, 50% pen)
 };
 
 inline const char* presetName(TablePreset p) {
     switch (p) {
         case TablePreset::Infinite: return "infinite";
         case TablePreset::Classic: return "classic";
-        case TablePreset::LandSixDeck: return "land6d";
-        case TablePreset::DoubleDeck: return "doubledeck";
         default: return "infinite";
     }
 }
 
-inline double defaultPenetrationForPreset(TablePreset p) {
-    switch (p) {
-        case TablePreset::Infinite: return 0.50;
-        case TablePreset::Classic: return 0.50;
-        case TablePreset::LandSixDeck: return 0.75;
-        case TablePreset::DoubleDeck: return 0.65;
-        default: return 0.50;
-    }
+inline double defaultPenetrationForPreset(TablePreset) {
+    return 0.50;
 }
 
 struct Rules {
     TablePreset preset = TablePreset::Infinite;
-    int decks = 8;                    // 1..8
+    int decks = 8;                    // 1..8 (default 8D)
     bool dealerHitsSoft17 = false;    // H17 = true, S17 = false
     bool doubleAfterSplit = false;    // DAS
     bool europeanNoHoleCard = false;  // false = American Peek, true = ENHC
@@ -143,38 +134,6 @@ struct Rules {
         r.blackjackPayout = 1.5;
         r.sixCardCharlie = false;
         r.maxSplits = maxSplits;
-        r.hitSplitAces = false;
-        r.resplitAces = false;
-        return r;
-    }
-
-    static Rules landSixDeckPreset() {
-        Rules r;
-        r.preset = TablePreset::LandSixDeck;
-        r.decks = 6;
-        r.dealerHitsSoft17 = false;
-        r.doubleAfterSplit = true;
-        r.europeanNoHoleCard = false;
-        r.lateSurrender = true;
-        r.blackjackPayout = 1.5;
-        r.sixCardCharlie = false;
-        r.maxSplits = 3;
-        r.hitSplitAces = false;
-        r.resplitAces = false;
-        return r;
-    }
-
-    static Rules doubleDeckPreset() {
-        Rules r;
-        r.preset = TablePreset::DoubleDeck;
-        r.decks = 2;
-        r.dealerHitsSoft17 = true;
-        r.doubleAfterSplit = true;
-        r.europeanNoHoleCard = false;
-        r.lateSurrender = false;
-        r.blackjackPayout = 1.5;
-        r.sixCardCharlie = false;
-        r.maxSplits = 3;
         r.hitSplitAces = false;
         r.resplitAces = false;
         return r;
@@ -329,7 +288,8 @@ struct HandOptions {
     Rank splitOriginRank = R_NONE;
     int splitsUsed = 0;
     bool riskAverse = false;
-    double riskBetFraction = 0.01;  // actual active bet / bankroll for RA certainty equivalent
+    double riskBetFraction = 0.01;          // actual active bet / bankroll for RA certainty equivalent
+    double insuranceRiskFraction = -1.0;    // optional exact multi-seat RA Insurance exposure (k * perSeat / B); <0 falls back to riskBetFraction
 };
 
 // ---------------------------------------------------------------------------
@@ -423,6 +383,7 @@ struct PreRoundMetrics {
     double recommendedUnits = 1.0;   // recommendedBetPerSeat / minBet
     double betFraction = 0.0;        // recommendedTotalBet / bankroll
     double marginalRiskFrac = 0.0;   // Marginal RA exposure per hand: (perSeat / B) * (1 + (k-1)*rho)
+    double insuranceRiskFrac = 0.0;  // Exact multi-seat RA Insurance exposure: k * (perSeat / B) (rho_ins = 1.0)
     double spread = 20.0;            // maxBet / minBet
     double n0 = 0.0;                 // Instantaneous N0 (rounds) = Var(round) / EV(round)^2
     double score = 0.0;              // Instantaneous Schlesinger SCORE = 1,000,000 / N0
@@ -503,14 +464,23 @@ struct ActiveDeviation {
 };
 
 struct StrategyGrid {
-    std::vector<GridRow> hard;   // <=7, 8..17, 18+
-    std::vector<GridRow> soft;   // A,2 .. A,9
-    std::vector<GridRow> pairs;  // 2,2 .. A,A
+    std::vector<GridRow> hard;     // <=7, 8..17, 18+
+    std::vector<GridRow> soft;     // A,2 .. A,9
+    std::vector<GridRow> pairs;    // 2,2 .. A,A
+    std::vector<GridRow> charlie;  // Live 6-Card Charlie multi-card rows (4c & 5c, Infinite/6CC only)
     std::vector<ActiveDeviation> activeDeviations;
-    double insuranceEv = 0.0;    // live EV of Insurance vs Ace
-    double dealerBjProb = 0.0;   // live P(10) in remaining shoe
+    double insuranceEv = 0.0;      // live EV per unit of Insurance vs Ace
+    double dealerBjProb = 0.0;     // exact P(hole == 10 | dealer up == A)
+    int insuranceTens = 0;         // remaining 10-value cards
+    int insuranceDenom = 0;        // exact unseen cards denominator (rem-1 in Pre-Deal, rem in Post-Deal)
+    int insuranceMargin = 0;       // exact 3*tens - denom (>0 strictly +EV)
     bool takeInsurance = false;
-    bool preDealMode = false;    // false = Post-Deal (Streamed), true = Pre-Deal (Next Hand)
+    bool takeEvenMoney = false;    // respects RA certainty equivalent for natural BJ vs A
+    bool evenMoneyRaOverride = false;
+    double insEv0Tens = 0.0;       // Pre-Deal conditional Insurance EV if holding 0 Tens
+    double insEv1Ten = 0.0;        // Pre-Deal conditional Insurance EV if holding 1 Ten
+    double insEv2Tens = 0.0;       // Pre-Deal conditional Insurance EV if holding 2 Tens
+    bool preDealMode = false;      // false = Post-Deal (Streamed), true = Pre-Deal (Next Hand)
     int deviationCount = 0;
 };
 
@@ -586,7 +556,7 @@ public:
     // When `preDeal` is false (default, Streamed/Post-Deal), evaluates on `deck_` as-is.
     // When `preDeal` is true (Next-Hand preview), hypothetically removes each cell's hand & up-card.
     StrategyGrid strategyGrid(bool riskAverse = false, double riskBetFraction = 0.01,
-                              bool preDeal = false) const;
+                              bool preDeal = false, double insRiskFraction = -1.0) const;
 
     // Build full telemetry snapshot.
     Telemetry telemetry(const Hand& playerHand, Rank dealerUp,
@@ -617,6 +587,7 @@ private:
         std::array<std::array<Action, 10>, 22> hard2{};        // 2-card (D + LS)
         std::array<std::array<Action, 10>, 22> hardNoSurr{};   // 2-card no LS (D only)
         std::array<std::array<Action, 10>, 22> hardNoDbl{};    // 3+ cards / NDAS post-split
+        std::array<std::array<Action, 10>, 22> hard3c{};       // 3-card (for 6CC)
         std::array<std::array<Action, 10>, 22> hard4c{};       // 4-card (for 6CC)
         std::array<std::array<Action, 10>, 22> hard5c{};       // 5-card (for 6CC)
         std::array<std::array<std::string, 10>, 22> hardCode{};
@@ -625,6 +596,7 @@ private:
         std::array<std::array<Action, 10>, 22> soft2{};        // 2-card (D + LS)
         std::array<std::array<Action, 10>, 22> softNoSurr{};   // 2-card no LS
         std::array<std::array<Action, 10>, 22> softNoDbl{};    // 3+ cards / NDAS post-split
+        std::array<std::array<Action, 10>, 22> soft3c{};       // 3-card (for 6CC)
         std::array<std::array<Action, 10>, 22> soft4c{};       // 4-card (for 6CC)
         std::array<std::array<Action, 10>, 22> soft5c{};       // 5-card (for 6CC)
         std::array<std::array<std::string, 10>, 22> softCode{};
@@ -661,6 +633,7 @@ private:
     mutable uint64_t cachedGridVersion_ = 0;
     mutable bool cachedGridRiskAverse_ = false;
     mutable double cachedGridRiskFrac_ = -1.0;
+    mutable double cachedGridInsRiskFrac_ = -1.0;
     mutable bool cachedGridPreDeal_ = false;
     mutable StrategyGrid cachedGrid_{};
 

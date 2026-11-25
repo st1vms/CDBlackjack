@@ -358,7 +358,8 @@ std::string buildTelemetryJson(const SessionState& st) {
 
     bj::Telemetry t = st.engine.telemetry(hand, st.dealerUp, st.betting, opts);
     double effRiskFrac = std::max(0.0025, t.preRound.marginalRiskFrac);
-    bj::StrategyGrid grid = st.engine.strategyGrid(st.riskAverse, effRiskFrac, st.gridPreDeal);
+    double effInsRiskFrac = std::max(0.0025, t.preRound.insuranceRiskFrac);
+    bj::StrategyGrid grid = st.engine.strategyGrid(st.riskAverse, effRiskFrac, st.gridPreDeal, effInsRiskFrac);
     const bj::Rules& r = st.engine.rules();
     const double bankroll = st.betting.bankroll;
 
@@ -511,6 +512,7 @@ std::string buildTelemetryJson(const SessionState& st) {
     out += ",\"bestKelly\":" + jsonNum(t.sideBets.bestSideBetKelly);
     out += ",\"bestKellyAmount\":" + jsonNum(t.sideBets.bestSideBetKelly * bankroll, 2);
     bool sbOverrideSkip = t.preRound.shouldSkip && t.sideBets.anySideBetProfitable &&
+                          t.sideBets.bestSideBetKelly > 0.0 &&
                           ((t.preRound.edge + t.sideBets.bestSideBetEv) > 0.005);
     out += ",\"anyProfitable\":" + std::string(t.sideBets.anySideBetProfitable ? "true" : "false");
     out += ",\"overrideSkip\":" + std::string(sbOverrideSkip ? "true" : "false");
@@ -564,13 +566,22 @@ std::string buildTelemetryJson(const SessionState& st) {
     out += ",\"grid\":{";
     out += "\"insuranceEv\":" + jsonNum(grid.insuranceEv);
     out += ",\"dealerBjProb\":" + jsonNum(grid.dealerBjProb);
+    out += ",\"insuranceTens\":" + std::to_string(grid.insuranceTens);
+    out += ",\"insuranceDenom\":" + std::to_string(grid.insuranceDenom);
+    out += ",\"insuranceMargin\":" + std::to_string(grid.insuranceMargin);
     out += ",\"takeInsurance\":" + std::string(grid.takeInsurance ? "true" : "false");
+    out += ",\"takeEvenMoney\":" + std::string(grid.takeEvenMoney ? "true" : "false");
+    out += ",\"evenMoneyRaOverride\":" + std::string(grid.evenMoneyRaOverride ? "true" : "false");
+    out += ",\"insEv0Tens\":" + jsonNum(grid.insEv0Tens);
+    out += ",\"insEv1Ten\":" + jsonNum(grid.insEv1Ten);
+    out += ",\"insEv2Tens\":" + jsonNum(grid.insEv2Tens);
     out += ",\"preDeal\":" + std::string(grid.preDealMode ? "true" : "false");
     out += ",\"deviationCount\":" + std::to_string(grid.deviationCount);
     out += ",\"activeDeviations\":" + activeDevsJson(grid.activeDeviations);
     out += ",\"hard\":" + gridRowsJson(grid.hard);
     out += ",\"soft\":" + gridRowsJson(grid.soft);
     out += ",\"pairs\":" + gridRowsJson(grid.pairs);
+    out += ",\"charlie\":" + gridRowsJson(grid.charlie);
     out += "}";
     out += ",\"recentCards\":" + recent;
     out += ",\"dealerDraws\":" + rankListJson(st.dealerDraws, 12);
@@ -695,16 +706,9 @@ int main(int argc, char** argv) {
             } else if (type == "preset") {
                 std::string name;
                 jsonGetString(msg, "name", name);
-                bj::Rules next = state->engine.rules();
-                if (name == "infinite") {
-                    next = bj::Rules::infinitePreset();
-                } else if (name == "classic") {
-                    next = bj::Rules::classicPreset(false, 1);
-                } else if (name == "land6d") {
-                    next = bj::Rules::landSixDeckPreset();
-                } else if (name == "doubledeck") {
-                    next = bj::Rules::doubleDeckPreset();
-                }
+                bj::Rules next = (name == "classic")
+                    ? bj::Rules::classicPreset(false, 1)
+                    : bj::Rules::infinitePreset();
                 state->betting.penetration = bj::defaultPenetrationForPreset(next.preset);
                 if (state->engine.setRules(next)) {
                     state->clearRoundHands(false);
@@ -732,8 +736,6 @@ int main(int argc, char** argv) {
                 std::string preset;
                 if (jsonGetString(msg, "preset", preset)) {
                     if (preset == "classic") rules.preset = bj::TablePreset::Classic;
-                    else if (preset == "land6d") rules.preset = bj::TablePreset::LandSixDeck;
-                    else if (preset == "doubledeck") rules.preset = bj::TablePreset::DoubleDeck;
                     else rules.preset = bj::TablePreset::Infinite;
                 }
                 int decks = rules.decks;

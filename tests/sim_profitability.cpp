@@ -437,7 +437,10 @@ void verifySplitVarianceAndEv() {
 
     runSplitCheck("8D Inf A,A vs 6 (1sp Peek)",   Rules::infinitePreset(),      R_ACE, R_6,  800000);
     runSplitCheck("8D Cls 8,8 vs 6 (1sp DAS)",    Rules::classicPreset(false,1),R_8,   R_6,  800000);
-    runSplitCheck("6D Lnd 8,8 vs 6 (3sp DAS)",    Rules::landSixDeckPreset(),   R_8,   R_6,  800000);
+    {
+        Rules r3sp = Rules::classicPreset(false, 3);
+        runSplitCheck("8D Cls 8,8 vs 6 (3sp DAS)", r3sp,                        R_8,   R_6,  800000);
+    }
     runSplitCheck("8D Cls 10,10 vs 6 (1sp DAS)",  Rules::classicPreset(false,1),R_10,  R_6,  800000);
     runSplitCheck("8D ENHC A,A vs 10 (3sp ENHC)", Rules::classicPreset(true, 3),R_ACE, R_10, 800000);
 }
@@ -523,7 +526,9 @@ void verifyBustItMonteCarlo() {
 void verifyFullEngineAndPairedCdGain() {
     std::cout << "\n=== [3] Direct Full-Engine Calibration & Paired CD vs Basic Gain ===\n" << std::flush;
 
-    const Rules r2d = Rules::doubleDeckPreset();
+    Rules r2d = Rules::classicPreset(false, 3);
+    r2d.decks = 2;
+    r2d.dealerHitsSoft17 = true;
     const double pen = 0.65;
     const int nThreads = numWorkers();
     const int shoesPerThread = 25;
@@ -699,9 +704,10 @@ void verifyEmpiricalCrossovers() {
         {"Fab4 #4 15 vs A (Surr S17)",     {R_10, R_5},  R_ACE, Action::Surrender, true,   2.0, 1.5},
     };
 
-    Rules rNoLs = Rules::landSixDeckPreset();
+    Rules rNoLs = Rules::classicPreset(false, 1);
+    rNoLs.decks = 6;
     rNoLs.lateSurrender = false;
-    Rules rLs = Rules::landSixDeckPreset();
+    Rules rLs = rNoLs;
     rLs.lateSurrender = true;
 
     const int kMinTc = -7, kMaxTc = 8, kBins = kMaxTc - kMinTc + 1;
@@ -960,19 +966,9 @@ void verifyPlayAllProfitability() {
         bool expectProfitable;
     };
 
-    Rules r1d = Rules::classicPreset(false, 3);
-    r1d.decks = 1;
-    r1d.doubleAfterSplit = false;
-
-    Rules rLand8d = Rules::classicPreset(false, 3);
-    rLand8d.lateSurrender = true;
-
     std::vector<Scenario> scenarios = {
-        {"Land 6D 75% Pen (1:16, B=5k)",    Rules::landSixDeckPreset(),      {5000.0, 0.50, 5.0,  80.0, 0.75},  7000, true},
-        {"Land 8D 75% Pen (1:20, B=5k)",    rLand8d,                         {5000.0, 0.50, 5.0, 100.0, 0.75},  5600, true},
-        {"Double Deck 2D 65% (1:10, B=3k)", Rules::doubleDeckPreset(),       {3000.0, 0.50, 5.0,  50.0, 0.65}, 14000, true},
-        {"Single Deck 1D 65% (1:6, B=2k)",  r1d,                             {2000.0, 0.50, 5.0,  30.0, 0.65}, 22000, true},
         {"Evo Inf 8D 50% (1:1 Flat, B=5k)", Rules::infinitePreset(),         {5000.0, 0.50, 5.0,   5.0, 0.50},  5600, false},
+        {"Evo Cls 8D 50% (1:1 Flat, B=5k)", Rules::classicPreset(false, 1),  {5000.0, 0.50, 5.0,   5.0, 0.50},  5600, false},
         {"Evo Inf 8D 50% (1:100, B=25k)",   Rules::infinitePreset(),         {25000.0, 0.50, 1.0, 100.0, 0.50}, 11200, true},
         {"Evo Cls 8D 50% (1:100, B=25k)",   Rules::classicPreset(false, 1),  {25000.0, 0.50, 1.0, 100.0, 0.50}, 11200, true},
     };
@@ -1279,20 +1275,19 @@ void verifyMultiHandCovarianceAndSpreading() {
 
     checkCovCase("8D Classic 2-Seat", Rules::classicPreset(false, 1), 2, 420000);
     checkCovCase("8D Classic 3-Seat", Rules::classicPreset(false, 1), 3, 350000);
-    checkCovCase("6D Land LS 2-Seat", Rules::landSixDeckPreset(),     2, 420000);
 
-    // 6b. Paired Real-Shoe Play-All Test with 3 Other (Blue) Players at Table:
+    // 6b. Paired Real-Shoe Play-All Test with 3 Other (Blue) Players at Table on Classic 8D 50% Pen:
     //     1 Green + 3 Blue vs Dynamic 1->2 Green (exact cov Kelly) + 3 Blue
-    //     on 42,000 identical shuffled 6D 75% pen shoes!
+    //     on 42,000 identical shuffled 8D 50% pen shoes!
     //     Verifies Don Schlesinger's Multi-Hand Theorem: with other players at the table,
     //     spreading to 2 seats on +EV boosts EV/round, EV/shoe, AND SCORE at equal RoR.
     {
-        const Rules rules = Rules::landSixDeckPreset();
-        const double bankroll = 5000.0;
+        const Rules rules = Rules::classicPreset(false, 1);
+        const double bankroll = 20000.0;
         const double kellyF = 0.50;
-        const double minBet = 5.0;
-        const double maxBet = 80.0;
-        const double pen = 0.75;
+        const double minBet = 1.0;
+        const double maxBet = 100.0;
+        const double pen = 0.50;
         const int otherPlayers = 3;
         const int totalShoes = 42000;
 
@@ -1402,10 +1397,10 @@ void verifyMultiHandCovarianceAndSpreading() {
         double shoeBoostPct = (rbShoe2 / rbShoe1 - 1.0) * 100.0;
 
         std::cout << std::fixed << std::setprecision(2)
-                  << "  6D 75% (1+3 Blue)      : Rds=" << tot.rounds1
+                  << "  8D 50% (1+3 Blue)      : Rds=" << tot.rounds1
                   << " | Real/100=+" << ev1 * 100.0 << " (RB=+" << rbEv1 * 100.0 << ")"
                   << " | EV/Shoe=+" << rbShoe1 << " | SCORE=" << rbScore1 << " | RoR=" << ror1 * 100.0 << "%\n"
-                  << "  6D 75% (1->2 + 3 Blue) : Rds=" << tot.rounds2
+                  << "  8D 50% (1->2 + 3 Blue) : Rds=" << tot.rounds2
                   << " | Real/100=+" << ev2 * 100.0 << " (RB=+" << rbEv2 * 100.0 << ")"
                   << " | EV/Shoe=+" << rbShoe2 << " | SCORE=" << rbScore2 << " | RoR=" << ror2 * 100.0 << "%"
                   << " | Boost: +" << rdBoostPct << "%/rd, +" << shoeBoostPct << "%/shoe\n" << std::flush;
@@ -1434,17 +1429,26 @@ void verifyMicroBankrollOneInTwo() {
 
     BettingConfig cfg12{100.0, 0.25, 1.0, 5.0, 0.50, 1, 0,
                         BettingMode::OptimalRamp, SkipPolicy::OneInTwo, 1.0, -1.0, 0};
-    BettingConfig cfgWo{100.0, 0.25, 1.0, 5.0, 0.50, 1, 0,
-                        BettingMode::OptimalRamp, SkipPolicy::OneInTwo, 1.0, -0.008, 0};
+    BettingConfig cfgWoMinRor{100.0, 0.00, 1.0, 5.0, 0.50, 1, 0,
+                              BettingMode::OptimalRamp, SkipPolicy::OneInTwo, 1.0, -0.008, 0};
+    BettingConfig cfgWoBal{100.0, 0.25, 1.0, 5.0, 0.50, 1, 0,
+                           BettingMode::OptimalRamp, SkipPolicy::OneInTwo, 1.0, -0.008, 0};
+    BettingConfig cfgWoStep{100.0, 0.50, 1.0, 5.0, 0.50, 1, 0,
+                            BettingMode::MaxEvStep, SkipPolicy::OneInTwo, 1.0, -0.008, 0};
 
     std::vector<MicroCase> cases = {
-        {"Inf 8D 50% 1-5€ 1-in-2 (Stay)",       Rules::infinitePreset(),      cfg12, 28000},
-        {"Inf 8D 50% 1-5€ 1-in-2 + WO(-0.8%)",  Rules::infinitePreset(),      cfgWo, 19600},
-        {"Cls 8D 50% 1-5€ 1-in-2 + WO(-0.8%)",  Rules::classicPreset(false,1),cfgWo, 19600},
+        {"Inf 8D 50% 1-5€ 1-in-2 (Stay)",          Rules::infinitePreset(),      cfg12,       28000},
+        {"Inf 8D 50% 1-5€ 1-in-2 WO Min-RoR",      Rules::infinitePreset(),      cfgWoMinRor, 33600},
+        {"Inf 8D 50% 1-5€ 1-in-2 WO Balanced",     Rules::infinitePreset(),      cfgWoBal,    22400},
+        {"Inf 8D 50% 1-5€ 1-in-2 WO Step",         Rules::infinitePreset(),      cfgWoStep,   22400},
+        {"Cls 8D 50% 1-5€ 1-in-2 WO Min-RoR",      Rules::classicPreset(false,1),cfgWoMinRor, 33600},
+        {"Cls 8D 50% 1-5€ 1-in-2 WO Balanced",     Rules::classicPreset(false,1),cfgWoBal,    22400},
     };
 
+    double infMinRorReal = 1.0, infStepReal = 1.0;
     const int nThreads = numWorkers();
-    for (const auto& mc : cases) {
+    for (size_t ci = 0; ci < cases.size(); ++ci) {
+        const auto& mc = cases[ci];
         CdEngine refEng(mc.rules);
         auto basePm = refEng.preRoundMetrics(mc.cfg);
         auto est = refEng.playAllProfile(mc.cfg);
@@ -1528,11 +1532,16 @@ void verifyMicroBankrollOneInTwo() {
 
         double np = static_cast<double>(tot.play);
         double realEvP = tot.realP / np;
-        double realSeP = std::sqrt((tot.realP2 / np - realEvP * realEvP) / np);
+        double realVarP = std::max(1e-6, tot.realP2 / np - realEvP * realEvP);
+        double realSeP = std::sqrt(realVarP / np);
         double rbEvP = tot.rbP / np;
         double rbSeP = std::sqrt((tot.rbP2 / np - rbEvP * rbEvP) / np);
         double zRb = rbEvP / rbSeP;
         double rbIba = tot.rbP / tot.wager;
+        double simRor = (rbEvP > 0.0) ? std::exp(-2.0 * rbEvP * mc.cfg.bankroll / realVarP) : 1.0;
+
+        if (ci == 1) infMinRorReal = simRor;
+        if (ci == 3) infStepReal = simRor;
 
         std::cout << std::fixed << std::setprecision(2)
                   << "  " << std::setw(35) << std::left << mc.name
@@ -1542,7 +1551,7 @@ void verifyMicroBankrollOneInTwo() {
                   << " (Z=" << std::showpos << zRb << std::noshowpos << ")"
                   << " | IBA=" << std::showpos << rbIba * 100.0 << "%" << std::noshowpos
                   << " | Est=" << std::showpos << est.evPer100Played << std::noshowpos
-                  << " (P2x=" << est.probDoubleBankroll * 100.0 << "%)\n" << std::flush;
+                  << " | RoR=" << simRor * 100.0 << "% (Est " << est.riskOfRuin * 100.0 << "%)\n" << std::flush;
 
         check(std::fabs(realEvP - rbEvP) < 3.5 * realSeP,
               std::string(mc.name) + " Realized MC matches Exact Rao-Blackwellized EV");
@@ -1551,6 +1560,8 @@ void verifyMicroBankrollOneInTwo() {
         check(est.profitable,
               std::string(mc.name) + " playAllProfile accurately confirms +EV");
     }
+    check(infMinRorReal < infStepReal,
+          "OptimalRamp Min-RoR achieves strictly lower real-shoe RoR than Max-EV Step on Infinite 8D 50%");
 }
 
 }  // namespace

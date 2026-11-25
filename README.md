@@ -1,12 +1,13 @@
 # Blackjack CD Advantage Engine
 
 A real-time, **Composition-Dependent (CD)** blackjack strategy engine and web
-dashboard supporting **Evolution Infinite Blackjack**, **Classic Live Blackjack
-(Evolution / Sisal)**, **Land-Based 6D/8D Shoes**, and **Single/Double Deck**
-games. Type or click cards as they are dealt at the table and the engine
-computes exact combinatorial EVs & variances, optimal play & live deviations,
-Insurance/Even Money, pre-round shoe edge, Play-All Kelly bet sizing &
-profitability analysis, and side-bet `+EV` moments.
+dashboard focused on maximizing profitability for **Evolution Infinite Blackjack
+(8D, 50% pen)** and **Classic 8D Live Blackjack (Evolution / Sisal, 50% pen)**.
+Type or click cards as they are dealt at the table and the engine computes exact
+combinatorial EVs & variances, complete live deviations (including live 4-card &
+5-card 6-Card Charlie plays), exact Insurance/Even Money predictions, pre-round
+shoe edge, exact Min-RoR / Max-SCORE Optimal Ramp & Kelly bet sizing, anti-kick
+skip tracking, and side-bet `+EV` moments.
 
 Built in C++17 with a header-only HTTP/WebSocket server (`cpp-httplib`) and a
 vanilla-JS frontend — no external runtime dependencies.
@@ -24,35 +25,36 @@ vanilla-JS frontend — no external runtime dependencies.
   - Exact **Split** rules (`1..3` splits, no 3:2 BJ after split, split Aces
     1-card / Hit / RSA, DAS/NDAS) with **exact shared-dealer split covariance**.
   - **Six-Card Charlie** support (auto-wins 1:1 on 6+ cards ≤ 21, including
-    exact 6CC multi-card Basic Strategy).
-  - **Risk-Averse (RA)** certainty-equivalent plays and RA Insurance/Even Money
-    using your actual active Play-All bet fraction of bankroll.
-- **Four Table Presets** — switchable before or during a session:
-  - **Infinite (Evo 8D)**: 8D, S17, NDAS, 1 Split, 6-Card Charlie, Peek, 50% pen (Any Pair + Bust It w/ BJ push + Hot 3 + 21+3).
-  - **Classic (Evo/Sisal 8D)**: 8D, S17, DAS, 1 Split, Peek, 50% pen (Perfect Pairs + 21+3).
-  - **Land 6D (75% Pen)**: 6D, S17, DAS, 3 Splits, Late Surrender, Peek, 75% pen.
-  - **Double Deck (2D)**: 2D, H17, DAS, 3 Splits, Peek, 65% pen.
-- **Play-All Kelly, Non-Kelly Optimal Ramp & Anti-Kick (`1-in-2`) Micro-Bankroll Mode**:
-  - Supports **Kelly (Bankroll-Scaled)**, **Optimal Ramp (Non-Kelly)** (Markov shoe solver that auto-calibrates the exact Min-RoR / Max-SCORE ramp across `[Min Bet, Max Bet]` with optional chip rounding), and **Max-EV Step (Bang-Bang)** sizing.
-  - Supports **Table Presence / Anti-Kick Policies** (`Play-All`, `1-in-2 Anti-Kick`, `1-in-3`, `Wong-In Only`) with a live `Played (Z)` / `Skipped (X)` tracker (`SKIP HAND` vs `MIN BET (MUST PLAY)`), optional **Cold-Shoe Wong-Out** (`Leave ≤ -0.6% / -0.8% / -1.0%`), **Side-Bet Skip Overrides** (e.g., `+EV` *Bust It* on Infinite 8D), and exact Gambler's Ruin `P(2x)` micro-bankroll telemetry.
-  - **7-Seat Table Position Bar (`7 ← 1`)** in Classic / Land 6D / Double Deck
-    presets (left-click = Your Seat green, right-click = Other Player blue, click
+    exact composition-aware 3-, 4-, and 5-card 6CC Basic Strategy and a live
+    4c/5c Charlie grid in Stream + Grid mode).
+  - **Exact Composition-Dependent Insurance & Even Money** (`tens / rem` in
+    Post-Deal, `tens / (rem - 1)` in Pre-Deal, exact `3×10s − N` margin,
+    Pre-Deal 0/1/2-Ten conditional EVs, and exact multi-seat Risk-Averse
+    Insurance/Even Money).
+- **Two Focused 8D 50% Penetration Table Modes** — switchable before or during a session:
+  - **Infinite (Evo 8D 50%)**: 8D, S17, NDAS, 1 Split, 6-Card Charlie, Peek, 50% pen (Any Pair + Bust It w/ BJ push + Hot 3 + 21+3).
+  - **Classic (8D 50%)**: 8D, S17, DAS, 1 Split, Peek, 50% pen (Perfect Pairs + 21+3, 7-seat multi-hand covariance bar).
+- **Exact Min-RoR / Max-SCORE Optimal Ramp, Kelly & Anti-Kick (`1-in-2`) Profitability Engine**:
+  - Supports **Optimal Ramp (Non-Kelly)** (calibrated Markov shoe solver using dense log sweep + exact Lagrangian fixed point `c*_MinRoR = Var / (2·EV)` and `c*_MaxSCORE = Var / EV` + local discrete chip refinement to strictly minimize RoR across `[Min Bet, Max Bet]`), **Kelly (Bankroll-Scaled)**, and **Max-EV Step (Bang-Bang)** sizing.
+  - Supports **Table Presence / Anti-Kick Policies** (`Play-All`, `1-in-2 Anti-Kick`, `1-in-3`, `Wong-In Only`) with a live `Played (Z)` / `Skipped (X)` tracker (`SKIP HAND` vs `MIN BET (MUST PLAY)`), optional **Cold-Shoe Wong-Out** (`Leave ≤ -0.6% / -0.8% / -1.0%`), **Side-Bet Skip Overrides** (e.g., `+EV` *Bust It* on Infinite 8D), and exact Gambler's Ruin `P(2x)` telemetry.
+  - **7-Seat Table Position Bar (`7 ← 1`)** in Classic 8D 50% mode
+    (left-click = Your Seat green, right-click = Other Player blue, click
     again = neutral) drives exact **Multi-Hand Covariance Kelly** (`Cov ≈ 0.49`,
     `ρ ≈ 0.37` — the exact 73% rule, `+46% EV/rd` on 2 seats / `+72% EV/rd` on
     3 seats at equal RoR) and **Schlesinger table-crowding analysis**
     (`cards/round`, `rounds/shoe`, `EV/shoe`, and optimal seat-spreading hints).
 - **Complete Deviation Detection & Hit-Bust Zone Verification**:
   - Computes exact rule-aware fresh-shoe Total-Dependent Basic Strategy for any
-    rule combination (`1–8D`, `S17/H17`, `DAS/NDAS`, `Peek/ENHC`, `LS`, `6CC`,
-    `6:5/3:2`) so live deviations have zero false positives.
+    rule combination so live deviations have zero false positives.
   - Highlights **Illustrious 18 (#1–#18)**, **Fab 4 (#1–#4)**, full **Hit-Bust
-    (`12–16` vs `2–A`)**, expanded Hard, Soft, Pair, Surrender, ENHC, 6-Card
-    Charlie, 3+ card fallback (`Rh → Rs`), and Risk-Averse deviations in both the
-    **Live Active Deviations** bar and the 30×10 **Live CD Strategy Grid**
+    (`12–16` vs `2–A`)**, expanded Hard, Soft, Pair (with exact pair-specific
+    labels), Surrender, ENHC, 6-Card Charlie (3c/4c/5c), 3+ card fallback
+    (`Rh → Rs` / `D ↔ Ds`), and Risk-Averse deviations in both the
+    **Live Active Deviations** bar and the **Live CD Strategy Grid**
     (`Post-Deal` / `Pre-Deal` modes, with exact `Δ(S−H)` margin tooltips).
 - **Side Bets `+EV` Detector** (fast rank-only input with exact Bayesian suit probabilities):
   - **Infinite Mode**: Any Pair (`25:1 / 8:1`, 95.90% RTP), Bust It (`1:1..250:1` with exact Player-BJ Push rule, 94.12% RTP), Hot 3 (`100/20/4/2/1`, 94.60% RTP), 21+3 (`100/40/30/10/5`, 96.30% RTP).
-  - **Classic / Land / 2D Modes**: Perfect Pairs (`25/12/6`, 95.90% RTP), 21+3 (96.30% RTP).
+  - **Classic 8D Mode**: Perfect Pairs (`25/12/6`, 95.90% RTP), 21+3 (96.30% RTP).
 
 ---
 

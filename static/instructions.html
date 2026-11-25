@@ -13,7 +13,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Instructions — Blackjack CD Advantage Engine</title>
-    <link rel="stylesheet" href="style.css?v=10">
+    <link rel="stylesheet" href="style.css?v=11">
 </head>
 <body>
     <div class="app docs-app">
@@ -39,50 +39,38 @@
 
         <!-- 1. Table Modes -->
         <section class="panel docs-section" id="modes">
-            <h2>1. Table Presets &amp; Rule Configuration</h2>
+            <h2>1. Table Modes &amp; Rule Configuration (8D 50% Pen Focus)</h2>
             <p class="docs-lead">
-                Before starting a shoe, pick the table preset in the top bar matching your casino table (each preset sets matching rules and default cut-card penetration):
+                The engine is purpose-built to maximize profitability on the two standard 8-deck, 50%-penetration live blackjack tables:
             </p>
             <div class="docs-grid-2">
                 <div class="docs-card">
-                    <h3>Infinite (Evo 8D)</h3>
+                    <h3>Infinite (Evo 8D 50%)</h3>
                     <ul>
                         <li><strong>Default rules:</strong> 8 decks, <code>S17</code>, No Double After Split (<code>NDAS</code>), 1 Split, <strong>6-Card Charlie</strong> (6+ cards ≤ 21 auto-win <code>1:1</code>), American Peek, <code>3:2</code> BJ, <code>50%</code> penetration.</li>
+                        <li><strong>Live 6-Card Charlie Grid:</strong> Automatically displays live CD <code>4-card</code> and <code>5-card</code> Charlie plays &amp; deviations directly inside the Strategy Grid.</li>
                         <li><strong>Active Side Bets:</strong> <em>Any Pair</em> (25:1 / 8:1), <em>Bust It</em> (1:1..250:1 w/ BJ push), <em>Hot 3</em> (100/20/4/2/1), and <em>21+3</em>.</li>
                     </ul>
                 </div>
                 <div class="docs-card">
-                    <h3>Classic (Evo / Sisal 8D)</h3>
+                    <h3>Classic (8D 50%)</h3>
                     <ul>
                         <li><strong>Default rules:</strong> 8 decks, <code>S17</code>, Double After Split (<code>DAS</code>), 1 Split, American Peek, <code>3:2</code> BJ, no 6-Card Charlie, <code>50%</code> penetration.</li>
+                        <li><strong>7-Seat Table Bar:</strong> Supports multi-seat correlated Kelly / Optimal Ramp sizing and Schlesinger seat-spreading advice.</li>
                         <li><strong>Active Side Bets:</strong> <em>Perfect Pairs</em> (25/12/6) and <em>21+3</em> (100/40/30/10/5).</li>
-                    </ul>
-                </div>
-                <div class="docs-card">
-                    <h3>Land 6D (75% Pen)</h3>
-                    <ul>
-                        <li><strong>Default rules:</strong> 6 decks, <code>S17</code>, <code>DAS</code>, 3 Splits (4 hands), <strong>Late Surrender</strong>, American Peek, <code>3:2</code> BJ, <code>75%</code> penetration.</li>
-                        <li><strong>Active Side Bets:</strong> <em>Perfect Pairs</em> and <em>21+3</em>.</li>
-                    </ul>
-                </div>
-                <div class="docs-card">
-                    <h3>Double Deck (2D)</h3>
-                    <ul>
-                        <li><strong>Default rules:</strong> 2 decks, <code>H17</code>, <code>DAS</code>, 3 Splits, American Peek, <code>3:2</code> BJ, <code>65%</code> penetration.</li>
-                        <li><strong>Active Side Bets:</strong> <em>Perfect Pairs</em> and <em>21+3</em>.</li>
                     </ul>
                 </div>
             </div>
             <p class="docs-note">
-                <strong>Customizing individual rules:</strong> Use <strong>Game Rules &amp; Configuration</strong> at the bottom right to override <code>Decks</code> (1–8), <code>Soft 17</code> (S17/H17), <code>DAS/NDAS</code>, <code>American Peek / ENHC</code>, <code>Max Splits</code> (1–3), <code>Split Aces Rule</code> (1-card / Hit / RSA / Both), <code>Late Surrender</code>, <code>6-Card Charlie</code>, and <code>Blackjack Payout</code> (3:2 / 6:5). The engine automatically recomputes the exact fresh-shoe Total-Dependent Basic Strategy for any custom rule combination.
+                <strong>Customizing individual rules:</strong> Use <strong>Game Rules &amp; Configuration</strong> at the bottom right to adjust table-specific variations (<code>S17/H17</code>, <code>DAS/NDAS</code>, <code>American Peek / ENHC</code>, <code>Max Splits</code>, <code>Split Aces</code>, <code>Late Surrender</code>, <code>6-Card Charlie</code>, <code>3:2 / 6:5</code>) and use <strong>Cut-Card Penetration (8D)</strong> (<code>45%–60%</code>, default <code>50%</code>) if the dealer cuts slightly shallow or deep. The engine recomputes exact fresh-shoe Total-Dependent Basic Strategy (including 3-, 4-, and 5-card 6-Card Charlie tables) automatically.
             </p>
         </section>
 
         <!-- 2. 7-Seat Position & Multi-Hand Kelly -->
         <section class="panel docs-section" id="seats">
-            <h2>2. 7-Seat Table Position &amp; Multi-Hand Kelly (Seated Tables)</h2>
+            <h2>2. 7-Seat Table Position &amp; Multi-Hand Kelly (Classic 8D 50%)</h2>
             <p class="docs-lead">
-                In all seated presets (<strong>Classic</strong>, <strong>Land 6D</strong>, and <strong>Double Deck</strong>), a <strong>Seats (7←1)</strong> bar appears directly below the card pad (hidden in Infinite mode):
+                In <strong>Classic (8D 50%)</strong> mode, a <strong>Seats (7←1)</strong> bar appears directly below the card pad (hidden in Infinite mode):
             </p>
             <ul>
                 <li><strong>Seat Layout (Reverse Order <code>7 → 1</code>):</strong> Button <code>7</code> represents the leftmost seat (3rd base, dealt last) and button <code>1</code> represents the rightmost seat (1st base, dealt first).</li>
@@ -182,9 +170,9 @@
             <ul>
                 <li><strong>Exact CD Optimal Play:</strong> Evaluates the exact combinatorial EV and variance of <code>Hit</code>, <code>Stand</code>, <code>Double</code>, <code>Split</code>, and <code>Surrender</code> using the live remaining shoe, including exact <strong>American Peek Bayesian hole-card conditioning</strong> (when dealer shows <code>A</code>/<code>10</code> and has no BJ) and exact shared-dealer split covariance.</li>
                 <li><strong>Complete Verified Deviations &amp; Hit-Bust Precision:</strong> Compares live CD play against the exact fresh-shoe Total-Dependent Basic Strategy for your active rules, surfacing <em>Illustrious 18</em> (#1–#18), <em>Fab 4</em> (#1–#4), expanded Hard, Hit-Bust (<code>12–16</code> vs <code>2–A</code>), Soft, Pair, Surrender, ENHC, 6-Card Charlie, 3+ card fallback shifts (<code>Rh → Rs</code>), and Risk-Averse overrides in the live <strong>Active Deviations</strong> bar. Hover any grid cell to inspect its exact <code>Δ(S−H)</code> Stand-vs-Hit EV margin.</li>
-                <li><strong>Insurance / Even Money:</strong> Shown whenever the dealer up-card is an <code>A</code>; pure +EV when remaining 10-value density exceeds <code>33.33%</code> (and Risk-Averse accounts for Insurance's variance reduction).</li>
-                <li><strong>Betting Modes — Kelly vs Non-Kelly Optimal Ramp &amp; Max-EV Step:</strong>
-                    Choose <code>Kelly (Bankroll)</code> for traditional fractional Kelly sizing, <code>Optimal Ramp (Non-Kelly)</code> for micro-bankroll spread play (auto-calibrates the mathematically optimal edge-proportional slope <code>c*</code> across <code>[Min Bet, Max Bet]</code> via a Markov shoe solver, with the slider sweeping <code>Min-RoR (0.00)</code> → <code>Max-SCORE (0.50)</code> → <code>High-EV (1.00)</code>), or <code>Max-EV Step</code> (Bang-Bang: min bet on forced <code>-EV</code>, max bet on any <code>+EV</code>). Use <code>Chip Rounding</code> (<code>€0.50 / €1 / €5</code>) for realistic table chips.
+                <li><strong>Insurance / Even Money (Exact Composition-Dependent):</strong> Computes the exact conditional probability <code>P(hole = 10 | dealer up = A)</code> directly from remaining 10-value cards (<code>tens / rem</code> in Post-Deal, <code>tens / (rem - 1)</code> in Pre-Deal so the unremoved dealer Ace is accounted for!), plus the integer margin <code>3×10s − N</code> (<code>&gt; 0</code> is strictly <code>+EV</code>), Pre-Deal conditional EV for holding <code>0 / 1 / 2</code> Tens (hover the Insurance pill), and exact <strong>Risk-Averse Insurance &amp; Even Money</strong> (accounting for multi-seat correlation <code>ρ = 1.0</code> on the shared dealer hole card).</li>
+                <li><strong>Betting Modes — Kelly vs Exact Min-RoR / Max-SCORE Optimal Ramp &amp; Max-EV Step:</strong>
+                    Choose <code>Kelly (Bankroll)</code> for traditional fractional Kelly sizing, <code>Optimal Ramp (Non-Kelly)</code> for 8D 50% spread play (calibrates the globally optimal edge-proportional slope <code>c*</code> across <code>[Min Bet, Max Bet]</code> via dense sweep + exact Lagrangian fixed point <code>c*_MinRoR = Var / (2·EV)</code> and <code>c*_MaxSCORE = Var / EV</code> with discrete chip rounding, sweeping <code>Min-RoR (0.00)</code> → <code>Balanced (0.25)</code> → <code>Max-SCORE (0.50)</code> → <code>High-EV (1.00)</code>), or <code>Max-EV Step</code> (Bang-Bang: min bet on forced <code>-EV</code>, max bet on any <code>+EV</code>). Use <code>Chip Rounding</code> (<code>€0.50 / €1 / €5</code>) for realistic table chips.
                 </li>
                 <li><strong>Anti-Kick Table Presence (<code>1-in-2</code> / <code>1-in-3</code> / <code>Wong-In</code>) &amp; Cold-Shoe Exit:</strong>
                     On online live tables that require playing at least 1 hand every 2 rounds, select <code>1-in-2 Anti-Kick (50%+)</code> (or click the <strong>Micro-BR 1–5€ (1-in-2)</strong> preset). The live <strong>Anti-Kick</strong> bar tracks consecutive skips: press <code>X</code> after skipping a <code>-EV</code> round (flips to <code>MUST PLAY NEXT</code>) and <code>Z</code> (or <code>N</code>/<code>Enter</code>) after playing a round (resets skip token). Enabling <strong>Cold-Shoe Exit</strong> (<code>Leave ≤ -0.8%</code> / <code>-0.6%</code>) signals <code>LEAVE TABLE (-EV)</code> so you can table-hop out of deeply negative 8D shoes.
@@ -201,7 +189,7 @@
                 Side-bet EVs and exact variances are computed pre-round from the current shoe composition (using exact Bayesian suit probabilities for fast rank-only tracking):
             </p>
             <ul>
-                <li><strong>Perfect Pairs (Classic / Land / 2D):</strong> Perfect <code>25:1</code>, Colored <code>12:1</code>, Mixed <code>6:1</code> (fresh 8D RTP: <code>95.90%</code>).</li>
+                <li><strong>Perfect Pairs (Classic 8D 50%):</strong> Perfect <code>25:1</code>, Colored <code>12:1</code>, Mixed <code>6:1</code> (fresh 8D RTP: <code>95.90%</code>).</li>
                 <li><strong>Any Pair (Infinite):</strong> Suited <code>25:1</code>, Unsuited <code>8:1</code> (fresh 8D RTP: <code>95.90%</code>).</li>
                 <li><strong>Bust It (Infinite):</strong> Dealer busts with 3 cards <code>1:1</code>, 4 cards <code>2:1</code>, 5 cards <code>9:1</code>, 6 cards <code>50:1</code>, 7 cards <code>100:1</code>, 8+ cards <code>250:1</code>, plus exact Evolution <strong>Player-Blackjack automatic push</strong> rule (fresh 8D RTP: <code>94.12%</code>). Once the dealer up-card is entered, a live conditional bust probability is also displayed for reference.</li>
                 <li><strong>Hot 3 (Infinite):</strong> <code>7-7-7</code> <code>100:1</code>, 21 suited <code>20:1</code>, 21 unsuited <code>4:1</code>, total 20 <code>2:1</code>, total 19 <code>1:1</code> (fresh 8D RTP: <code>94.60%</code>).</li>

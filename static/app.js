@@ -130,6 +130,8 @@
     const tblHard = $('tblHard');
     const tblSoft = $('tblSoft');
     const tblPairs = $('tblPairs');
+    const charlieGridBlock = $('charlieGridBlock');
+    const tblCharlie = $('tblCharlie');
 
     // --- Canvas chart ---
     const canvas = $('deckChart');
@@ -237,9 +239,15 @@
                 hasSaved = true;
             }
             const savedPen = parseFloat(localStorage.getItem('bj_penetration'));
-            if (isFinite(savedPen) && savedPen >= 0.25 && savedPen <= 0.90) {
+            const validPens = [0.45, 0.50, 0.55, 0.60];
+            if (isFinite(savedPen) && validPens.some(p => Math.abs(p - savedPen) < 0.005)) {
                 penetrationSelect.value = savedPen.toFixed(2);
                 initPayload.penetration = savedPen;
+                hasSaved = true;
+            } else {
+                penetrationSelect.value = '0.50';
+                localStorage.setItem('bj_penetration', '0.50');
+                initPayload.penetration = 0.50;
                 hasSaved = true;
             }
             const savedBm = localStorage.getItem('bj_bettingMode');
@@ -269,6 +277,17 @@
                 kellySlider.value = savedKf;
                 initPayload.fraction = savedKf;
                 hasSaved = true;
+            }
+            const savedRa = localStorage.getItem('bj_riskAverse');
+            if (savedRa === 'true' || savedRa === 'false') {
+                const raBool = (savedRa === 'true');
+                chkRiskAverse.checked = raBool;
+                initPayload.riskAverse = raBool;
+                hasSaved = true;
+            }
+            const savedPreset = localStorage.getItem('bj_preset');
+            if (savedPreset === 'infinite' || savedPreset === 'classic') {
+                send({ type: 'preset', name: savedPreset });
             }
             send({ type: 'grid_mode', preDeal: gridPreDeal });
             send({ type: 'seats', state: seats.join('') });
@@ -511,13 +530,31 @@
         gridPreDeal = !!grid.preDeal;
         renderGridModeBtn();
 
-        const bjPct = (grid.dealerBjProb * 100).toFixed(1);
-        gridInsurance.className = 'grid-ins ' + (grid.takeInsurance ? 'pos' : 'neg');
-        gridInsurance.textContent = grid.takeInsurance
-            ? `INS vs A: TAKE +EV (${fmtPct(grid.insuranceEv, 2)} | BJ ${bjPct}%)`
-            : `INS vs A: NO (${fmtPct(grid.insuranceEv, 2)} | BJ ${bjPct}%)`;
+        const bjPct = (grid.dealerBjProb * 100).toFixed(2);
+        const tens = typeof grid.insuranceTens === 'number' ? grid.insuranceTens : 0;
+        const denom = typeof grid.insuranceDenom === 'number' ? grid.insuranceDenom : 0;
+        const margin = typeof grid.insuranceMargin === 'number' ? grid.insuranceMargin : 0;
+        const ratioTxt = denom > 0 ? `${tens}/${denom} · ${bjPct}%` : `${bjPct}%`;
+        const marginTxt = margin > 0 ? `+${margin}` : String(margin);
 
-        const totalDevs = grid.deviationCount + (grid.takeInsurance ? 1 : 0);
+        if (grid.takeInsurance) {
+            gridInsurance.className = 'grid-ins pos';
+            gridInsurance.textContent = `INS vs A: TAKE +EV (${fmtPct(grid.insuranceEv, 2)} | ${ratioTxt})`;
+        } else if (grid.evenMoneyRaOverride) {
+            gridInsurance.className = 'grid-ins ra-em';
+            gridInsurance.textContent = `INS: NO · EVEN$ [RA] (${fmtPct(grid.insuranceEv, 2)} | ${ratioTxt})`;
+        } else {
+            gridInsurance.className = 'grid-ins neg';
+            gridInsurance.textContent = `INS vs A: NO (${fmtPct(grid.insuranceEv, 2)} | ${ratioTxt})`;
+        }
+
+        const condTip = grid.preDeal
+            ? ` | If your 2c hold 0T: ${fmtPct(grid.insEv0Tens, 2)}, 1T: ${fmtPct(grid.insEv1Ten, 2)}, 2T: ${fmtPct(grid.insEv2Tens, 2)}`
+            : '';
+        gridInsurance.title = `Exact Dealer BJ prob: ${ratioTxt} | 3×10s − N = ${marginTxt} (>0 is +EV)${condTip}`;
+
+        const insDevCount = (grid.takeInsurance || grid.evenMoneyRaOverride) ? 1 : 0;
+        const totalDevs = grid.deviationCount + insDevCount;
         gridDevCount.className = 'grid-dev-count' + (totalDevs > 0 ? ' has-dev' : '');
         gridDevCount.textContent = `CD Deviations: ${totalDevs}`;
 
@@ -525,6 +562,16 @@
         renderGridTable(tblHard, grid.hard);
         renderGridTable(tblSoft, grid.soft);
         renderGridTable(tblPairs, grid.pairs);
+
+        if (charlieGridBlock && tblCharlie) {
+            if (Array.isArray(grid.charlie) && grid.charlie.length > 0) {
+                charlieGridBlock.style.display = 'block';
+                renderGridTable(tblCharlie, grid.charlie);
+            } else {
+                charlieGridBlock.style.display = 'none';
+                tblCharlie.innerHTML = '';
+            }
+        }
     }
 
     // --- Main render ---
@@ -719,7 +766,7 @@
         const ins = t.insurance || {};
         if (ins.available) {
             insuranceBanner.style.display = 'block';
-            const bjPct = (ins.dealerBjProb * 100).toFixed(1);
+            const bjPct = (ins.dealerBjProb * 100).toFixed(2);
             if (ins.evenMoneyAvailable) {
                 insuranceBanner.className = 'alert-banner ' + (ins.takeEvenMoney ? 'pos' : 'neg');
                 const raTag = (ins.takeEvenMoney && !ins.evPositive) ? ' [RA]' : '';
@@ -995,9 +1042,9 @@
     document.querySelectorAll('.preset-btn').forEach(btn => {
         btn.addEventListener('click', () => {
             const p = btn.dataset.preset;
+            localStorage.setItem('bj_preset', p);
+            localStorage.setItem('bj_penetration', '0.50');
             send({ type: 'preset', name: p });
-            const defPen = p === 'land6d' ? 0.75 : (p === 'doubledeck' ? 0.65 : 0.50);
-            localStorage.setItem('bj_penetration', String(defPen));
             setMode('SHARED');
         });
     });
@@ -1151,6 +1198,7 @@
     }
 
     chkRiskAverse.addEventListener('change', () => {
+        localStorage.setItem('bj_riskAverse', String(chkRiskAverse.checked));
         send({ type: 'kelly', riskAverse: chkRiskAverse.checked });
     });
 

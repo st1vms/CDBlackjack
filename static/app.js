@@ -63,13 +63,9 @@
     const btnRoundPlayed = $('btnRoundPlayed');
     const btnRoundSkipped = $('btnRoundSkipped');
     const btnMicroPreset = $('btnMicroPreset');
-    const roundBetInput = $('roundBetInput');
-    const btnLockBet = $('btnLockBet');
-    const btnDoubleBet = $('btnDoubleBet');
-    const btnRoundWin = $('btnRoundWin');
-    const btnRoundLoss = $('btnRoundLoss');
-    let roundBetLocked = false;
-    let lastSuggestedRoundBet = 5.0;
+    const settleBar = $('settleBar');
+    const seatBetRows = [];  // Persistent per-seat row state & DOM refs (0..6)
+    let lastSuggestedSeatBet = 5.0;
     let pendingSyncBankroll = false;
 
     const splitTabs = $('splitTabs');
@@ -462,30 +458,167 @@
         renderAutoFlowBtn();
     }
 
-    function setRoundBetLocked(locked) {
-        roundBetLocked = !!locked;
-        if (roundBetInput) {
-            roundBetInput.classList.toggle('bet-locked', roundBetLocked);
-        }
-        if (btnLockBet) {
-            btnLockBet.textContent = roundBetLocked ? 'Locked' : 'Lock';
-            btnLockBet.classList.toggle('locked', roundBetLocked);
-        }
+    function setSeatRowLocked(row, locked) {
+        row.locked = !!locked;
+        row.input.classList.toggle('bet-locked', row.locked);
+        row.btnLock.textContent = row.locked ? 'Locked' : 'Lock';
+        row.btnLock.classList.toggle('locked', row.locked);
     }
 
-    function submitRoundOutcome(result) {
-        if (!roundBetInput) return;
-        const amt = parseFloat(roundBetInput.value);
+    function submitSeatOutcome(rowIdx, result) {
+        const row = seatBetRows[rowIdx];
+        if (!row) return;
+        const amt = parseFloat(row.input.value);
         if (!isFinite(amt) || amt <= 0) {
-            roundBetInput.focus();
-            roundBetInput.select();
+            row.input.focus();
+            row.input.select();
             return;
         }
-        roundBetInput.blur();
-        setRoundBetLocked(false);
+        row.input.blur();
+        setSeatRowLocked(row, false);
         pendingSyncBankroll = true;
         send({ type: 'round_outcome', result: result, amount: Math.round(amt * 100) / 100 });
         if (workflow === 'hand') setMode('SHARED');
+    }
+
+    function submitHotkeyOutcome(result) {
+        // Settle first locked visible row (if any), else row 0
+        let targetIdx = 0;
+        for (let i = 0; i < seatBetRows.length; i++) {
+            if (seatBetRows[i].visible && seatBetRows[i].locked) {
+                targetIdx = i;
+                break;
+            }
+        }
+        submitSeatOutcome(targetIdx, result);
+    }
+
+    function ensureSeatBetRow(idx) {
+        if (seatBetRows[idx]) return seatBetRows[idx];
+        const wrap = document.createElement('div');
+        wrap.className = 'settle-row';
+
+        const lbl = document.createElement('span');
+        lbl.className = 'seat-bar-label';
+        lbl.textContent = 'Round Bet (€):';
+
+        const inp = document.createElement('input');
+        inp.type = 'number';
+        inp.min = '0';
+        inp.step = '0.5';
+        inp.value = lastSuggestedSeatBet.toFixed(2);
+        inp.className = 'bankroll-input round-bet-input';
+        inp.title = 'Default = suggested per-seat bet. Edit, Lock, or 2× to lock until Win or Loss is clicked.';
+
+        const btnLock = document.createElement('button');
+        btnLock.type = 'button';
+        btnLock.className = 'act-btn act-lock';
+        btnLock.textContent = 'Lock';
+        btnLock.title = 'Lock this seat bet so streamed cards don\'t overwrite it (click again to unlock)';
+
+        const btnDbl = document.createElement('button');
+        btnDbl.type = 'button';
+        btnDbl.className = 'act-btn act-double-bet';
+        btnDbl.textContent = '2×';
+        btnDbl.title = 'Double this seat bet (2×) and lock it until Win or Loss is clicked';
+
+        const btnWin = document.createElement('button');
+        btnWin.type = 'button';
+        btnWin.className = 'act-btn act-win';
+        btnWin.textContent = idx === 0 ? 'Win (W)' : 'Win';
+        btnWin.title = 'Add this seat bet to Bankroll and unlock next suggestion';
+
+        const btnLoss = document.createElement('button');
+        btnLoss.type = 'button';
+        btnLoss.className = 'act-btn act-loss';
+        btnLoss.textContent = idx === 0 ? 'Loss (L)' : 'Loss';
+        btnLoss.title = 'Subtract this seat bet from Bankroll and unlock next suggestion';
+
+        wrap.append(lbl, inp, btnLock, btnDbl, btnWin, btnLoss);
+        if (settleBar) settleBar.appendChild(wrap);
+
+        const row = {
+            idx,
+            el: wrap,
+            label: lbl,
+            input: inp,
+            btnLock,
+            btnDouble: btnDbl,
+            btnWin,
+            btnLoss,
+            locked: false,
+            visible: true
+        };
+        seatBetRows[idx] = row;
+
+        inp.addEventListener('input', () => setSeatRowLocked(row, true));
+        inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') inp.blur(); });
+        btnLock.addEventListener('click', () => {
+            if (row.locked) {
+                setSeatRowLocked(row, false);
+                row.input.value = lastSuggestedSeatBet.toFixed(2);
+            } else {
+                setSeatRowLocked(row, true);
+            }
+        });
+        btnDbl.addEventListener('click', () => {
+            const cur = parseFloat(row.input.value);
+            const base = (isFinite(cur) && cur >= 0) ? cur : lastSuggestedSeatBet;
+            row.input.value = (Math.round(base * 2 * 100) / 100).toFixed(2);
+            setSeatRowLocked(row, true);
+        });
+        btnWin.addEventListener('click', () => submitSeatOutcome(idx, 'win'));
+        btnLoss.addEventListener('click', () => submitSeatOutcome(idx, 'loss'));
+
+        return row;
+    }
+
+    function syncSeatBetRows(actSeats, recPerSeat, isInf) {
+        if (!settleBar) return;
+        lastSuggestedSeatBet = Math.round(Math.max(0, recPerSeat) * 100) / 100;
+
+        // Preserve any row that is currently locked or actively focused so mid-hand drops never erase it
+        let needed = Math.max(1, actSeats);
+        for (let i = 0; i < seatBetRows.length; i++) {
+            const r = seatBetRows[i];
+            if (r && (r.locked || document.activeElement === r.input)) {
+                needed = Math.max(needed, i + 1);
+            }
+        }
+        needed = Math.min(7, needed);
+
+        // Build per-row seat labels from active green seats (1st base -> 3rd base) in Classic mode
+        const greenSeatNums = [];
+        if (!isInf) {
+            for (let s = 0; s < seats.length; s++) {
+                if (seats[s] === 1) greenSeatNums.push(s + 1);
+            }
+        }
+
+        for (let i = 0; i < needed; i++) {
+            const row = ensureSeatBetRow(i);
+            row.visible = true;
+            row.el.style.display = 'flex';
+            if (isInf) {
+                row.label.textContent = 'Round Bet (€):';
+            } else if (i < greenSeatNums.length) {
+                row.label.textContent = `Seat ${greenSeatNums[i]} (€):`;
+            } else if (needed === 1) {
+                row.label.textContent = 'Seat 1 (€):';
+            } else {
+                row.label.textContent = `Seat ${i + 1} (€):`;
+            }
+            if (!row.locked && document.activeElement !== row.input) {
+                row.input.value = lastSuggestedSeatBet.toFixed(2);
+            }
+        }
+        for (let i = needed; i < seatBetRows.length; i++) {
+            const row = seatBetRows[i];
+            if (row) {
+                row.visible = false;
+                row.el.style.display = 'none';
+            }
+        }
     }
 
     function renderGridModeBtn() {
@@ -715,11 +848,14 @@
         const recTotal = isFinite(pr.recommendedTotalBet) ? pr.recommendedTotalBet : (actSeats * recPerSeat);
         const recU = isFinite(pr.recommendedUnits) ? pr.recommendedUnits : 1;
 
-        // Round Bet input (default = suggested total bet across seats + Bust It; locked on edit/Lock/2× until Win/Loss)
-        lastSuggestedRoundBet = Math.round((recTotal + bustRec) * 100) / 100;
-        if (roundBetInput && !roundBetLocked && document.activeElement !== roundBetInput) {
-            roundBetInput.value = lastSuggestedRoundBet.toFixed(2);
+        // Sync 7-Seat state before building per-seat Round Bet rows so labels match live green seats
+        const isInfNow = !!(t.rules && t.rules.preset === 'infinite');
+        if (Array.isArray(t.seats) && t.seats.length === 7) {
+            seats = t.seats.map(v => (v === 1 ? 1 : (v === 2 ? 2 : 0)));
+            renderSeatButtons();
         }
+        // Per-seat Round Bet rows (each defaults to suggested per-seat bet; locks independently until Win/Loss)
+        syncSeatBetRows(actSeats, recPerSeat, isInfNow);
         if (pendingSyncBankroll && isFinite(t.bankroll)) {
             localStorage.setItem('bj_bankroll', String(Math.round(t.bankroll * 100) / 100));
             pendingSyncBankroll = false;
@@ -1325,40 +1461,6 @@
             if (workflow === 'hand') setMode('SHARED');
         });
     }
-    if (roundBetInput) {
-        roundBetInput.addEventListener('input', () => {
-            setRoundBetLocked(true);
-        });
-        roundBetInput.addEventListener('keydown', (e) => {
-            if (e.key === 'Enter') roundBetInput.blur();
-        });
-    }
-    if (btnLockBet) {
-        btnLockBet.addEventListener('click', () => {
-            if (roundBetLocked) {
-                setRoundBetLocked(false);
-                if (roundBetInput) roundBetInput.value = lastSuggestedRoundBet.toFixed(2);
-            } else {
-                setRoundBetLocked(true);
-            }
-        });
-    }
-    if (btnDoubleBet) {
-        btnDoubleBet.addEventListener('click', () => {
-            if (!roundBetInput) return;
-            const cur = parseFloat(roundBetInput.value);
-            const base = (isFinite(cur) && cur >= 0) ? cur : lastSuggestedRoundBet;
-            const doubled = Math.round(base * 2 * 100) / 100;
-            roundBetInput.value = doubled.toFixed(2);
-            setRoundBetLocked(true);
-        });
-    }
-    if (btnRoundWin) {
-        btnRoundWin.addEventListener('click', () => submitRoundOutcome('win'));
-    }
-    if (btnRoundLoss) {
-        btnRoundLoss.addEventListener('click', () => submitRoundOutcome('loss'));
-    }
     if (btnMicroPreset) {
         btnMicroPreset.addEventListener('click', () => {
             const curBr = parseFloat(bankrollInput.value);
@@ -1474,12 +1576,12 @@
         }
         if (key === 'w' || key === 'W') {
             event.preventDefault();
-            submitRoundOutcome('win');
+            submitHotkeyOutcome('win');
             return;
         }
         if (key === 'l' || key === 'L') {
             event.preventDefault();
-            submitRoundOutcome('loss');
+            submitHotkeyOutcome('loss');
             return;
         }
         if (KEY_MAP[key] !== undefined) {
@@ -1534,6 +1636,7 @@
     renderAutoFlowBtn();
     renderGridModeBtn();
     renderSeatButtons();
+    syncSeatBetRows(1, 5.0, true);
     connect();
     resizeCanvas();
 })();

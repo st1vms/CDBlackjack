@@ -1271,14 +1271,22 @@ body.wf-hand .stream-banner { display: none; }
     color: var(--muted);
 }
 
-/* Round Bankroll Update Bar */
+/* Per-Seat Round Bankroll Update Rows */
 .settle-bar {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding-top: 8px;
+    border-top: 1px solid var(--panel-border);
+}
+.settle-row {
     display: flex;
     align-items: center;
     flex-wrap: wrap;
     gap: 8px;
-    padding-top: 8px;
-    border-top: 1px solid var(--panel-border);
+}
+.settle-row .seat-bar-label {
+    min-width: 108px;
 }
 .round-bet-input {
     width: 92px;

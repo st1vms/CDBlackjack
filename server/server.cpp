@@ -212,6 +212,13 @@ struct CardAction {
     int splitIdx = -1;
 };
 
+struct OutcomeEntry {
+    double prevBankroll = 0.0;
+    double delta = 0.0;
+    bool isWin = true;
+    int prevConsecSkips = 0;
+};
+
 struct SessionState {
     bj::CdEngine engine{bj::Rules::infinitePreset()};
     std::vector<bj::Rank> sharedHand;
@@ -228,6 +235,10 @@ struct SessionState {
     std::vector<bj::Hand> splitHands;
 
     std::vector<CardAction> actionLog;
+    std::vector<OutcomeEntry> outcomeHistory;
+    double sessionPnl = 0.0;
+    int sessionWins = 0;
+    int sessionLosses = 0;
 
     bj::BettingConfig betting{5000.0, 0.25, 5.0, 100.0, 0.50, 1, 0};
     // 7-seat table map: index 0 = Seat 1 (rightmost / first dealt), index 6 = Seat 7 (leftmost / last dealt).
@@ -544,6 +555,12 @@ std::string buildTelemetryJson(const SessionState& st) {
     out += ",\"dynamicSpreadMax\":" + std::to_string(st.betting.dynamicSpreadMax);
     out += ",\"combineBustIt\":" + std::string(st.betting.combineBustIt ? "true" : "false");
     out += ",\"consecSkips\":" + std::to_string(st.betting.consecSkips);
+    out += ",\"session\":{";
+    out += "\"pnl\":" + jsonNum(st.sessionPnl, 2);
+    out += ",\"wins\":" + std::to_string(st.sessionWins);
+    out += ",\"losses\":" + std::to_string(st.sessionLosses);
+    out += ",\"canUndo\":" + std::string(!st.outcomeHistory.empty() ? "true" : "false");
+    out += "}";
     out += ",\"riskAverse\":" + std::string(st.riskAverse ? "true" : "false");
     out += ",\"gridPreDeal\":" + std::string(st.gridPreDeal ? "true" : "false");
 
@@ -872,6 +889,47 @@ int main(int argc, char** argv) {
                 state->betting.wongOutAdaptive = true;
                 state->betting.combineBustIt = true;
                 state->betting.consecSkips = 0;
+            } else if (type == "round_outcome") {
+                std::string result;
+                double amount = 0.0;
+                if (jsonGetString(msg, "result", result) && jsonGetDouble(msg, "amount", amount) && amount > 1e-6) {
+                    const double prevBr = state->betting.bankroll;
+                    const int prevSk = state->betting.consecSkips;
+                    if (result == "win") {
+                        const double delta = std::round(amount * 100.0) / 100.0;
+                        state->betting.bankroll = std::round((prevBr + delta) * 100.0) / 100.0;
+                        state->sessionPnl = std::round((state->sessionPnl + delta) * 100.0) / 100.0;
+                        state->sessionWins++;
+                        state->outcomeHistory.push_back({prevBr, delta, true, prevSk});
+                    } else if (result == "loss") {
+                        const double lossAmt = std::min(prevBr, std::round(amount * 100.0) / 100.0);
+                        const double delta = -lossAmt;
+                        state->betting.bankroll = std::round(std::max(0.0, prevBr - lossAmt) * 100.0) / 100.0;
+                        state->sessionPnl = std::round((state->sessionPnl + delta) * 100.0) / 100.0;
+                        state->sessionLosses++;
+                        state->outcomeHistory.push_back({prevBr, delta, false, prevSk});
+                    }
+                    if (state->outcomeHistory.size() > 200) {
+                        state->outcomeHistory.erase(state->outcomeHistory.begin());
+                    }
+                    state->betting.consecSkips = 0;
+                    state->clearRoundHands(true);
+                }
+            } else if (type == "undo_outcome") {
+                if (!state->outcomeHistory.empty()) {
+                    const OutcomeEntry last = state->outcomeHistory.back();
+                    state->outcomeHistory.pop_back();
+                    state->betting.bankroll = last.prevBankroll;
+                    state->betting.consecSkips = last.prevConsecSkips;
+                    state->sessionPnl = std::round((state->sessionPnl - last.delta) * 100.0) / 100.0;
+                    if (last.isWin && state->sessionWins > 0) state->sessionWins--;
+                    else if (!last.isWin && state->sessionLosses > 0) state->sessionLosses--;
+                }
+            } else if (type == "reset_session") {
+                state->outcomeHistory.clear();
+                state->sessionPnl = 0.0;
+                state->sessionWins = 0;
+                state->sessionLosses = 0;
             } else if (type == "round_played") {
                 state->betting.consecSkips = 0;
                 state->clearRoundHands(true);

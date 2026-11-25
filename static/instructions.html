@@ -13,7 +13,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Instructions — Blackjack CD Advantage Engine</title>
-    <link rel="stylesheet" href="style.css?v=12">
+    <link rel="stylesheet" href="style.css?v=13">
 </head>
 <body>
     <div class="app docs-app">
@@ -141,6 +141,8 @@
                     <tr><td><code>U</code> / <code>.</code> / <code>,</code> / <code>Backspace</code></td><td>Undo Card</td><td>Global undo in Stream mode; active-mode undo for <code>Backspace</code> in Exact Hand mode</td></tr>
                     <tr><td><code>Z</code></td><td>Mark Round Played</td><td>Resets consecutive anti-kick skip counter to <code>0</code> (works in Stream &amp; Exact Hand)</td></tr>
                     <tr><td><code>X</code></td><td>Mark Round Skipped</td><td>Increments consecutive anti-kick skip counter (e.g. <code>0/1 → 1/1 MUST PLAY NEXT</code>)</td></tr>
+                    <tr><td><code>W</code></td><td>Round Won (+)</td><td>Adds <strong>Round Bet</strong> to Bankroll, resets skip counter, unlocks next bet suggestion</td></tr>
+                    <tr><td><code>L</code></td><td>Round Lost (−)</td><td>Subtracts <strong>Round Bet</strong> from Bankroll, resets skip counter, unlocks next bet suggestion</td></tr>
                     <tr><td><code>Esc</code></td><td>Clear Pinned Column</td><td>Clears locked dealer column highlight in the Strategy Grid</td></tr>
                     <tr><td><code>+</code> or <code>Space</code></td><td>Next Input Mode <em>(Exact Hand)</em></td><td>Cycles modes (<code>Shift</code>+<code>+</code>/<code>Space</code> goes back)</td></tr>
                     <tr><td><code>B</code> / <code>D</code> / <code>H</code> / <code>R</code> / <code>O</code></td><td>Jump to Mode <em>(Exact Hand)</em></td><td><code>B</code> Base · <code>D</code> Dealer Up · <code>H</code> My Hit · <code>R</code> Dealer Draw · <code>O</code> Table/Other</td></tr>
@@ -178,6 +180,9 @@
                     On online live tables that require playing at least 1 hand every 2 rounds, select <code>1-in-2 Anti-Kick (50%+)</code> (or click the <strong>Micro-BR 1–5€ (1-in-2)</strong> preset). The live <strong>Anti-Kick</strong> bar tracks consecutive skips: press <code>X</code> after skipping a <code>-EV</code> round (flips to <code>MUST PLAY NEXT</code>) and <code>Z</code> (or <code>N</code>/<code>Enter</code>) after playing a round (resets skip token). Choose <strong>Cold-Shoe Exit → Smart Adaptive (-0.8% Rec.)</strong> for shoe-depth-aware Wong-Out: it exits tighter early in the shoe (preventing 25–35 rounds of <code>-EV</code> grinding) and relaxes smoothly near the 50% cut card (preventing pointless table-hopping with 2–3 hands left), displaying the live active exit threshold right below <strong>Shoe Edge</strong>.
                 </li>
                 <li><strong>Shoe Metrics (<code>EV / 100 · RoR</code> &amp; <code>Play% · SCORE · P(2x)</code>):</strong> Displays expected <code>EV / 100 played</code> and <code>EV / 100 table rounds</code>, infinite-horizon <code>Risk of Ruin (RoR)</code>, Gambler's Ruin probability of doubling bankroll before busting (<code>P(2x)</code>), play rate, and live advice (explicitly distinguishing reloadable micro-BR trips from low-RoR full bankrolls).</li>
+                <li><strong>Round Outcome &amp; Bankroll Auto-Adjust (<code>Win +</code> / <code>Loss −</code>):</strong>
+                    Directly below the card pad, the <strong>Round Bet (€)</strong> input defaults automatically (<code>Auto</code>) to the engine's suggested total wager across all active seats (plus <code>Bust It</code> if combined). If you wagered a different total (e.g. custom spread, double, split, or <code>3:2</code> blackjack payout), edit the field — it switches to <strong>🔒 Locked</strong> so incoming cards won't overwrite your amount until you click <strong>Win + (W)</strong> or <strong>Loss − (L)</strong> (or click the lock badge to revert to <code>Auto</code>). Clicking <strong>Win</strong> or <strong>Loss</strong> automatically adjusts your Bankroll, updates Session P&amp;L (with 1-click <code>↺</code> undo), resets the anti-kick skip counter, and unlocks the field for the next bet suggestion.
+                </li>
                 <li><strong>Risk-Averse Plays (RA):</strong> Compares actions by certainty equivalent (<code>EV − 0.5 × marginalRiskFrac × Var</code>). In Non-Kelly micro-BR modes, RA anchors to the ramp's equivalent Kelly scale so overbetting a micro-bankroll does not reject core profitable doubles.</li>
             </ul>
         </section>

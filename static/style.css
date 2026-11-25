@@ -1271,26 +1271,14 @@ body.wf-hand .stream-banner { display: none; }
     color: var(--muted);
 }
 
-/* Round Outcome & Bankroll Auto-Adjust Bar */
+/* Round Bankroll Update Bar */
 .settle-bar {
     display: flex;
-    justify-content: space-between;
     align-items: center;
     flex-wrap: wrap;
-    gap: 8px 14px;
+    gap: 8px;
     padding-top: 8px;
     border-top: 1px solid var(--panel-border);
-}
-.settle-bar-left, .settle-bar-right {
-    display: flex;
-    align-items: center;
-    flex-wrap: wrap;
-    gap: 7px;
-}
-.round-bet-wrap {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
 }
 .round-bet-input {
     width: 92px;
@@ -1303,27 +1291,6 @@ body.wf-hand .stream-banner { display: none; }
     border-color: var(--orange);
     color: var(--orange);
     box-shadow: 0 0 0 1px rgba(255, 165, 2, 0.35);
-}
-.bet-lock-pill {
-    padding: 4px 8px;
-    font-family: var(--mono);
-    font-size: 0.72rem;
-    font-weight: 700;
-    border-radius: 5px;
-    background: var(--panel-alt);
-    border: 1px solid var(--panel-border);
-    color: var(--muted);
-    cursor: pointer;
-    transition: all 0.14s ease;
-}
-.bet-lock-pill:hover {
-    border-color: var(--accent);
-    color: var(--text);
-}
-.bet-lock-pill.locked {
-    background: rgba(255, 165, 2, 0.16);
-    border-color: var(--orange);
-    color: var(--orange);
 }
 .act-btn.act-win {
     background: rgba(0, 230, 118, 0.16);
@@ -1344,20 +1311,3 @@ body.wf-hand .stream-banner { display: none; }
     background: rgba(255, 71, 87, 0.28);
     color: #fff;
 }
-.act-btn.act-undo-out {
-    padding: 6px 9px;
-    font-family: var(--mono);
-}
-.act-btn.act-reset-sess {
-    font-size: 0.72rem;
-    padding: 4px 8px;
-    color: var(--muted);
-}
-.session-pnl {
-    font-family: var(--mono);
-    font-size: 0.8rem;
-    font-weight: 700;
-    color: var(--muted);
-}
-.session-pnl.pnl-pos { color: var(--green); }
-.session-pnl.pnl-neg { color: var(--red); }

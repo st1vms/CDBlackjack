@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Blackjack CD Advantage Engine</title>
-    <link rel="stylesheet" href="style.css?v=13">
+    <link rel="stylesheet" href="style.css?v=14">
 </head>
 <body class="wf-stream preset-infinite">
     <div class="app">
@@ -74,22 +74,12 @@
                 </div>
             </div>
 
-            <!-- Round Outcome & Bankroll Auto-Adjust Bar -->
+            <!-- Round Bankroll Update Bar -->
             <div class="settle-bar" id="settleBar">
-                <div class="settle-bar-left">
-                    <span class="seat-bar-label">Round Bet (€):</span>
-                    <div class="round-bet-wrap">
-                        <input type="number" id="roundBetInput" min="0" step="0.5" value="5.00" class="bankroll-input round-bet-input" title="Default = bot's suggested total wager across seats (+ Bust It). Edit to override; locks until Win/Loss is clicked.">
-                        <button type="button" class="bet-lock-pill" id="btnBetLock" title="Auto-synced to bot's suggested total bet. Edit the amount to lock; click here when locked to re-sync.">Auto</button>
-                    </div>
-                    <button type="button" class="act-btn act-win" id="btnRoundWin" title="Record round Won — adds Round Bet to Bankroll, resets skip counter, and unlocks next suggestion (W)">Win + (W)</button>
-                    <button type="button" class="act-btn act-loss" id="btnRoundLoss" title="Record round Lost — subtracts Round Bet from Bankroll, resets skip counter, and unlocks next suggestion (L)">Loss − (L)</button>
-                    <button type="button" class="act-btn act-undo-out" id="btnUndoOutcome" disabled title="Undo last Win/Loss bankroll adjustment">↺</button>
-                </div>
-                <div class="settle-bar-right">
-                    <span class="session-pnl" id="sessionPnlDisplay">Session: €0.00 (0W / 0L)</span>
-                    <button type="button" class="act-btn act-reset-sess" id="btnResetSession" title="Reset session P&amp;L counter (keeps current bankroll &amp; shoe)">Reset P&amp;L</button>
-                </div>
+                <span class="seat-bar-label">Round Bet (€):</span>
+                <input type="number" id="roundBetInput" min="0" step="0.5" value="5.00" class="bankroll-input round-bet-input" title="Default = suggested total bet across seats. Edit to override; stays locked until Win or Loss is clicked.">
+                <button type="button" class="act-btn act-win" id="btnRoundWin" title="Add Round Bet to Bankroll and unlock next suggestion (W)">Win (W)</button>
+                <button type="button" class="act-btn act-loss" id="btnRoundLoss" title="Subtract Round Bet from Bankroll and unlock next suggestion (L)">Loss (L)</button>
             </div>
 
             <!-- Anti-Kick Skip Tracker Bar (visible in 1-in-2 / 1-in-3 skip policies) -->
@@ -554,6 +544,6 @@
         </div>
     </div>
 
-    <script src="app.js?v=13"></script>
+    <script src="app.js?v=14"></script>
 </body>
 </html>

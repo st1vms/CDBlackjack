@@ -1497,15 +1497,20 @@
         if (hdrBtn) {
             if (st.running) {
                 const qLen = st.syncMode === 'confirm' ? (st.confirmQueue ? st.confirmQueue.length : 0) : 0;
-                const betTag = (st.presetMode === 'infinite' && st.bettingPhaseActive) ? ' · BETS (Hole Paused)' : '';
-                hdrBtn.textContent = `Scanner: LIVE (${modeTag}${qLen > 0 ? ' · ' + qLen : ''}${betTag})`;
-                hdrBtn.className = 'nav-btn scanner-hdr-btn scan-live';
+                const isBets = !!(st.presetMode === 'infinite' && st.bettingPhaseActive);
+                hdrBtn.textContent = isBets ? 'Scanner: BETS' : 'Scanner: LIVE';
+                hdrBtn.className = isBets
+                    ? 'nav-btn scanner-hdr-btn scan-bets'
+                    : 'nav-btn scanner-hdr-btn scan-live';
+                hdrBtn.title = `Scanner LIVE (${modeTag}${qLen > 0 ? ' · ' + qLen + ' in queue' : ''}${isBets ? ' · PLACE BETS active, Hole paused' : ''})`;
             } else if (st.streaming && st.paused) {
                 hdrBtn.textContent = 'Scanner: PAUSED';
                 hdrBtn.className = 'nav-btn scanner-hdr-btn scan-paused';
+                hdrBtn.title = 'Scanner paused (click to toggle scanner bar)';
             } else {
                 hdrBtn.textContent = scannerBarOpen ? 'Scanner: READY' : 'Scanner: OFF';
                 hdrBtn.className = 'nav-btn scanner-hdr-btn';
+                hdrBtn.title = 'Toggle Trainable Stealth Rank & Suit Scanner';
             }
         }
 

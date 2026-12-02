@@ -600,6 +600,7 @@
         setSld('sldMinBoxConf', 'valMinBoxConf', tr.minBoxConf ?? 0.50, 2);
         setSld('sldHoleFrames', 'valHoleFrames', tr.holeConfirmFrames ?? 4, 0);
         setSld('sldHoleDelay', 'valHoleDelay', tr.holeEmitDelayMs ?? 1900, 0);
+        setSld('sldDealerFrames', 'valDealerFrames', tr.dealerConfirmFrames ?? 2, 0);
 
         setSld('sldConfirmFrames', 'valConfirmFrames', tr.confirmFrames ?? 3, 0);
         setSld('sldSameNcc', 'valSameNcc', tr.sameSlotNccMin ?? 0.60, 2);
@@ -747,10 +748,12 @@
                 if (isW) { d[i] = 0; d[i + 1] = 230; d[i + 2] = 118; }
                 else { d[i] = r * 0.22; d[i + 1] = g * 0.22; d[i + 2] = b * 0.22; }
             } else if (debugMode === 'ink') {
+                const isGold = M.isGoldCoinOrSparkle && M.isGoldCoinOrSparkle(r, g, b);
                 const redness = r - Math.max(g, b);
-                const isR = r >= redMinR && redness >= rednessMin && lum < 215;
-                const isB = lum <= (230 - blkOff) && redness < rednessMin - 4 && !(g > r + 12);
-                if (isR) { d[i] = 255; d[i + 1] = 55; d[i + 2] = 75; }
+                const isR = !isGold && r >= redMinR && redness >= rednessMin && lum < 215;
+                const isB = !isGold && lum <= (230 - blkOff) && redness < rednessMin - 4 && !(g > r + 12);
+                if (isGold) { d[i] = 72; d[i + 1] = 64; d[i + 2] = 36; }
+                else if (isR) { d[i] = 255; d[i + 1] = 55; d[i + 2] = 75; }
                 else if (isB) { d[i] = 56; d[i + 1] = 189; d[i + 2] = 248; }
                 else if (isW) { d[i] = 235; d[i + 1] = 238; d[i + 2] = 244; }
                 else { d[i] = r * 0.2; d[i + 1] = g * 0.2; d[i + 2] = b * 0.2; }
@@ -942,11 +945,16 @@
                     if (isBetsDisabled) {
                         zLabel = 'BETS [OFF]';
                     } else {
+                        const modeTag = bettingInfo && bettingInfo.uiMode === 'chips'
+                            ? 'CHIPS'
+                            : (bettingInfo && bettingInfo.uiMode === 'ring'
+                                ? bettingInfo.barColor.toUpperCase()
+                                : `${bettingInfo ? bettingInfo.barColor.toUpperCase() : ''} ${bettingInfo ? Math.round(bettingInfo.barFrac * 100) : 0}%`);
                         zLabel = isBetsActive
                             ? (bettingInfo.holding
                                 ? 'BETS [GRACE HOLD — HOLE PAUSED]'
-                                : `BETS [ACTIVE · ${bettingInfo.barColor.toUpperCase()} ${Math.round(bettingInfo.barFrac * 100)}% — HOLE PAUSED]`)
-                            : 'BETS [idle — place over PLACE YOUR BETS bar]';
+                                : `BETS [ACTIVE · ${modeTag} — HOLE PAUSED]`)
+                            : 'BETS [idle — cover PLACE YOUR BETS bar / chips / timer]';
                     }
                 } else if (isHoleDisabled) {
                     zLabel = 'HOLE [OFF — enable Monitor Hole]';
@@ -2077,7 +2085,7 @@
         }
 
         if (trainWorker) { trainWorker.terminate(); trainWorker = null; }
-        trainWorker = new Worker('scanner_trainer_worker.js?v=58');
+        trainWorker = new Worker('scanner_trainer_worker.js?v=63');
         $('btnRunTraining').disabled = true;
         $('btnPublishModel').disabled = true;
         $('trainProgFill').style.width = '3%';
@@ -2634,6 +2642,7 @@
         bindSld('sldMinBoxConf', 'valMinBoxConf', 'tracker', 'minBoxConf', true, 2, true);
         bindSld('sldHoleFrames', 'valHoleFrames', 'tracker', 'holeConfirmFrames', false, 0, false);
         bindSld('sldHoleDelay', 'valHoleDelay', 'tracker', 'holeEmitDelayMs', false, 0, false);
+        bindSld('sldDealerFrames', 'valDealerFrames', 'tracker', 'dealerConfirmFrames', false, 0, false);
 
         bindSld('sldConfirmFrames', 'valConfirmFrames', 'tracker', 'confirmFrames', false, 0, false);
         bindSld('sldSameNcc', 'valSameNcc', 'tracker', 'sameSlotNccMin', true, 2, false);

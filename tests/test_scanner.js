@@ -726,6 +726,90 @@ function testBettingPhaseHoleSuppression(ctx) {
     fillRect(waitNextGame, bw, bh, 16, 38, 148, 6, [72, 74, 78]); // neutral dark bar only, no color fill
     assert.strictEqual(M.detectInfiniteBettingPhase(waitNextGame, bw, bh, infCfg).active, false, 'Neutral grey WAIT FOR NEXT GAME banner must NOT pause Hole');
 
+    // 2b. Desktop Evolution Betting UI (NO horizontal progress bar!):
+    //     - Multi-color Casino Chip Tray (1, 5, 25, 100, 500, 1000, REPEAT) + "PLACE YOUR BETS" text
+    //     - Hollow Circular Countdown Ring (12..1) + "PLACE YOUR BETS" text
+    //     - Negative guard: "AUTO-DECISION: STAND" (white text + solid red '-' square) MUST NOT trigger!
+    {
+        const dw = 320, dh = 110;
+        const drawCircle = (buf, w, h, cx, cy, rad, rgb, innerRad) => {
+            for (let y = Math.max(0, cy - rad); y <= Math.min(h - 1, cy + rad); y++) {
+                for (let x = Math.max(0, cx - rad); x <= Math.min(w - 1, cx + rad); x++) {
+                    const d2 = (x - cx) * (x - cx) + (y - cy) * (y - cy);
+                    if (d2 <= rad * rad && (!innerRad || d2 >= innerRad * innerRad)) {
+                        const i = (y * w + x) * 4;
+                        buf[i] = rgb[0]; buf[i + 1] = rgb[1]; buf[i + 2] = rgb[2]; buf[i + 3] = 255;
+                    }
+                }
+            }
+        };
+        const drawPlaceBetsText = (buf, w, h, yTop) => {
+            // 13 crisp white letters across center ("PLACE YOUR BETS")
+            for (let k = 0; k < 14; k++) {
+                fillRect(buf, w, h, 88 + k * 10, yTop, 5, 11, [242, 242, 244]);
+            }
+        };
+        const makeDealerBg = () => {
+            const b = createRgba(dw, dh, [92, 66, 48]); // warm wood wall
+            fillRect(b, dw, dh, 0, 0, 55, dh, [32, 48, 98]); // dark navy studio lattice
+            fillRect(b, dw, dh, 265, 0, 55, dh, [32, 48, 98]);
+            fillRect(b, dw, dh, 105, 8, 110, 96, [188, 144, 122]); // dealer arms/torso
+            return b;
+        };
+
+        // Desktop Chip Tray (exact layout from Evolution desktop UI screenshot!)
+        const chipTray = makeDealerBg();
+        drawPlaceBetsText(chipTray, dw, dh, 30);
+        const chips = [
+            { cx: 52, rgb: [135, 140, 148] },  // 1 (grey)
+            { cx: 88, rgb: [192, 46, 42] },    // 5 (red)
+            { cx: 124, rgb: [38, 152, 68] },   // 25 (green)
+            { cx: 160, rgb: [54, 58, 66] },    // 100 (black)
+            { cx: 196, rgb: [132, 76, 186] },  // 500 (purple)
+            { cx: 232, rgb: [212, 166, 54] },  // 1000 (gold)
+            { cx: 270, rgb: [176, 44, 46] }    // REPEAT (red)
+        ];
+        for (const ch of chips) {
+            drawCircle(chipTray, dw, dh, ch.cx, 74, 15, ch.rgb, 0);
+            fillRect(chipTray, dw, dh, ch.cx - 4, 70, 8, 8, [242, 242, 244]); // white denomination digit
+        }
+        const chipRes = M.detectInfiniteBettingPhase(chipTray, dw, dh, infCfg);
+        assert.strictEqual(chipRes.active, true, `Desktop Evolution Chip Tray must trigger betting phase: ${JSON.stringify(chipRes)}`);
+        assert.strictEqual(chipRes.uiMode, 'chips', `Expected uiMode=chips, got ${chipRes.uiMode}`);
+
+        // Minimal 2-chip desktop tray (only 5 red + 25 green) + PLACE YOUR BETS text -> MUST trigger!
+        const twoChipTray = makeDealerBg();
+        drawPlaceBetsText(twoChipTray, dw, dh, 30);
+        drawCircle(twoChipTray, dw, dh, 110, 74, 15, [192, 46, 42], 0);
+        fillRect(twoChipTray, dw, dh, 106, 70, 8, 8, [242, 242, 244]);
+        drawCircle(twoChipTray, dw, dh, 156, 74, 15, [38, 152, 68], 0);
+        fillRect(twoChipTray, dw, dh, 152, 70, 8, 8, [242, 242, 244]);
+        const twoChipRes = M.detectInfiniteBettingPhase(twoChipTray, dw, dh, infCfg);
+        assert.strictEqual(twoChipRes.active, true, `2-hue Chip Tray + PLACE YOUR BETS text must trigger: ${JSON.stringify(twoChipRes)}`);
+
+        // Hollow Circular Countdown Ring (12) + PLACE YOUR BETS text (no chips in box!) -> MUST trigger!
+        const ringOnly = makeDealerBg();
+        drawCircle(ringOnly, dw, dh, 160, 32, 22, [34, 38, 44], 0);       // dark translucent inner circle
+        drawCircle(ringOnly, dw, dh, 160, 32, 22, [54, 206, 78], 17);     // hollow green countdown ring
+        fillRect(ringOnly, dw, dh, 151, 24, 5, 16, [245, 245, 246]);      // white "1"
+        fillRect(ringOnly, dw, dh, 160, 24, 9, 16, [245, 245, 246]);      // white "2"
+        drawPlaceBetsText(ringOnly, dw, dh, 74);
+        const ringRes = M.detectInfiniteBettingPhase(ringOnly, dw, dh, infCfg);
+        assert.strictEqual(ringRes.active, true, `Hollow green countdown ring + PLACE YOUR BETS text must trigger: ${JSON.stringify(ringRes)}`);
+        assert.strictEqual(ringRes.uiMode, 'ring', `Expected uiMode=ring, got ${ringRes.uiMode}`);
+
+        // Negative guard: "AUTO-DECISION: STAND" (white text + solid red '-' button) MUST NOT trigger!
+        const autoDecision = makeDealerBg();
+        drawPlaceBetsText(autoDecision, dw, dh, 16);
+        fillRect(autoDecision, dw, dh, 134, 42, 52, 48, [225, 62, 54]); // solid red square
+        fillRect(autoDecision, dw, dh, 150, 64, 20, 4, [245, 245, 246]); // white '-' bar
+        assert.strictEqual(M.detectInfiniteBettingPhase(autoDecision, dw, dh, infCfg).active, false, 'AUTO-DECISION: STAND solid red button must NOT trigger betting phase');
+
+        // Negative guard: Plain live dealer over warm wood + navy studio lattice MUST NOT trigger!
+        const plainStudio = makeDealerBg();
+        assert.strictEqual(M.detectInfiniteBettingPhase(plainStudio, dw, dh, infCfg).active, false, 'Live dealer + warm wood + navy wall must NOT trigger betting phase');
+    }
+
     // 3. Tracker integration: Hole MUST suppress scooped dealer cards throughout betting (even 8s later!) and resume after betting closes
     const tracker = M.createInfiniteSlotTracker(() => infCfg, () => hydratedInf);
     const hw = 90, hh = 90;
@@ -1290,6 +1374,198 @@ function testSplitHandShearAndDimmedPeer(ctx) {
         );
 
         console.log('  [PASS] Split-hand relocation anti-duplicate ([2♦,2♠] & [8♥,8♥] split -> 0 dups, hits + real 8-deck 2♦ emitted)');
+    }
+
+    // 12. Dealer Displayed Card Anti-Duplicate (minBoxConf=0.80 dip + narrow-strip shift + same-color 9♦ reveal + round-end clear)
+    {
+        const cfgD = M.mergeConfig('infinite', {
+            tracker: { confirmFrames: 4, emptyClearMs: 550, minBoxConf: 0.80, rankConfMin: 0.80, suitConfMin: 0.82 }
+        });
+        const trk = M.createInfiniteSlotTracker(() => cfgD, () => hydratedInf);
+        const dw = 200, dh = 120;
+        const emptyD = createRgba(dw, dh, [24, 28, 34]);
+        const dealerAD = createRgba(dw, dh, [24, 28, 34]);
+        drawInfiniteCard(dealerAD, dw, dh, 34, 28, 44, 62, 'A', 'D', 240);
+        // Same physical card sitting in Dealer Overlay, but temporarily blurred/corrupted below minBoxConf=0.80!
+        const dealerDip = createRgba(dw, dh, [24, 28, 34]);
+        fillRect(dealerDip, dw, dh, 34, 28, 44, 62, [225, 225, 227]);
+        fillRect(dealerDip, dw, dh, 40, 36, 12, 16, [185, 72, 76]); // blurry low-conf red smudge (physical card still there!)
+
+        let now = 1000;
+        const dealerEmits = [];
+        // 1. Dealer displayed card A♦ confirms cleanly
+        for (let f = 0; f < 7; f++) {
+            now += 70;
+            dealerEmits.push(...trk.stepOverlayZone('dealer', dealerAD, dw, dh, 960, 720, now, {}).emitted);
+        }
+        assert.deepStrictEqual(dealerEmits.map(c => `${c.rank}${c.suit}`), ['AD'], 'Initial Dealer up-card must emit [AD]');
+
+        // 2. For 1.5 seconds (> emptyClearMs=550ms!), A♦ dips below minBoxConf=0.80 while still physically on screen -> MUST NOT clear or duplicate!
+        for (let f = 0; f < 22; f++) {
+            now += 70;
+            dealerEmits.push(...trk.stepOverlayZone('dealer', dealerDip, dw, dh, 960, 720, now, {}).emitted);
+        }
+        // Returns to crisp A♦ -> MUST STILL BE 1 TOTAL (0 duplicates!)
+        for (let f = 0; f < 8; f++) {
+            now += 70;
+            dealerEmits.push(...trk.stepOverlayZone('dealer', dealerAD, dw, dh, 960, 720, now, {}).emitted);
+        }
+        assert.strictEqual(
+            dealerEmits.length, 1,
+            `Dealer displayed A♦ dipping < minBoxConf for 1.5s MUST NOT duplicate, got ${dealerEmits.length}: ${JSON.stringify(dealerEmits.map(c => c.rank + c.suit))}`
+        );
+
+        // 3. Dealer reveals Card #2 = 9♦ (SAME COLOR RED!), shifting A♦ left into a narrower strip while 9♦ overlaps A♦'s old box!
+        const dealerReveal = createRgba(dw, dh, [24, 28, 34]);
+        drawInfiniteCard(dealerReveal, dw, dh, 18, 28, 44, 62, 'A', 'D', 240);
+        // Subtle 1px seam + overlapping Card #2 (9♦) covering right half of A♦
+        fillRect(dealerReveal, dw, dh, 42, 28, 2, 62, [165, 168, 172]);
+        drawInfiniteCard(dealerReveal, dw, dh, 44, 28, 44, 62, '9', 'D', 242);
+        for (let f = 0; f < 8; f++) {
+            now += 70;
+            dealerEmits.push(...trk.stepOverlayZone('dealer', dealerReveal, dw, dh, 960, 720, now, {}).emitted);
+        }
+        assert.deepStrictEqual(
+            dealerEmits.map(c => `${c.rank}${c.suit}`),
+            ['AD', '9D'],
+            `Dealer reveal of same-color 9♦ next to shifted A♦ strip must emit ONLY [AD, 9D], got ${JSON.stringify(dealerEmits.map(c => c.rank + c.suit))}`
+        );
+
+        // 4. Round ends: Dealer overlay actually disappears into empty dark table for > 550ms -> clears -> next round A♦ emits cleanly!
+        for (let f = 0; f < 12; f++) {
+            now += 70;
+            dealerEmits.push(...trk.stepOverlayZone('dealer', emptyD, dw, dh, 960, 720, now, {}).emitted);
+        }
+        for (let f = 0; f < 7; f++) {
+            now += 70;
+            dealerEmits.push(...trk.stepOverlayZone('dealer', dealerAD, dw, dh, 960, 720, now, {}).emitted);
+        }
+        assert.deepStrictEqual(
+            dealerEmits.map(c => `${c.rank}${c.suit}`),
+            ['AD', '9D', 'AD'],
+            `After true round-end empty table, next round A♦ must emit cleanly, got ${JSON.stringify(dealerEmits.map(c => c.rank + c.suit))}`
+        );
+        console.log('  [PASS] Dealer displayed card anti-duplicate (1.5s minBoxConf dip + same-color 9♦ reveal shift + round-end clear)');
+    }
+
+    // 13. Fast Dealer Bust-Card Recognition (~66ms 2-frame lock-in + 1-frame flash bust flush with live cropRgba)
+    {
+        const cfgFastD = M.mergeConfig('infinite', {
+            tracker: { confirmFrames: 5, dealerConfirmFrames: 2, emptyClearMs: 550, minBoxConf: 0.80, rankConfMin: 0.80, suitConfMin: 0.82 }
+        });
+        const trk = M.createInfiniteSlotTracker(() => cfgFastD, () => hydratedInf);
+        const dw = 200, dh = 120;
+        const emptyD = createRgba(dw, dh, [24, 28, 34]);
+        const d1 = createRgba(dw, dh, [24, 28, 34]);
+        drawInfiniteCard(d1, dw, dh, 18, 28, 44, 62, '7', 'H', 240);
+
+        const d2Bust = createRgba(dw, dh, [24, 28, 34]);
+        drawInfiniteCard(d2Bust, dw, dh, 18, 28, 44, 62, '7', 'H', 240);
+        fillRect(d2Bust, dw, dh, 42, 28, 2, 62, [165, 168, 172]);
+        drawInfiniteCard(d2Bust, dw, dh, 44, 28, 44, 62, 'K', 'S', 242);
+
+        let now = 1000;
+        const emits = [];
+        // Card #1 (7♥) locks in within ONLY 2 crisp ticks at 33ms (~66ms, NOT 5 frames!)
+        for (let f = 0; f < 3; f++) {
+            now += 34;
+            emits.push(...trk.stepOverlayZone('dealer', d1, dw, dh, 960, 720, now, {}).emitted);
+        }
+        assert.deepStrictEqual(emits.map(c => `${c.rank}${c.suit}`), ['7H'], `Dealer 7♥ must lock in <=3 ticks (2 confirmFrames), got ${JSON.stringify(emits.map(c => c.rank + c.suit))}`);
+
+        // Now Dealer bust card K♠ flashes briefly for JUST 2 ticks (~68ms) (1 motion-settled + 1 crisp frame) before vanishing immediately!
+        // Tick 1 (motion settling) + Tick 2 (1 crisp seenFrame) -> then immediately empty!
+        now += 34;
+        emits.push(...trk.stepOverlayZone('dealer', d2Bust, dw, dh, 960, 720, now, {}).emitted);
+        now += 34;
+        emits.push(...trk.stepOverlayZone('dealer', d2Bust, dw, dh, 960, 720, now, {}).emitted);
+        for (let f = 0; f < 16; f++) {
+            now += 40;
+            emits.push(...trk.stepOverlayZone('dealer', emptyD, dw, dh, 960, 720, now, {}).emitted);
+        }
+        assert.deepStrictEqual(
+            emits.map(c => `${c.rank}${c.suit}`),
+            ['7H', 'KS'],
+            `Fast Dealer bust card K♠ must emit even on brief flash before vanish, got ${JSON.stringify(emits.map(c => c.rank + c.suit))}`
+        );
+        assert(emits[1].cropRgba && emits[1].cropW >= 30 && emits[1].cropH >= 50, 'Dealer bust card must carry live cropRgba snapshot');
+        console.log('  [PASS] Fast Dealer bust-card recognition (2-frame ~66ms lock-in + brief-flash bust flush w/ live cropRgba)');
+    }
+
+    // 14. Golden "YOU WIN" Coins & Orange-Gold Sparkle Filter (Motion Gate Immunity + Ink/Seam Immunity)
+    {
+        // 14a. Color predicate separation
+        assert.strictEqual(M.isGoldCoinOrSparkle(245, 206, 62), true, 'Bright gold coin must be filtered');
+        assert.strictEqual(M.isGoldCoinOrSparkle(175, 132, 40), true, 'Shaded gold coin must be filtered');
+        assert.strictEqual(M.isGoldCoinOrSparkle(248, 158, 70), true, 'Orange-gold sparkle must be filtered');
+        assert.strictEqual(M.isGoldCoinOrSparkle(250, 222, 148), true, 'Gold glow over white card must be filtered');
+        assert.strictEqual(M.isGoldCoinOrSparkle(210, 42, 46), false, 'Crimson red card ink must NEVER be filtered');
+        assert.strictEqual(M.isGoldCoinOrSparkle(222, 95, 90), false, 'Lighter compressed red ink must NEVER be filtered');
+        assert.strictEqual(M.isGoldCoinOrSparkle(242, 242, 244), false, 'White card paper must NEVER be filtered');
+        assert.strictEqual(M.isGoldCoinOrSparkle(26, 28, 32), false, 'Black card ink must NEVER be filtered');
+
+        // 14b. Flying golden coins across Dealer zone must NOT freeze motion gate or slow/corrupt Dealer bust recognition!
+        const cfgCoin = M.mergeConfig('infinite', {
+            tracker: { confirmFrames: 5, dealerConfirmFrames: 2, motionMeanMax: 2.5, motionBlockMax: 12, minBoxConf: 0.50 }
+        });
+        const trk = M.createInfiniteSlotTracker(() => cfgCoin, () => hydratedInf);
+        const dw = 200, dh = 120;
+        const paintCoin = (buf, cx, cy, rad, rgb) => {
+            for (let y = Math.max(0, cy - rad); y <= Math.min(dh - 1, cy + rad); y++) {
+                for (let x = Math.max(0, cx - rad); x <= Math.min(dw - 1, cx + rad); x++) {
+                    if ((x - cx) * (x - cx) + (y - cy) * (y - cy) <= rad * rad) {
+                        const i = (y * dw + x) * 4;
+                        buf[i] = rgb[0]; buf[i + 1] = rgb[1]; buf[i + 2] = rgb[2]; buf[i + 3] = 255;
+                    }
+                }
+            }
+        };
+        const makeDealerCoinFrame = (stepIdx, withBust) => {
+            const buf = createRgba(dw, dh, [24, 28, 34]);
+            drawInfiniteCard(buf, dw, dh, 18, 28, 44, 62, '7', 'H', 240);
+            if (withBust) {
+                fillRect(buf, dw, dh, 42, 28, 2, 62, [165, 168, 172]);
+                drawInfiniteCard(buf, dw, dh, 44, 28, 44, 62, 'K', 'S', 242);
+                // Orange-gold starburst directly on the bottom/right of black K♠ (would fake red ink without filter!)
+                paintCoin(buf, 80, 82, 7, [248, 162, 68]);
+            }
+            // 8 moving golden coins flying across the Dealer zone EVERY frame!
+            for (let k = 0; k < 8; k++) {
+                const cx = 14 + ((k * 27 + stepIdx * 17) % (dw - 28));
+                const cy = (k % 2 === 0) ? (12 + ((stepIdx * 5 + k * 3) % 14)) : (98 + ((stepIdx * 3 + k * 4) % 14));
+                paintCoin(buf, cx, cy, 8, (k % 2 === 0) ? [242, 204, 58] : [235, 178, 52]);
+            }
+            return buf;
+        };
+
+        // Direct motion-gate check: moving coins between step 0 and step 1 must yield ~0 motion!
+        const f0 = makeDealerCoinFrame(0, true);
+        const f1 = makeDealerCoinFrame(1, true);
+        const m0 = M.measureFastMotion(null, f0, dw, dh, { ignoreGold: true });
+        const m1 = M.measureFastMotion(m0.curSubLums, f1, dw, dh, { ignoreGold: true });
+        assert(m1.meanDiff < 1.0 && m1.maxBlockDiff < 4.0,
+            `Flying gold coins must yield ~0 motion when ignoreGold=true, got mean=${m1.meanDiff.toFixed(2)} maxBlock=${m1.maxBlockDiff.toFixed(2)}`);
+
+        // End-to-end Dealer tracker under continuous rain of moving gold coins!
+        let now = 1000;
+        const coinEmits = [];
+        for (let f = 0; f < 4; f++) {
+            now += 34;
+            coinEmits.push(...trk.stepOverlayZone('dealer', makeDealerCoinFrame(f, false), dw, dh, 960, 720, now, {}).emitted);
+        }
+        assert.deepStrictEqual(coinEmits.map(c => `${c.rank}${c.suit}`), ['7H'], `Dealer 7♥ must emit despite flying gold coins, got ${JSON.stringify(coinEmits.map(c => c.rank + c.suit))}`);
+
+        // Dealer busts with black K♠ while 8 coins fly every frame AND orange-gold sparkle overlaps K♠!
+        for (let f = 4; f < 8; f++) {
+            now += 34;
+            coinEmits.push(...trk.stepOverlayZone('dealer', makeDealerCoinFrame(f, true), dw, dh, 960, 720, now, {}).emitted);
+        }
+        assert.deepStrictEqual(
+            coinEmits.map(c => `${c.rank}${c.suit}`),
+            ['7H', 'KS'],
+            `Dealer black bust card K♠ must lock in fast under flying gold coins & orange sparkle, got ${JSON.stringify(coinEmits.map(c => c.rank + c.suit))}`
+        );
+        console.log('  [PASS] Gold celebration coin & sparkle filter (0 motion freeze + 0 fake red ink on black bust card K♠)');
     }
 }
 

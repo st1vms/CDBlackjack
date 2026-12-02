@@ -73,8 +73,8 @@
     const zoneCanvas = document.createElement('canvas');
     const zoneCtx = zoneCanvas.getContext('2d', { willReadFrequently: true });
     const thumbCanvas = document.createElement('canvas');
-    thumbCanvas.width = 36;
-    thumbCanvas.height = 46;
+    thumbCanvas.width = 72;
+    thumbCanvas.height = 92;
     const thumbCtx = thumbCanvas.getContext('2d');
     const blackCheckCanvas = document.createElement('canvas');
     blackCheckCanvas.width = 48;
@@ -92,6 +92,7 @@
     );
 
     let lastOverlayTickMs = 0;
+    let lastDealerTickMs = 0;
     let lastHoleTickMs = 0;
     let lastBetTickMs = 0;
     let bettingPhaseActive = false;
@@ -281,6 +282,7 @@
         bettingPhaseActive = false;
         bettingPhaseColor = 'none';
         lastBetTickMs = 0;
+        lastDealerTickMs = 0;
         lastHoleTickMs = 0;
         confirmQueue = [];
         pairedQueue = [];
@@ -299,9 +301,11 @@
             const imgData = rgbaThumbCtx.createImageData(w, h);
             imgData.data.set(rgba);
             rgbaThumbCtx.putImageData(imgData, 0, 0);
-            thumbCtx.fillStyle = '#141820';
-            thumbCtx.fillRect(0, 0, thumbCanvas.width, thumbCanvas.height);
-            thumbCtx.drawImage(rgbaThumbCanvas, 0, 0, w, h, 1, 1, thumbCanvas.width - 2, thumbCanvas.height - 2);
+            const sc = Math.min(96 / Math.max(1, w), 120 / Math.max(1, h));
+            thumbCanvas.width = Math.max(36, Math.round(w * sc));
+            thumbCanvas.height = Math.max(48, Math.round(h * sc));
+            thumbCtx.imageSmoothingEnabled = false;
+            thumbCtx.drawImage(rgbaThumbCanvas, 0, 0, w, h, 0, 0, thumbCanvas.width, thumbCanvas.height);
             return thumbCanvas.toDataURL('image/png');
         } catch (_) {
             return '';
@@ -310,14 +314,16 @@
 
     function makeThumbnailDataUrl(sourceCanvas, box) {
         try {
-            thumbCtx.fillStyle = '#141820';
-            thumbCtx.fillRect(0, 0, thumbCanvas.width, thumbCanvas.height);
             const sx = Math.max(0, Math.floor(box.x - 2));
             const sy = Math.max(0, Math.floor(box.y - 2));
             const sw = Math.min(sourceCanvas.width - sx, Math.ceil(box.w + 4));
             const sh = Math.min(sourceCanvas.height - sy, Math.ceil(box.h + 4));
             if (sw > 2 && sh > 2) {
-                thumbCtx.drawImage(sourceCanvas, sx, sy, sw, sh, 1, 1, thumbCanvas.width - 2, thumbCanvas.height - 2);
+                const sc = Math.min(96 / sw, 120 / sh);
+                thumbCanvas.width = Math.max(36, Math.round(sw * sc));
+                thumbCanvas.height = Math.max(48, Math.round(sh * sc));
+                thumbCtx.imageSmoothingEnabled = false;
+                thumbCtx.drawImage(sourceCanvas, sx, sy, sw, sh, 0, 0, thumbCanvas.width, thumbCanvas.height);
             }
             return thumbCanvas.toDataURL('image/png');
         } catch (_) {
@@ -835,17 +841,23 @@
             }
         }
 
-        // B. ~15 FPS Zone Overlay / Classic Felt path
+        // B1. Fast ~30 FPS Infinite Dealer Overlay path (catches quick Dealer BUST cards before they vanish!)
+        if (presetMode === 'infinite' && cfg.zones.dealer && (nowMs - lastDealerTickMs >= 33)) {
+            lastDealerTickMs = nowMs;
+            const dz = extractZonePixels(gameRect, cfg.zones.dealer, zoneCanvas, zoneCtx, 340);
+            const resD = infiniteTracker.stepOverlayZone('dealer', dz.rgba, dz.w, dz.h, dz.refGameW, dz.refGameH, nowMs, opts);
+            for (const c of resD.emitted) {
+                const thumbUrl = (c.cropRgba && c.cropW && c.cropH)
+                    ? makeThumbnailFromRgba(c.cropRgba, c.cropW, c.cropH)
+                    : makeThumbnailDataUrl(zoneCanvas, c.box);
+                emitConfirmedCard(c, 'dealer', thumbUrl);
+            }
+        }
+
+        // B2. ~15 FPS Player Overlay / Classic Felt path
         if (nowMs - lastOverlayTickMs >= 65) {
             lastOverlayTickMs = nowMs;
             if (presetMode === 'infinite') {
-                if (cfg.zones.dealer) {
-                    const dz = extractZonePixels(gameRect, cfg.zones.dealer, zoneCanvas, zoneCtx, 340);
-                    const resD = infiniteTracker.stepOverlayZone('dealer', dz.rgba, dz.w, dz.h, dz.refGameW, dz.refGameH, nowMs, opts);
-                    for (const c of resD.emitted) {
-                        emitConfirmedCard(c, 'dealer', makeThumbnailDataUrl(zoneCanvas, c.box));
-                    }
-                }
                 if (cfg.zones.player) {
                     const pz = extractZonePixels(gameRect, cfg.zones.player, zoneCanvas, zoneCtx, 340);
                     const resP = infiniteTracker.stepOverlayZone('player', pz.rgba, pz.w, pz.h, pz.refGameW, pz.refGameH, nowMs, opts);
@@ -1358,10 +1370,12 @@
                 if (isW) { d[i] = 0; d[i + 1] = 230; d[i + 2] = 118; }
                 else { d[i] = r * 0.22; d[i + 1] = g * 0.22; d[i + 2] = b * 0.22; }
             } else if (calibDebugMode === 'ink') {
+                const isGold = ModelCore.isGoldCoinOrSparkle && ModelCore.isGoldCoinOrSparkle(r, g, b);
                 const redness = r - Math.max(g, b);
-                const isR = r >= redMinR && redness >= rednessMin && lum < 215;
-                const isB = lum <= (230 - blkOff) && redness < rednessMin - 4 && !(g > r + 12);
-                if (isR) { d[i] = 255; d[i + 1] = 55; d[i + 2] = 75; }
+                const isR = !isGold && r >= redMinR && redness >= rednessMin && lum < 215;
+                const isB = !isGold && lum <= (230 - blkOff) && redness < rednessMin - 4 && !(g > r + 12);
+                if (isGold) { d[i] = 72; d[i + 1] = 64; d[i + 2] = 36; }
+                else if (isR) { d[i] = 255; d[i + 1] = 55; d[i + 2] = 75; }
                 else if (isB) { d[i] = 56; d[i + 1] = 189; d[i + 2] = 248; }
                 else if (isW) { d[i] = 235; d[i + 1] = 238; d[i + 2] = 244; }
                 else { d[i] = r * 0.2; d[i + 1] = g * 0.2; d[i + 2] = b * 0.2; }
@@ -1397,6 +1411,7 @@
         setSld('calibSldMinBoxConf', 'calibValMinBoxConf', tr.minBoxConf ?? 0.50, 2);
         setSld('calibSldHoleFrames', 'calibValHoleFrames', tr.holeConfirmFrames ?? 4, 0);
         setSld('calibSldHoleDelay', 'calibValHoleDelay', tr.holeEmitDelayMs ?? 1900, 0);
+        setSld('calibSldDealerFrames', 'calibValDealerFrames', tr.dealerConfirmFrames ?? 2, 0);
 
         const isClassic = (presetMode === 'classic');
         const classicBox = document.getElementById('calibClassicSeatsBox');
@@ -1548,7 +1563,7 @@
                 dealer: 'DEALER OVERLAY',
                 player: 'PLAYER OVERLAY',
                 hole: 'FAST HOLE',
-                bets: 'PLACE BETS BAR',
+                bets: 'PLACE BETS ZONE',
                 dealerFelt: 'DEALER FELT',
                 playerArc: '7-SEAT FELT ARC'
             };
@@ -1594,11 +1609,16 @@
                 let lbl = zoneLabels[key] || key;
                 if (key === 'bets') {
                     if (isBetsDisabled) {
-                        lbl = 'PLACE BETS BAR [OFF]';
+                        lbl = 'PLACE BETS ZONE [OFF]';
                     } else if (previewBettingInfo) {
+                        const modeTag = previewBettingInfo.uiMode === 'chips'
+                            ? 'CHIPS'
+                            : (previewBettingInfo.uiMode === 'ring'
+                                ? previewBettingInfo.barColor.toUpperCase()
+                                : `${previewBettingInfo.barColor.toUpperCase()} ${Math.round(previewBettingInfo.barFrac * 100)}%`);
                         lbl = previewBettingInfo.active
-                            ? `BETS [ACTIVE · ${previewBettingInfo.barColor.toUpperCase()} ${Math.round(previewBettingInfo.barFrac * 100)}% — HOLE PAUSED]`
-                            : 'PLACE BETS BAR [idle]';
+                            ? `BETS [ACTIVE · ${modeTag} — HOLE PAUSED]`
+                            : 'PLACE BETS ZONE [idle — bar / chips / timer]';
                     }
                 } else if (isHoleDisabled) {
                     lbl = 'FAST HOLE [OFF — enable Fast Hole]';
@@ -1982,6 +2002,7 @@
         bindCalibSlider('calibSldMinBoxConf', 'calibValMinBoxConf', 'tracker', 'minBoxConf', true, 2);
         bindCalibSlider('calibSldHoleFrames', 'calibValHoleFrames', 'tracker', 'holeConfirmFrames', false, 0);
         bindCalibSlider('calibSldHoleDelay', 'calibValHoleDelay', 'tracker', 'holeEmitDelayMs', false, 0);
+        bindCalibSlider('calibSldDealerFrames', 'calibValDealerFrames', 'tracker', 'dealerConfirmFrames', false, 0);
         if (btnEmptyFelt) btnEmptyFelt.addEventListener('click', () => {
             captureEmptyClassicFeltNow();
             renderCalibrationPreview();

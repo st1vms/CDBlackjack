@@ -146,6 +146,7 @@
             },
             tracker: {
                 confirmFrames: 3,
+                dealerConfirmFrames: 2,
                 motionMeanMax: 3.5,
                 motionBlockMax: 12.0,
                 emptyClearMs: 550,
@@ -269,24 +270,36 @@
     }
 
     // Fast 2x2 subsampled motion estimator (< 0.08ms on 640x240)
-    function measureFastMotion(prevSubLums, rgba, w, h) {
+    // When opts.ignoreGold is true, Evolution "YOU WIN" golden celebration coins & sparkles
+    // carry forward the pre-coin background luma so flying coins NEVER freeze card recognition!
+    function measureFastMotion(prevSubLums, rgba, w, h, opts) {
+        const ignoreGold = !!(opts && opts.ignoreGold);
         const sw = (w >> 1) || 1;
         const sh = (h >> 1) || 1;
         const subLen = sw * sh;
         const curSub = new Uint8Array(subLen);
+        const hasPrev = !!(prevSubLums && prevSubLums.length === subLen);
         let idx = 0;
         for (let sy = 0; sy < sh; sy++) {
             const y = sy << 1;
             const rowOff = y * w * 4;
             for (let sx = 0; sx < sw; sx++) {
                 const i = rowOff + (sx << 1) * 4;
-                curSub[idx++] = (0.299 * rgba[i] + 0.587 * rgba[i + 1] + 0.114 * rgba[i + 2]) | 0;
+                const r = rgba[i], g = rgba[i + 1], b = rgba[i + 2];
+                if (ignoreGold && isGoldCoinOrSparkle(r, g, b)) {
+                    curSub[idx] = (hasPrev && prevSubLums[idx] !== 255) ? prevSubLums[idx] : 255;
+                } else {
+                    const lum = (0.299 * r + 0.587 * g + 0.114 * b) | 0;
+                    curSub[idx] = lum >= 255 ? 254 : lum;
+                }
+                idx++;
             }
         }
-        if (!prevSubLums || prevSubLums.length !== subLen) {
+        if (!hasPrev) {
             return { curSubLums: curSub, meanDiff: 99, maxBlockDiff: 99 };
         }
         let totalDiff = 0;
+        let validPx = 0;
         let maxBlockDiff = 0;
         const B = 8; // 8x8 in 2x-subsampled space == 16x16 in full space
         for (let by = 0; by < sh; by += B) {
@@ -297,11 +310,15 @@
                 for (let y = by; y < yEnd; y++) {
                     const rOff = y * sw;
                     for (let x = bx; x < xEnd; x++) {
-                        bSum += Math.abs(curSub[rOff + x] - prevSubLums[rOff + x]);
+                        const c = curSub[rOff + x];
+                        const p = prevSubLums[rOff + x];
+                        if (c === 255 || p === 255) continue;
+                        bSum += Math.abs(c - p);
                         bCnt++;
                     }
                 }
                 totalDiff += bSum;
+                validPx += bCnt;
                 if (bCnt >= 16) {
                     const bm = bSum / bCnt;
                     if (bm > maxBlockDiff) maxBlockDiff = bm;
@@ -310,7 +327,7 @@
         }
         return {
             curSubLums: curSub,
-            meanDiff: totalDiff / Math.max(1, subLen),
+            meanDiff: totalDiff / Math.max(1, validPx),
             maxBlockDiff
         };
     }
@@ -320,6 +337,17 @@
     // -----------------------------------------------------------------------
     function pixelLum(r, g, b) {
         return 0.299 * r + 0.587 * g + 0.114 * b;
+    }
+
+    // Filters Evolution "YOU WIN" golden celebration coins and warm amber/orange starburst sparkles:
+    // Yellow/gold/orange-amber hues (high R & G with G significantly above B) are strictly disjoint
+    // from playing card colors (neutral white paper, neutral black ink, and crimson ♥/♦ red ink where G ≈ B).
+    function isGoldCoinOrSparkle(r, g, b) {
+        if (r < 120 || g < 88) return false;
+        const rb = r - b;
+        const gb = g - b;
+        if (rb < 30 || gb < 24) return false;
+        return (gb / Math.max(1, rb)) >= 0.34;
     }
 
     function isWhitePaper(r, g, b, lumMin, satMax) {
@@ -782,10 +810,33 @@
             }
         }
 
+        // Heal bright gold celebration coin/sparkle patches over an already-verified white card
+        // (only if real neutral card paper exists, so standalone gold coins on dark felt are NEVER accepted!)
+        if (whiteCount >= Math.max(20, Math.round(area * 0.12))) {
+            const goldBridgeLum = Math.max(158, paperLumMin - 14);
+            let healed = 0;
+            for (let ly = 0; ly < rh; ly++) {
+                const y = y0 + ly;
+                for (let lx = 0; lx < rw; lx++) {
+                    const p = ly * rw + lx;
+                    if (whiteMask[p]) continue;
+                    const x = x0 + lx;
+                    const idx = (y * lw + x) * 4;
+                    if (lums[p] >= goldBridgeLum && isGoldCoinOrSparkle(localRgba[idx], localRgba[idx + 1], localRgba[idx + 2])) {
+                        whiteMask[p] = 1;
+                        healed++;
+                    }
+                }
+            }
+            if (healed > 0) {
+                whiteFrac = (whiteCount + healed) / Math.max(1, area);
+            }
+        }
+
         if (!o.forceExtract) {
             const minWPx = typeof o.minWhitePx === 'number' ? o.minWhitePx : 36;
             const minWFrac = typeof o.minWhiteFrac === 'number' ? o.minWhiteFrac : 0.20;
-            if (whiteCount < minWPx || whiteFrac < minWFrac) return null;
+            if (whiteCount < Math.max(20, Math.round(minWPx * 0.65)) || whiteFrac < minWFrac) return null;
         }
 
         const paperLum = whiteCount > 0 ? (brightSum / whiteCount) : 232;
@@ -855,6 +906,7 @@
                 const r = localRgba[idx], g = localRgba[idx + 1], b = localRgba[idx + 2];
                 const lum = lums[p];
                 if (g > r + feltGreenDelta && g > b + 6) continue;
+                if (isGoldCoinOrSparkle(r, g, b)) continue;
 
                 const maxGB = g > b ? g : b;
                 const redness = r - maxGB;
@@ -923,6 +975,7 @@
                 }
                 const idx = (y * lw + x) * 4;
                 const r = localRgba[idx], g = localRgba[idx + 1], b = localRgba[idx + 2];
+                if (isGoldCoinOrSparkle(r, g, b)) continue;
                 const lum = lums[p];
                 const redness = r - (g > b ? g : b);
                 if (color === 'R') {
@@ -1125,6 +1178,7 @@
             const r = localRgba[idx], g = localRgba[idx + 1], b = localRgba[idx + 2];
             const lum = lums[p];
             if (g > r + feltGreenDelta && g > b + 6) return { ink: 0, chr: 0 };
+            if (isGoldCoinOrSparkle(r, g, b)) return { ink: 0, chr: 0 };
             const maxGB = g > b ? g : b;
             const redness = r - maxGB;
             const mx = r > maxGB ? r : maxGB;
@@ -1997,6 +2051,17 @@
         const rot = (rng() * 2 - 1) * (isClassic ? 0.24 : 0.07);
         const contrast = 0.85 + rng() * 0.30;
         const grid = shiftScaleRotateGrid(baseRank20x24, RANK_W, RANK_H, dx, dy, scale, rot, 0.035, contrast, rng);
+        // Randomly mask a small 3x3..4x4 sparkle/coin occlusion patch (~22% of augmented copies)
+        // so the trained model stays confident even when a filtered gold coin overlaps part of a digit!
+        if (rng() < 0.22) {
+            const mw = 3 + (rng() < 0.45 ? 1 : 0);
+            const mh = 3 + (rng() < 0.45 ? 1 : 0);
+            const mx0 = Math.floor(rng() * (RANK_W - mw));
+            const my0 = Math.floor(rng() * (RANK_H - mh));
+            for (let yy = my0; yy < my0 + mh; yy++) {
+                for (let xx = mx0; xx < mx0 + mw; xx++) grid[yy * RANK_W + xx] = 0;
+            }
+        }
         const out = new Float32Array(RANK_FEAT_DIM);
         out.set(normalizeVec(grid), 0);
         for (let k = RANK_PIXELS; k < RANK_FEAT_DIM; k++) {
@@ -2015,6 +2080,15 @@
         const rot = (rng() * 2 - 1) * (isClassic ? 0.26 : 0.08);
         const contrast = 0.85 + rng() * 0.30;
         const grid = shiftScaleRotateGrid(baseSuit16x16, SUIT_N, SUIT_N, dx, dy, scale, rot, 0.035, contrast, rng);
+        if (rng() < 0.22) {
+            const mw = 3;
+            const mh = 3;
+            const mx0 = Math.floor(rng() * (SUIT_N - mw));
+            const my0 = Math.floor(rng() * (SUIT_N - mh));
+            for (let yy = my0; yy < my0 + mh; yy++) {
+                for (let xx = mx0; xx < mx0 + mw; xx++) grid[yy * SUIT_N + xx] = 0;
+            }
+        }
         const out = new Float32Array(SUIT_FEAT_DIM);
         out.set(normalizeVec(grid), 0);
         for (let k = SUIT_PIXELS; k < SUIT_FEAT_DIM; k++) {
@@ -2583,7 +2657,7 @@
                     const lum = pixelLum(rgba[i], rgba[i + 1], rgba[i + 2]);
                     const sat = Math.max(rgba[i], rgba[i + 1], rgba[i + 2]) - Math.min(rgba[i], rgba[i + 1], rgba[i + 2]);
                     tot++;
-                    if (lum >= colBrightCut && sat <= 36) bwCnt++;
+                    if (lum >= colBrightCut && (sat <= 36 || isGoldCoinOrSparkle(rgba[i], rgba[i + 1], rgba[i + 2]))) bwCnt++;
                 }
                 colBrightFrac[lx] = tot > 0 ? (bwCnt / tot) : 0;
             }
@@ -2642,7 +2716,8 @@
                     const lum = pixelLum(r, g, b);
                     const relY = (y - rawComp.y0) / ch;
                     if (relY >= 0.42 && relY <= 0.64) { sumMid += lum; cntMid++; }
-                    if (lum < colInkLumCut || (r > colRedRMin && (r - Math.max(g, b)) > colRedCut)) inkPx++;
+                    if (!isGoldCoinOrSparkle(r, g, b) &&
+                        (lum < colInkLumCut || (r > colRedRMin && (r - Math.max(g, b)) > colRedCut))) inkPx++;
                 }
                 colMidLum[lx] = cntMid > 0 ? sumMid / cntMid : 255;
                 if (inkPx >= 2) colHasInk[lx] = 1;
@@ -3342,8 +3417,9 @@
                         for (let y = bandTop; y <= bandBot; y++) {
                             const pi = (y * cW + cx) * 4;
                             const rr = cRgba[pi], gg = cRgba[pi + 1], bb = cRgba[pi + 2];
-                            if (isWhitePaper(rr, gg, bb, seamWhiteLum, baseSat) ||
-                                (rr >= rMinR && (rr - (gg > bb ? gg : bb)) >= rDelta)) {
+                            if (!isGoldCoinOrSparkle(rr, gg, bb) &&
+                                (isWhitePaper(rr, gg, bb, seamWhiteLum, baseSat) ||
+                                (rr >= rMinR && (rr - (gg > bb ? gg : bb)) >= rDelta))) {
                                 cardPx++;
                             }
                         }
@@ -3869,7 +3945,249 @@
             }
         }
 
-        return bestBand || { active: false, barColor: 'none', barFrac: 0, confidence: 0, barRowY: -1, barH: 0 };
+        if (bestBand) return bestBand;
+
+        // -------------------------------------------------------------------
+        // Desktop Evolution Betting UI Detectors (no horizontal progress bar):
+        //   Variant 2: Multi-color horizontal Casino Chip Tray (1, 5, 25, 100, 500, 1000, REPEAT)
+        //   Variant 3: Hollow Circular Countdown Ring (12..1) + crisp white "PLACE YOUR BETS" text
+        // Strictly rejects live-play dealer arms/dresses, blue/gold studio wall, "WAIT FOR NEXT GAME",
+        // and "AUTO-DECISION: STAND" (which has only a single solid filled red '-' square).
+        // -------------------------------------------------------------------
+        const totalPx = w * h;
+        const whiteMask = sharedScratch.u8('bp_wmask', totalPx);
+        const chipHue = sharedScratch.u8('bp_chue', totalPx); // 0=none,1=red,2=green,3=purple,4=gold,5=blue
+        const rowWTrans = sharedScratch.i32('bp_wtr', h);
+
+        for (let y = 0; y < h; y++) {
+            const ro = y * w;
+            let trans = 0;
+            let prevW = 0;
+            for (let x = 0; x < w; x++) {
+                const i = (ro + x) * 4;
+                const r = rgba[i], g = rgba[i + 1], b = rgba[i + 2];
+                const mx = r > g ? (r > b ? r : b) : (g > b ? g : b);
+                const mn = r < g ? (r < b ? r : b) : (g < b ? g : b);
+                const sat = mx - mn;
+                const lum = lumBuf[ro + x];
+
+                const isW = (lum >= 184 && sat <= 38) ? 1 : 0;
+                whiteMask[ro + x] = isW;
+                if (isW && !prevW) trans++;
+                prevW = isW;
+
+                let ch = 0;
+                if (r >= 134 && (r - g) >= 46 && (r - b) >= 54 && g <= 118 && b <= 114) ch = 1;      // Red (5 / REPEAT)
+                else if (g >= 90 && (g - r) >= 18 && (g - b) >= 16) ch = 2;                          // Green (25)
+                else if (b >= 115 && r >= 78 && (b - g) >= 22 && (r - g) >= 8 && g <= 130) ch = 3;   // Purple (500)
+                else if (r >= 148 && g >= 112 && b <= 96 && (r - b) >= 64 && (g - b) >= 36 && (r - g) <= 68) ch = 4; // Gold (1000)
+                else if (b >= 128 && (b - r) >= 32 && (b - g) >= 12 && r <= 118) ch = 5;             // Blue (0.5 / 10)
+                chipHue[ro + x] = ch;
+            }
+            rowWTrans[y] = trans;
+        }
+
+        // Helper: detect crisp uppercase white UI text band ("PLACE YOUR BETS" / "LAST BETS")
+        // Real lettering has high horizontal white rising transitions (>= 8/row) unlike smooth white arms/dresses.
+        let textBand = null;
+        {
+            const minTxtH = Math.max(3, Math.round(h * 0.035));
+            const maxTxtH = Math.max(22, Math.round(h * 0.28));
+            let ty = 1;
+            while (ty < h - 1) {
+                const okTxtRow = rowWTrans[ty] >= 6 && rowWhite[ty] >= Math.max(6, Math.round(w * 0.02)) && rowWhite[ty] <= Math.round(w * 0.55);
+                if (!okTxtRow) { ty++; continue; }
+                const ty0 = ty;
+                let sumTr = 0, peakTr = 0, sumW = 0;
+                while (ty < h - 1 && rowWTrans[ty] >= 4 && rowWhite[ty] >= 4 && rowWhite[ty] <= Math.round(w * 0.58)) {
+                    sumTr += rowWTrans[ty];
+                    if (rowWTrans[ty] > peakTr) peakTr = rowWTrans[ty];
+                    sumW += rowWhite[ty];
+                    ty++;
+                }
+                const ty1 = ty - 1;
+                const th = ty1 - ty0 + 1;
+                if (th >= minTxtH && th <= maxTxtH) {
+                    const meanTr = sumTr / th;
+                    const inWFrac = sumW / (th * w);
+                    let outW = 0, outCnt = 0;
+                    for (let d = 2; d <= 5; d++) {
+                        if (ty0 - d >= 0) { outW += rowWhite[ty0 - d] / w; outCnt++; }
+                        if (ty1 + d < h) { outW += rowWhite[ty1 + d] / w; outCnt++; }
+                    }
+                    const outWFrac = outCnt > 0 ? (outW / outCnt) : 0;
+                    if (meanTr >= 6.5 && peakTr >= 8 && sumW >= 22 && inWFrac >= 0.016 && inWFrac <= 0.44 &&
+                        outWFrac <= Math.max(0.02, inWFrac * 0.48)) {
+                        if (!textBand || peakTr > textBand.peakTr) {
+                            textBand = { found: true, y0: ty0, y1: ty1, peakTr, meanTr };
+                        }
+                    }
+                }
+            }
+        }
+
+        // Variant 2: Horizontal Multi-Color Betting Chip Tray
+        if (h >= 24 && w >= 60) {
+            const chipBandH = Math.max(10, Math.min(Math.round(h * 0.40), Math.round(h * 0.28)));
+            const stepY = Math.max(2, Math.round(h * 0.05));
+            const minChipW = Math.max(5, Math.round(w * 0.025));
+            const maxChipW = Math.max(16, Math.round(w * 0.23));
+            const minChipPx = Math.max(14, Math.round(chipBandH * w * 0.0042));
+            const gapBridge = Math.max(3, Math.round(w * 0.018));
+            const minSepX = Math.max(8, w * 0.05);
+            const colCnt = sharedScratch.i32('bp_ccnt', w);
+
+            let bestChipRes = null;
+            for (let y0 = 0; y0 <= h - chipBandH; y0 += stepY) {
+                const y1 = y0 + chipBandH - 1;
+                let bandWhitePx = 0;
+                for (let ry = y0; ry <= y1; ry++) bandWhitePx += rowWhite[ry];
+                const bandWhiteFrac = bandWhitePx / (chipBandH * w);
+                if (bandWhiteFrac < 0.015) continue;
+
+                const foundClusters = [];
+                for (let hueId = 1; hueId <= 5; hueId++) {
+                    colCnt.fill(0, 0, w);
+                    for (let ry = y0; ry <= y1; ry++) {
+                        const ro = ry * w;
+                        for (let x = 0; x < w; x++) {
+                            if (chipHue[ro + x] === hueId) colCnt[x]++;
+                        }
+                    }
+                    // Find best compact chip-sized horizontal cluster for this hue
+                    let bestCl = null;
+                    let sx = -1, ex = -1, gap = 0, pxTot = 0;
+                    const flushCl = () => {
+                        if (sx >= 0) {
+                            const cw = ex - sx + 1;
+                            if (cw >= minChipW && cw <= maxChipW && pxTot >= minChipPx) {
+                                if (!bestCl || pxTot > bestCl.px) {
+                                    bestCl = { hueId, cx: (sx + ex) * 0.5, cw, px: pxTot };
+                                }
+                            }
+                        }
+                        sx = -1; ex = -1; gap = 0; pxTot = 0;
+                    };
+                    for (let x = 0; x < w; x++) {
+                        if (colCnt[x] >= 2) {
+                            if (sx < 0) sx = x;
+                            ex = x;
+                            gap = 0;
+                            pxTot += colCnt[x];
+                        } else if (sx >= 0) {
+                            gap++;
+                            if (gap > gapBridge) flushCl();
+                        }
+                    }
+                    flushCl();
+                    if (bestCl) foundClusters.push(bestCl);
+                }
+
+                // Deduplicate horizontally overlapping hues so one mixed-color object can't count twice
+                foundClusters.sort((a, b) => b.px - a.px);
+                const distinct = [];
+                for (const cl of foundClusters) {
+                    if (!distinct.some(d => Math.abs(d.cx - cl.cx) < minSepX)) {
+                        distinct.push(cl);
+                    }
+                }
+
+                const hasText = !!(textBand && textBand.found);
+                const strongTray = distinct.length >= 3;
+                const textPlusTray = distinct.length >= 2 && hasText;
+                if (strongTray || textPlusTray) {
+                    const conf = Math.min(0.99,
+                        0.62 +
+                        Math.min(0.24, distinct.length * 0.08) +
+                        (hasText ? 0.12 : 0)
+                    );
+                    if (!bestChipRes || conf > bestChipRes.confidence) {
+                        bestChipRes = {
+                            active: true,
+                            barColor: 'chips',
+                            barFrac: Number(Math.min(1.0, distinct.length / 4).toFixed(3)),
+                            confidence: Number(conf.toFixed(3)),
+                            barRowY: y0,
+                            barH: chipBandH,
+                            uiMode: 'chips'
+                        };
+                    }
+                }
+            }
+            if (bestChipRes) return bestChipRes;
+        }
+
+        // Variant 3: Hollow Circular Countdown Timer Ring (12..1) above crisp "PLACE YOUR BETS" text
+        if (textBand && textBand.found && textBand.y0 >= 6) {
+            const scanMaxY = Math.min(h - 1, textBand.y0 + 1);
+            const colTotals = [0, 0, 0, 0];
+            for (let y = 0; y <= scanMaxY; y++) {
+                colTotals[1] += rowG[y];
+                colTotals[2] += rowY[y];
+                colTotals[3] += rowR[y];
+            }
+            let ringDom = 0, ringMax = 0;
+            for (let c = 1; c <= 3; c++) {
+                if (colTotals[c] > ringMax) { ringMax = colTotals[c]; ringDom = c; }
+            }
+            if (ringDom > 0 && ringMax >= 18) {
+                let rx0 = w, rx1 = -1, ry0 = h, ry1 = -1;
+                const matchRing = (r, g, b) => {
+                    if (ringDom === 1) return (g >= 102 && (g - r) >= 12 && (g - b) >= 24) || (g >= 118 && r >= 92 && (g - b) >= 38 && (r - b) >= 18 && (g - r) >= -10);
+                    if (ringDom === 2) return r >= 122 && g >= 104 && b <= 116 && (r - b) >= 34 && (g - b) >= 26 && Math.abs(r - g) <= 58;
+                    return r >= 138 && (r - g) >= 46 && (r - b) >= 54 && g <= 112 && b <= 108;
+                };
+                for (let y = 0; y <= scanMaxY; y++) {
+                    const ro = y * w;
+                    for (let x = 0; x < w; x++) {
+                        const i = (ro + x) * 4;
+                        if (matchRing(rgba[i], rgba[i + 1], rgba[i + 2])) {
+                            if (x < rx0) rx0 = x;
+                            if (x > rx1) rx1 = x;
+                            if (y < ry0) ry0 = y;
+                            if (y > ry1) ry1 = y;
+                        }
+                    }
+                }
+                const rw = rx1 - rx0 + 1;
+                const rh = ry1 - ry0 + 1;
+                const minRingW = Math.max(10, Math.round(h * 0.14));
+                const maxRingW = Math.min(Math.round(w * 0.44), Math.round(h * 1.15));
+                if (rw >= minRingW && rw <= maxRingW && rh >= Math.max(6, Math.round(h * 0.08)) && rh <= Math.round(h * 0.72)) {
+                    // Hollow interior check: rejects solid filled red '-' AUTO-DECISION square!
+                    const ix0 = rx0 + Math.round(rw * 0.26);
+                    const ix1 = rx1 - Math.round(rw * 0.26);
+                    const iy0 = ry0 + Math.round(rh * 0.22);
+                    const iy1 = ry1 - Math.round(rh * 0.22);
+                    let coreTot = 0, coreRing = 0, coreContent = 0;
+                    for (let y = iy0; y <= iy1; y++) {
+                        const ro = y * w;
+                        for (let x = ix0; x <= ix1; x++) {
+                            const i = (ro + x) * 4;
+                            const r = rgba[i], g = rgba[i + 1], b = rgba[i + 2];
+                            coreTot++;
+                            if (matchRing(r, g, b)) coreRing++;
+                            else if (whiteMask[ro + x] || lumBuf[ro + x] <= 125) coreContent++;
+                        }
+                    }
+                    const coreRingFrac = coreTot > 0 ? (coreRing / coreTot) : 1;
+                    const coreContentFrac = coreTot > 0 ? (coreContent / coreTot) : 0;
+                    if (coreTot >= 9 && coreRingFrac <= 0.24 && coreContentFrac >= 0.22) {
+                        return {
+                            active: true,
+                            barColor: 'ring:' + colNames[ringDom],
+                            barFrac: 1.0,
+                            confidence: 0.90,
+                            barRowY: ry0,
+                            barH: rh,
+                            uiMode: 'ring'
+                        };
+                    }
+                }
+            }
+        }
+
+        return { active: false, barColor: 'none', barFrac: 0, confidence: 0, barRowY: -1, barH: 0 };
     }
 
     function detectInfiniteHoleZone(rgba, w, h, model, config, opts) {
@@ -3885,6 +4203,7 @@
                 const r = rgba[i], g = rgba[i + 1], b = rgba[i + 2];
                 const lum = pixelLum(r, g, b);
                 if (r > g && (r - b) > 28 && lum < 208) continue;
+                if (isGoldCoinOrSparkle(r, g, b)) continue;
                 if (isWhitePaper(r, g, b, holeLumMin, holeSatMax)) {
                     mask[y * w + x] = 1;
                 }
@@ -4356,7 +4675,7 @@
             const model = getModel ? getModel() : null;
             const emitted = [];
 
-            const mot = measureFastMotion(holeState.prevSubLums, rgba, w, h);
+            const mot = measureFastMotion(holeState.prevSubLums, rgba, w, h, { ignoreGold: true });
             holeState.prevSubLums = mot.curSubLums;
 
             // While PLACE YOUR BETS / LAST BETS UI is displayed, the dealer is scooping finished
@@ -4511,38 +4830,194 @@
             return readyHole;
         }
 
+        function isConfirmedSlotPhysicallyPresent(rgba, w, h, box, cc) {
+            if (!box || box.w < 6 || box.h < 8) return false;
+            const x0 = Math.max(0, Math.floor(box.x));
+            const y0 = Math.max(0, Math.floor(box.y));
+            const x1 = Math.min(w - 1, Math.ceil(box.x + box.w));
+            const y1 = Math.min(h - 1, Math.ceil(box.y + box.h));
+            const area = (x1 - x0) * (y1 - y0);
+            if (area < 30) return false;
+            const baseLum = typeof cc.paperLumMin === 'number' ? cc.paperLumMin : 178;
+            const baseSat = typeof cc.paperSatMax === 'number' ? cc.paperSatMax : 44;
+            const whiteLumCut = Math.max(110, baseLum - 58);
+            const whiteSatMax = Math.max(40, baseSat + 4);
+            const redMinR = typeof cc.redMinR === 'number' ? cc.redMinR : 100;
+            const rednessMin = typeof cc.rednessMin === 'number' ? cc.rednessMin : 28;
+            let whitePx = 0, whiteLumSum = 0, redPx = 0;
+            for (let y = y0; y < y1; y++) {
+                const ro = y * w;
+                for (let x = x0; x < x1; x++) {
+                    const i = (ro + x) * 4;
+                    const r = rgba[i], g = rgba[i + 1], b = rgba[i + 2];
+                    const lum = pixelLum(r, g, b);
+                    const mx = r > g ? (r > b ? r : b) : (g > b ? g : b);
+                    const mn = r < g ? (r < b ? r : b) : (g < b ? g : b);
+                    if (lum >= whiteLumCut && (mx - mn) <= whiteSatMax) {
+                        whitePx++;
+                        whiteLumSum += lum;
+                    } else if (!isGoldCoinOrSparkle(r, g, b) && r >= redMinR && (r - (g > b ? g : b)) >= rednessMin && lum < 215) {
+                        redPx++;
+                    }
+                }
+            }
+            const whiteFrac = whitePx / area;
+            if (whiteFrac < 0.24) return false;
+            const meanWhite = whiteLumSum / Math.max(1, whitePx);
+            const darkInkCut = Math.max(60, meanWhite - 46);
+            let darkPx = 0;
+            for (let y = y0; y < y1; y++) {
+                const ro = y * w;
+                for (let x = x0; x < x1; x++) {
+                    const i = (ro + x) * 4;
+                    const lum = pixelLum(rgba[i], rgba[i + 1], rgba[i + 2]);
+                    if (lum <= darkInkCut) darkPx++;
+                }
+            }
+            return ((redPx + darkPx) / area) >= 0.015;
+        }
+
+        function snapshotBoxRgba(rgba, w, h, box) {
+            if (!rgba || !box || box.w < 4 || box.h < 4) return null;
+            const cx0 = Math.max(0, Math.floor(box.x) - 2);
+            const cy0 = Math.max(0, Math.floor(box.y) - 2);
+            const cx1 = Math.min(w, Math.ceil(box.x + box.w) + 2);
+            const cy1 = Math.min(h, Math.ceil(box.y + box.h) + 2);
+            const cropW = Math.max(1, cx1 - cx0);
+            const cropH = Math.max(1, cy1 - cy0);
+            const cropRgba = new Uint8ClampedArray(cropW * cropH * 4);
+            for (let ry = 0; ry < cropH; ry++) {
+                const srcOff = ((cy0 + ry) * w + cx0) * 4;
+                cropRgba.set(rgba.subarray(srcOff, srcOff + cropW * 4), ry * cropW * 4);
+            }
+            return { cropRgba, cropW, cropH };
+        }
+
         function stepOverlayZone(zoneKey, rgba, w, h, refGameW, refGameH, nowMs, opts) {
             const cfg = getConfig ? getConfig() : createDefaultConfig('infinite');
             const tr = cfg.tracker || {};
             const model = getModel ? getModel() : null;
             const st = zoneState[zoneKey];
+            const isDealerZone = (zoneKey === 'dealer');
             const emitted = [];
 
-            const mot = measureFastMotion(st.prevSubLums, rgba, w, h);
+            const cooldownMs = tr.sameCardCooldownMs || 900;
+            const nccMin = tr.sameSlotNccMin || 0.60;
+
+            const commitOverlaySlot = (sl, cardRef) => {
+                if (!sl || sl.confirmed) return;
+                sl.confirmed = true;
+                const isDup = st.recentCommitted.some(rc =>
+                    (nowMs - rc.ts) < cooldownMs &&
+                    rc.color === sl.color &&
+                    boxIoU(rc.box, sl.box) >= 0.45 &&
+                    rc.appearanceHash && sl.appearanceHash &&
+                    nccScore(rc.appearanceHash, sl.appearanceHash) >= nccMin
+                );
+                if (isDup) return;
+
+                const suitThresh = typeof tr.suitConfMin === 'number' ? tr.suitConfMin : 0.65;
+                const rankThresh = typeof tr.rankConfMin === 'number' ? tr.rankConfMin : 0.50;
+                let emitSuit = sl.suit;
+                if (SUITS.includes(emitSuit) && (sl.suitConf || 0) < suitThresh) emitSuit = sl.color || emitSuit;
+                const emitRank = (sl.rank && (sl.rankConf || 0) >= rankThresh) ? sl.rank : '';
+                const finalCard = Object.assign({}, cardRef || sl.latestCard || {}, {
+                    box: sl.box,
+                    color: sl.color,
+                    suit: emitSuit,
+                    suitConf: sl.suitConf,
+                    rank: emitRank,
+                    rankConf: sl.rankConf
+                });
+                let alreadyEmittedByHole = false;
+                if (zoneKey === 'player' || zoneKey === 'dealer') {
+                    const holeMemWin = Math.max(4800, tr.holeDedupWindowMs || 3800);
+                    recentHoleEmits = recentHoleEmits.filter(rh => (nowMs - rh.ts) <= holeMemWin);
+                    let hIdx = pendingHoleEmits.findIndex(ph => doesCardMatchHole(finalCard, ph.card, false));
+                    if (hIdx < 0) hIdx = pendingHoleEmits.findIndex(ph => doesCardMatchHole(finalCard, ph.card, true));
+                    if (hIdx >= 0) {
+                        // Overlay confirmed before Hole timer expired -> absorb pending Hole emit
+                        pendingHoleEmits.splice(hIdx, 1);
+                    } else {
+                        // Hole already emitted this exact card a moment ago -> consume 1 entry & suppress duplicate!
+                        let rIdx = recentHoleEmits.findIndex(rh => doesCardMatchHole(finalCard, rh.card, false));
+                        if (rIdx < 0) {
+                            rIdx = recentHoleEmits.findIndex(rh =>
+                                (nowMs - rh.ts) <= 2800 && doesCardMatchHole(finalCard, rh.card, true)
+                            );
+                        }
+                        if (rIdx >= 0) {
+                            recentHoleEmits.splice(rIdx, 1);
+                            alreadyEmittedByHole = true;
+                        }
+                    }
+                    if (!alreadyEmittedByHole) {
+                        recentPlayerCommits.push({ card: finalCard, ts: nowMs });
+                    }
+                }
+                st.recentCommitted.push({
+                    box: sl.box,
+                    color: sl.color,
+                    appearanceHash: sl.appearanceHash,
+                    ts: nowMs
+                });
+                if (!alreadyEmittedByHole) {
+                    emitted.push(finalCard);
+                }
+            };
+
+            const mot = measureFastMotion(st.prevSubLums, rgba, w, h, { ignoreGold: true });
             st.prevSubLums = mot.curSubLums;
 
-            if (mot.meanDiff > (tr.motionMeanMax || 3.5) || mot.maxBlockDiff > (tr.motionBlockMax || 12.0)) {
+            // Dealer overlay is crisp 2D upright UI (no perspective split/fanning), and BUST cards vanish quickly:
+            // allow slightly more tolerance for the BUST/score badge animation below the cards and only 1 settle tick!
+            const motMeanMax = (tr.motionMeanMax || 3.5) * (isDealerZone ? 1.6 : 1.0);
+            const motBlockMax = (tr.motionBlockMax || 12.0) * (isDealerZone ? 1.4 : 1.0);
+            if (mot.meanDiff > motMeanMax || mot.maxBlockDiff > motBlockMax) {
                 st.stableFrames = 0;
                 return { emitted, activeCards: [] };
             }
             st.stableFrames++;
-            if (st.stableFrames < 2) return { emitted, activeCards: [] };
+            if (st.stableFrames < (isDealerZone ? 1 : 2)) return { emitted, activeCards: [] };
 
             const detOpts = Object.assign({}, opts, { minInk: 24.0, minWhitePx: 60 });
-            const cards = zoneKey === 'dealer'
+            const cards = isDealerZone
                 ? detectInfiniteDealerZone(rgba, w, h, refGameW, refGameH, model, cfg, detOpts)
                 : detectInfinitePlayerZone(rgba, w, h, refGameW, refGameH, model, cfg, detOpts);
 
-            const dealerStillActive = (zoneKey === 'player' && !bettingActive && zoneState.dealer.slots.some(s => s.confirmed));
-            const emptyClearMs = dealerStillActive
+            const peerKey = (zoneKey === 'player') ? 'dealer' : 'player';
+            const peerStillActive = (!bettingActive && zoneState[peerKey].slots.some(s => s.confirmed));
+            const emptyClearMs = peerStillActive
                 ? Math.max(1600, tr.emptyClearMs || 550)
                 : (tr.emptyClearMs || 550);
             if (cards.length === 0) {
+                // If any confirmed card is STILL physically sitting inside its box (e.g. a single
+                // Dealer displayed card temporarily dipped below minBoxConf=0.80 due to compression/dimming),
+                // do NOT treat the zone as empty or wipe st.slots mid-round!
+                const cc = cfg.colorCalib || {};
+                const physicallyStillThere = st.slots.some(sl =>
+                    sl.confirmed && isConfirmedSlotPhysicallyPresent(rgba, w, h, sl.box, cc)
+                );
+                if (physicallyStillThere) {
+                    st.emptySince = 0;
+                    return { emitted, activeCards: [] };
+                }
                 if (!st.emptySince) st.emptySince = nowMs;
                 else if (nowMs - st.emptySince >= emptyClearMs && st.slots.length > 0) {
+                    // Fast Dealer BUST flush: if the Dealer hand suddenly vanished right after a crisp
+                    // high-confidence bust card flashed for 1+ frames, emit it before wiping st.slots!
+                    if (isDealerZone && st.slots.some(s => s.confirmed)) {
+                        const flushRankMin = Math.max(0.75, typeof tr.rankConfMin === 'number' ? tr.rankConfMin : 0.50);
+                        const flushSuitMin = Math.max(0.75, typeof tr.suitConfMin === 'number' ? tr.suitConfMin : 0.65);
+                        for (const sl of st.slots) {
+                            if (!sl.confirmed && sl.rank && (sl.rankConf || 0) >= flushRankMin && (sl.suitConf || 0) >= flushSuitMin) {
+                                commitOverlaySlot(sl, sl.latestCard);
+                            }
+                        }
+                    }
                     st.slots = [];
                     st.recentCommitted = [];
-                    if (zoneKey === 'dealer') {
+                    if (isDealerZone) {
                         holeSuppressUntilMs = nowMs + 2000;
                     }
                 }
@@ -4551,62 +5026,57 @@
             st.emptySince = 0;
 
             // Prune recentCommitted cooldown list
-            const cooldownMs = tr.sameCardCooldownMs || 900;
             st.recentCommitted = st.recentCommitted.filter(rc => (nowMs - rc.ts) <= Math.max(cooldownMs, 4000));
 
             // Match detected `cards` to existing persistent `st.slots`!
-            // Crucial anti-duplicate invariant:
-            //   A confirmed card slot stays alive (even if temporarily occluded by a WIN/BUST banner!) until emptyClearMs!
-            //   Cards that shift left/up gently when a new hit arrives match via (color + visual NCC / rank+suit + proximity)!
+            // Pass 1: Global best-score-first proximity + appearance matching so an overlapping new
+            // adjacent same-color card (e.g. Dealer flips 9♦ next to narrowed A♦ strip) cannot steal A♦'s slot!
             const usedSlotIdx = new Set();
             const matchedSlotForCard = new Int32Array(cards.length).fill(-1);
-            const nccMin = tr.sameSlotNccMin || 0.60;
 
+            const pass1Pairs = [];
             for (let ci = 0; ci < cards.length; ci++) {
                 const c = cards[ci];
-                let bestSi = -1;
-                let bestScore = -1e9;
                 for (let si = 0; si < st.slots.length; si++) {
-                    if (usedSlotIdx.has(si)) continue;
                     const sl = st.slots[si];
                     if (sl.color !== c.color) continue;
 
                     const iou = boxIoU(sl.box, c.box);
                     const dxNorm = Math.abs((sl.box.x + sl.box.w * 0.5) - (c.box.x + c.box.w * 0.5)) / Math.max(1, w);
                     const dyNorm = Math.abs((sl.box.y + sl.box.h * 0.5) - (c.box.y + c.box.h * 0.5)) / Math.max(1, h);
-                    // Allow horizontal shift up to 32% of zone width (fanning!) and vertical up to 22%
+                    // Allow horizontal shift up to 34% of zone width (fanning!) and vertical up to 24%
                     if (iou < 0.05 && (dxNorm > 0.34 || dyNorm > 0.24)) continue;
 
                     const appSim = (sl.appearanceHash && c.appearanceHash) ? nccScore(sl.appearanceHash, c.appearanceHash) : 0;
                     const sameRank = (sl.rank && c.rank && sl.rank === c.rank) ? 1 : 0;
-                    const diffStrongRank = (sl.confirmed && sl.rank && c.rank && sl.rankConf >= 0.80 && c.rankConf >= 0.80 && sl.rank !== c.rank);
-                    if (diffStrongRank && iou < 0.55 && appSim < 0.72) continue;
+                    const diffStrongRank = (sl.confirmed && sl.rank && c.rank && sl.rankConf >= 0.78 && c.rankConf >= 0.78 && sl.rank !== c.rank);
+                    if (diffStrongRank && (iou < 0.78 || appSim < 0.75)) continue;
 
                     const sameSuit = (SUITS.includes(sl.suit) && SUITS.includes(c.suit) && sl.suit === c.suit) ? 1 : 0;
                     const diffStrongSuit = (sl.confirmed && SUITS.includes(sl.suit) && SUITS.includes(c.suit) &&
-                                            sl.suitConf >= 0.82 && c.suitConf >= 0.82 && sl.suit !== c.suit);
-                    if (diffStrongSuit && iou < 0.60 && appSim < 0.72) continue;
+                                            sl.suitConf >= 0.80 && c.suitConf >= 0.80 && sl.suit !== c.suit);
+                    if (diffStrongSuit && (iou < 0.78 || appSim < 0.75)) continue;
 
-                    const score = iou * 2.2 + appSim * 1.8 + sameRank * 1.2 + sameSuit * 0.8 - dxNorm * 1.5 - dyNorm * 1.5;
-                    if (score > bestScore && (iou >= 0.18 || appSim >= nccMin || (sameRank && dxNorm < 0.30))) {
-                        bestScore = score;
-                        bestSi = si;
+                    const score = iou * 2.2 + appSim * 1.8 + sameRank * 1.6 + sameSuit * 1.0 - dxNorm * 1.5 - dyNorm * 1.5;
+                    if (iou >= 0.18 || appSim >= nccMin || (sameRank && dxNorm < 0.34)) {
+                        pass1Pairs.push({ ci, si, score });
                     }
                 }
-                if (bestSi >= 0) {
-                    usedSlotIdx.add(bestSi);
-                    matchedSlotForCard[ci] = bestSi;
-                }
+            }
+            pass1Pairs.sort((a, b) => b.score - a.score);
+            for (const p of pass1Pairs) {
+                if (matchedSlotForCard[p.ci] >= 0 || usedSlotIdx.has(p.si)) continue;
+                matchedSlotForCard[p.ci] = p.si;
+                usedSlotIdx.add(p.si);
             }
 
-            // Pass 2 (Split / Large-Shift Relocation Match):
-            // When the player clicks SPLIT in Infinite Blackjack, the 2 already-confirmed center cards jump
-            // far apart to Left (slanted '/', shrunk) and Right (slanted '\', shrunk & dimmed), exceeding
-            // normal Pass-1 proximity (dxNorm > 0.34 / dyNorm > 0.24) and dropping IoU to 0.
-            // Relocate any UNMATCHED confirmed slot whose exact card identity reappeared elsewhere in the zone
-            // so split hands NEVER double-count the original pair, while genuine new 8-deck duplicates still emit
-            // (because the original card stays matched in Pass 1)!
-            if (zoneKey === 'player') {
+            // Pass 2 (Split / Dealer-Fanning Large-Shift Relocation Match):
+            // Handles BOTH:
+            //   - Player SPLIT: 2 confirmed center cards jump far Left ('/') & Right ('\', dimmed).
+            //   - Dealer reveal/draw: confirmed full up-card shrinks into a narrow left strip and shifts left.
+            // Relocates any UNMATCHED confirmed slot whose exact card identity reappeared elsewhere in the zone,
+            // while genuine new 8-deck duplicates still emit (because the original card stays matched in Pass 1)!
+            if (zoneKey === 'player' || zoneKey === 'dealer') {
                 const confirmedSlotsList = st.slots.filter(s => s.confirmed);
                 const relocPairs = [];
                 for (let ci = 0; ci < cards.length; ci++) {
@@ -4651,14 +5121,18 @@
                 }
             }
 
-            // Detect edited video jump-cut: ALL previously confirmed slots disappeared AND completely incompatible cards appeared
+            // Detect edited video jump-cut: ALL previously confirmed slots physically disappeared AND completely incompatible cards appeared
             const confirmedSlots = st.slots.filter(s => s.confirmed);
             if (confirmedSlots.length > 0 && usedSlotIdx.size === 0 && cards.length <= confirmedSlots.length) {
                 let anyColorOverlap = false;
                 for (const c of cards) {
                     if (confirmedSlots.some(s => s.color === c.color)) { anyColorOverlap = true; break; }
                 }
-                if (!anyColorOverlap) {
+                const cc = cfg.colorCalib || {};
+                const anyConfirmedStillVisible = confirmedSlots.some(sl =>
+                    isConfirmedSlotPhysicallyPresent(rgba, w, h, sl.box, cc)
+                );
+                if (!anyColorOverlap && !anyConfirmedStillVisible) {
                     st.jumpCutTicks = (st.jumpCutTicks || 0) + 1;
                     if (st.jumpCutTicks >= 6) {
                         st.slots = [];
@@ -4666,12 +5140,16 @@
                     } else {
                         return { emitted, activeCards: cards };
                     }
+                } else {
+                    st.jumpCutTicks = 0;
                 }
             } else {
                 st.jumpCutTicks = 0;
             }
 
-            const needConfirmFrames = Math.max(2, tr.confirmFrames || 3);
+            const needConfirmFrames = isDealerZone
+                ? Math.max(1, typeof tr.dealerConfirmFrames === 'number' ? tr.dealerConfirmFrames : 2)
+                : Math.max(2, tr.confirmFrames || 3);
 
             for (let ci = 0; ci < cards.length; ci++) {
                 const c = cards[ci];
@@ -4682,76 +5160,35 @@
                     sl.lastSeenMs = nowMs;
                     sl.seenFrames++;
                     if (c.appearanceHash) sl.appearanceHash = c.appearanceHash;
-                    if (c.suit) addVote(sl.suitVotes, c.suit, 1.0, c.pipConf || c.suitConf || 0.7);
-                    if (c.rank) addVote(sl.rankVotes, c.rank, 1.0, c.rankConf || 0.6);
-                    const sv = aggregateVoteDistribution(sl.suitVotes, c.suit, c.suitConf);
-                    const rv = aggregateVoteDistribution(sl.rankVotes, c.rank, c.rankConf);
-                    sl.suit = sv.key || c.suit;
-                    sl.suitConf = sv.conf || c.suitConf;
-                    sl.rank = rv.key || c.rank;
-                    sl.rankConf = rv.conf || c.rankConf;
+                    if (!sl.confirmed) {
+                        if (c.suit) addVote(sl.suitVotes, c.suit, 1.0, c.pipConf || c.suitConf || 0.7);
+                        if (c.rank) addVote(sl.rankVotes, c.rank, 1.0, c.rankConf || 0.6);
+                        const sv = aggregateVoteDistribution(sl.suitVotes, c.suit, c.suitConf);
+                        const rv = aggregateVoteDistribution(sl.rankVotes, c.rank, c.rankConf);
+                        sl.suit = sv.key || c.suit;
+                        sl.suitConf = sv.conf || c.suitConf;
+                        sl.rank = rv.key || c.rank;
+                        sl.rankConf = rv.conf || c.rankConf;
+                        if (isDealerZone) {
+                            const snap = snapshotBoxRgba(rgba, w, h, c.box);
+                            if (snap) Object.assign(c, snap);
+                        }
+                    }
                     sl.latestCard = c;
 
                     if (!sl.confirmed && sl.seenFrames >= needConfirmFrames) {
-                        sl.confirmed = true;
-                        // Extra duplicate guard against recently committed identical slot
-                        const isDup = st.recentCommitted.some(rc =>
-                            (nowMs - rc.ts) < cooldownMs &&
-                            rc.color === sl.color &&
-                            boxIoU(rc.box, sl.box) >= 0.45 &&
-                            rc.appearanceHash && sl.appearanceHash &&
-                            nccScore(rc.appearanceHash, sl.appearanceHash) >= nccMin
-                        );
-                        if (!isDup) {
-                            const suitThresh = typeof tr.suitConfMin === 'number' ? tr.suitConfMin : 0.65;
-                            const rankThresh = typeof tr.rankConfMin === 'number' ? tr.rankConfMin : 0.50;
-                            let emitSuit = sl.suit;
-                            if (SUITS.includes(emitSuit) && (sl.suitConf || 0) < suitThresh) emitSuit = sl.color || emitSuit;
-                            const emitRank = (sl.rank && (sl.rankConf || 0) >= rankThresh) ? sl.rank : '';
-                            const finalCard = Object.assign({}, c, {
-                                suit: emitSuit,
-                                suitConf: sl.suitConf,
-                                rank: emitRank,
-                                rankConf: sl.rankConf
-                            });
-                            let alreadyEmittedByHole = false;
-                            if (zoneKey === 'player' || zoneKey === 'dealer') {
-                                const holeMemWin = Math.max(4800, tr.holeDedupWindowMs || 3800);
-                                recentHoleEmits = recentHoleEmits.filter(rh => (nowMs - rh.ts) <= holeMemWin);
-                                let hIdx = pendingHoleEmits.findIndex(ph => doesCardMatchHole(finalCard, ph.card, false));
-                                if (hIdx < 0) hIdx = pendingHoleEmits.findIndex(ph => doesCardMatchHole(finalCard, ph.card, true));
-                                if (hIdx >= 0) {
-                                    // Overlay confirmed before Hole timer expired -> absorb pending Hole emit
-                                    pendingHoleEmits.splice(hIdx, 1);
-                                } else {
-                                    // Hole already emitted this exact card a moment ago -> consume 1 entry & suppress duplicate!
-                                    const rIdx = recentHoleEmits.findIndex(rh => doesCardMatchHole(finalCard, rh.card, false));
-                                    if (rIdx >= 0) {
-                                        recentHoleEmits.splice(rIdx, 1);
-                                        alreadyEmittedByHole = true;
-                                    }
-                                }
-                                if (!alreadyEmittedByHole) {
-                                    recentPlayerCommits.push({ card: finalCard, ts: nowMs });
-                                }
-                            }
-                            st.recentCommitted.push({
-                                box: sl.box,
-                                color: sl.color,
-                                appearanceHash: sl.appearanceHash,
-                                ts: nowMs
-                            });
-                            if (!alreadyEmittedByHole) {
-                                emitted.push(finalCard);
-                            }
-                        }
+                        commitOverlaySlot(sl, c);
                     }
                 } else {
                     const suitVotes = {};
                     const rankVotes = {};
                     if (c.suit) addVote(suitVotes, c.suit, 1.0, c.pipConf || c.suitConf || 0.7);
                     if (c.rank) addVote(rankVotes, c.rank, 1.0, c.rankConf || 0.6);
-                    st.slots.push({
+                    if (isDealerZone) {
+                        const snap = snapshotBoxRgba(rgba, w, h, c.box);
+                        if (snap) Object.assign(c, snap);
+                    }
+                    const newSlot = {
                         box: c.box,
                         color: c.color,
                         suit: c.suit,
@@ -4764,9 +5201,13 @@
                         firstSeenMs: nowMs,
                         lastSeenMs: nowMs,
                         seenFrames: 1,
-                        confirmed: needConfirmFrames <= 1,
+                        confirmed: false,
                         latestCard: c
-                    });
+                    };
+                    st.slots.push(newSlot);
+                    if (needConfirmFrames <= 1) {
+                        commitOverlaySlot(newSlot, c);
+                    }
                 }
             }
 
@@ -4852,7 +5293,7 @@
             const isDealer = (zoneKey === 'dealerFelt');
             const emitted = [];
 
-            const mot = measureFastMotion(st.prevSubLums, rgba, w, h);
+            const mot = measureFastMotion(st.prevSubLums, rgba, w, h, { ignoreGold: true });
             st.prevSubLums = mot.curSubLums;
 
             if (mot.meanDiff > (tr.motionMeanMax || 2.8) || mot.maxBlockDiff > (tr.motionBlockMax || 10.5)) {
@@ -5356,6 +5797,7 @@
         buildIntegralU8,
         rectSumIntegral,
         measureFastMotion,
+        isGoldCoinOrSparkle,
         normalizeVec,
         l2Normalize,
         nccScore,

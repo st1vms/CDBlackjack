@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Blackjack CD Advantage Engine</title>
-    <link rel="stylesheet" href="style.css?v=29">
+    <link rel="stylesheet" href="style.css?v=31">
 </head>
 <body class="wf-stream preset-infinite">
     <div class="app">
@@ -751,6 +751,10 @@
                                 <span class="calib-slider-hdr"><span>Hole Delay (ms)</span><b id="calibValHoleDelay">1900</b></span>
                                 <input type="range" id="calibSldHoleDelay" min="800" max="3500" step="100" value="1900">
                             </label>
+                            <label class="calib-slider-item calib-slider-span" title="Frames required to confirm a Dealer overlay card at ~30 FPS (2 = ~66ms, catches fast Dealer bust cards before they vanish; 1 = instant)">
+                                <span class="calib-slider-hdr"><span>Dealer Confirm Frames (~30 FPS)</span><b id="calibValDealerFrames">2</b></span>
+                                <input type="range" id="calibSldDealerFrames" min="1" max="6" step="1" value="2">
+                            </label>
                         </div>
                     </div>
                     <div class="calib-tune-actions">
@@ -765,8 +769,8 @@
         </div>
     </div>
 
-    <script src="scanner_model.js?v=58"></script>
-    <script src="scanner.js?v=58"></script>
-    <script src="app.js?v=58"></script>
+    <script src="scanner_model.js?v=63"></script>
+    <script src="scanner.js?v=63"></script>
+    <script src="app.js?v=63"></script>
 </body>
 </html>

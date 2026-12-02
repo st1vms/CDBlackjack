@@ -183,6 +183,10 @@
                                 <span class="tr-slider-hdr"><span>Hole Delay (ms)</span><b id="valHoleDelay">1900</b></span>
                                 <input type="range" id="sldHoleDelay" min="800" max="3500" step="100" value="1900">
                             </label>
+                            <label class="tr-slider-item" style="grid-column:1 / -1;" title="Frames required to confirm a Dealer overlay card at ~30 FPS (2 = ~66ms, catches fast Dealer bust cards before they vanish; 1 = instant)">
+                                <span class="tr-slider-hdr"><span>Dealer Confirm Frames (~30 FPS)</span><b id="valDealerFrames">2</b></span>
+                                <input type="range" id="sldDealerFrames" min="1" max="6" step="1" value="2">
+                            </label>
                         </div>
                     </div>
 
@@ -594,7 +598,7 @@
         </div>
     </div>
 
-    <script src="scanner_model.js?v=58"></script>
-    <script src="trainer.js?v=58"></script>
+    <script src="scanner_model.js?v=63"></script>
+    <script src="trainer.js?v=63"></script>
 </body>
 </html>

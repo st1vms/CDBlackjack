@@ -1494,6 +1494,323 @@ int main() {
               "Depleting 2/3/4/10 more than doubles Hot 3 7-7-7 odds and raises 7/A fuel delta");
     }
 
+    // -----------------------------------------------------------------------
+    // 22. Exact 3-Tier Suit & Color Combinatorics (Paired 4-Suit, Color-Only
+    //     Fallback, Mixed Exchangeability, Independent Auto-Count & Undo/Bind)
+    // -----------------------------------------------------------------------
+    {
+        // A. Brute-Force Exactness Check for Paired 4-Suit Tracking (D = 2)
+        struct PhysCard { Rank r; int s; }; // s: 0=S, 1=C, 2=H, 3=D
+        static constexpr SuitObs IDX_TO_SUIT[4] = {
+            SuitObs::Spades, SuitObs::Clubs, SuitObs::Hearts, SuitObs::Diamonds
+        };
+
+        std::vector<PhysCard> keep = {
+            {R_7, 0}, {R_7, 0}, {R_7, 1},
+            {R_8, 0}, {R_8, 2},
+            {R_9, 0}, {R_9, 3},
+            {R_ACE, 0}, {R_ACE, 0},
+            {R_10, 0}, {R_10, 1}, {R_10, 2},
+            {R_2, 3}, {R_2, 3}
+        };
+
+        auto setupExactShoe = [&](TablePreset preset) {
+            Rules rl = (preset == TablePreset::Infinite)
+                ? Rules::infinitePreset()
+                : Rules::classicPreset(false, 1);
+            rl.decks = 2;
+            CdEngine eng(rl);
+            std::array<std::array<int, 4>, R_COUNT> remCnt{};
+            for (const auto& c : keep) remCnt[c.r][c.s]++;
+            for (int r = R_ACE; r < R_COUNT; ++r) {
+                for (int s = 0; s < 4; ++s) {
+                    int toRemove = 2 - remCnt[r][s];
+                    for (int k = 0; k < toRemove; ++k) {
+                        check(eng.recordCard(static_cast<Rank>(r), IDX_TO_SUIT[s]),
+                              "Exact 4-suit setup card removal succeeds");
+                    }
+                }
+            }
+            return eng;
+        };
+
+        CdEngine infExact = setupExactShoe(TablePreset::Infinite);
+        CdEngine clsExact = setupExactShoe(TablePreset::Classic);
+        auto sbInfEx = infExact.sideBets(R_NONE, 0.25);
+        auto sbClsEx = clsExact.sideBets(R_NONE, 0.25);
+
+        // Brute-force all C(14, 2) = 91 pairs
+        double bfApRet = 0.0, bfApRet2 = 0.0;
+        double bfPpRet = 0.0, bfPpRet2 = 0.0;
+        int nPairs = 0;
+        for (size_t i = 0; i < keep.size(); ++i) {
+            for (size_t j = i + 1; j < keep.size(); ++j) {
+                ++nPairs;
+                if (keep[i].r == keep[j].r) {
+                    bool sameSuit = (keep[i].s == keep[j].s);
+                    bool sameCol = ((keep[i].s < 2) == (keep[j].s < 2));
+                    double rAp = sameSuit ? 26.0 : 9.0;
+                    double rPp = sameSuit ? 26.0 : (sameCol ? 13.0 : 7.0);
+                    bfApRet += rAp; bfApRet2 += rAp * rAp;
+                    bfPpRet += rPp; bfPpRet2 += rPp * rPp;
+                }
+            }
+        }
+        bfApRet /= nPairs; bfApRet2 /= nPairs;
+        bfPpRet /= nPairs; bfPpRet2 /= nPairs;
+
+        checkNear(sbInfEx.anyPair.ev, bfApRet - 1.0, 1e-12,
+                  "Paired 4-Suit Any Pair EV matches brute force to 1e-12");
+        checkNear(sbInfEx.anyPair.variance, bfApRet2 - bfApRet * bfApRet, 1e-12,
+                  "Paired 4-Suit Any Pair Variance matches brute force to 1e-12");
+        checkNear(sbClsEx.perfectPairs.ev, bfPpRet - 1.0, 1e-12,
+                  "Paired 4-Suit Perfect Pairs EV matches brute force to 1e-12");
+        checkNear(sbClsEx.perfectPairs.variance, bfPpRet2 - bfPpRet * bfPpRet, 1e-12,
+                  "Paired 4-Suit Perfect Pairs Variance matches brute force to 1e-12");
+
+        // Brute-force all C(14, 3) = 364 triples for 21+3 and Hot 3
+        auto isStraight3 = [](int r0, int r1, int r2) {
+            int v[3] = {r0, r1, r2};
+            if (v[0] > v[1]) std::swap(v[0], v[1]);
+            if (v[1] > v[2]) std::swap(v[1], v[2]);
+            if (v[0] > v[1]) std::swap(v[0], v[1]);
+            if (v[0] + 1 == v[1] && v[1] + 1 == v[2]) return true;
+            return (v[0] == R_ACE && v[1] == R_Q && v[2] == R_K);
+        };
+        auto best3Tot = [](Rank a, Rank b, Rank c) {
+            Hand h{a, b, c};
+            return handTotal(h).total;
+        };
+
+        double bf21Ret = 0.0, bf21Ret2 = 0.0;
+        double bfH3Ret = 0.0, bfH3Ret2 = 0.0;
+        int nTriples = 0;
+        for (size_t i = 0; i < keep.size(); ++i) {
+            for (size_t j = i + 1; j < keep.size(); ++j) {
+                for (size_t k = j + 1; k < keep.size(); ++k) {
+                    ++nTriples;
+                    const auto& A = keep[i];
+                    const auto& B = keep[j];
+                    const auto& C = keep[k];
+                    bool flush = (A.s == B.s && B.s == C.s);
+                    bool trips = (A.r == B.r && B.r == C.r);
+                    bool str = (!trips && A.r != B.r && B.r != C.r && A.r != C.r && isStraight3(A.r, B.r, C.r));
+                    double r21 = 0.0;
+                    if (trips) r21 = flush ? 101.0 : 31.0;
+                    else if (str) r21 = flush ? 41.0 : 11.0;
+                    else if (flush) r21 = 6.0;
+                    bf21Ret += r21; bf21Ret2 += r21 * r21;
+
+                    double rH3 = 0.0;
+                    if (A.r == R_7 && B.r == R_7 && C.r == R_7) {
+                        rH3 = 101.0;
+                    } else {
+                        int tot = best3Tot(A.r, B.r, C.r);
+                        if (tot == 21) rH3 = flush ? 21.0 : 5.0;
+                        else if (tot == 20) rH3 = 3.0;
+                        else if (tot == 19) rH3 = 2.0;
+                    }
+                    bfH3Ret += rH3; bfH3Ret2 += rH3 * rH3;
+                }
+            }
+        }
+        bf21Ret /= nTriples; bf21Ret2 /= nTriples;
+        bfH3Ret /= nTriples; bfH3Ret2 /= nTriples;
+
+        checkNear(sbInfEx.twentyOnePlus3.ev, bf21Ret - 1.0, 1e-12,
+                  "Paired 4-Suit 21+3 EV matches brute force to 1e-12");
+        checkNear(sbInfEx.twentyOnePlus3.variance, bf21Ret2 - bf21Ret * bf21Ret, 1e-12,
+                  "Paired 4-Suit 21+3 Variance matches brute force to 1e-12");
+        checkNear(sbInfEx.p21Flush + sbInfEx.p21Straight + sbInfEx.p21Trips +
+                  sbInfEx.p21StraightFlush + sbInfEx.p21SuitedTrips,
+                  sbInfEx.twentyOnePlus3.winProb, 1e-12,
+                  "21+3 tier probabilities sum identically to twentyOnePlus3.winProb");
+        checkNear(sbInfEx.hot3.ev, bfH3Ret - 1.0, 1e-12,
+                  "Paired 4-Suit Hot 3 EV matches brute force to 1e-12");
+        checkNear(sbInfEx.hot3.variance, bfH3Ret2 - bfH3Ret * bfH3Ret, 1e-12,
+                  "Paired 4-Suit Hot 3 Variance matches brute force to 1e-12");
+
+        // B. Brute-Force Exactness Check for Mixed Exact + Color-Only + Unknown (Exchangeability)
+        // 2D shoe where ONLY rank 7 remains (all other ranks removed):
+        // Rank 7 starts with {2S, 2C, 2H, 2D} (8 cards).
+        // Remove: 1 Spades (exact), 1 Black (color-only from remaining {1S, 2C}), 1 Unknown (from remaining 6 cards).
+        // 5 Sevens remain! Enumerate all 3 * 6 = 18 equally-likely sequential removal paths!
+        Rules rlMix = Rules::classicPreset(false, 1);
+        rlMix.decks = 2;
+        CdEngine mixEng(rlMix);
+        for (int r = R_ACE; r < R_COUNT; ++r) {
+            if (r == R_7) continue;
+            for (int k = 0; k < 8; ++k) mixEng.recordCard(static_cast<Rank>(r));
+        }
+        mixEng.recordCard(R_7, SuitObs::Spades);
+        mixEng.recordCard(R_7, SuitObs::Black);
+        mixEng.recordCard(R_7, SuitObs::Unknown);
+
+        // Initial pool after removing 1 exact Spade: {S, C, C, H, H, D, D} (3 Black: 1S+2C; 4 Red: 2H+2D)
+        std::vector<int> afterExact = {0, 1, 1, 2, 2, 3, 3};
+        double sumMixPp = 0.0, sumMix21 = 0.0;
+        int pathCount = 0;
+        for (size_t bIdx = 0; bIdx < 3; ++bIdx) { // Uniform choice of 1 Black card from {0, 1, 1}
+            std::vector<int> afterBlack;
+            for (size_t i = 0; i < afterExact.size(); ++i) {
+                if (i != bIdx) afterBlack.push_back(afterExact[i]);
+            }
+            for (size_t uIdx = 0; uIdx < afterBlack.size(); ++uIdx) { // Uniform choice of 1 Unknown from 6
+                std::vector<int> rem5;
+                for (size_t i = 0; i < afterBlack.size(); ++i) {
+                    if (i != uIdx) rem5.push_back(afterBlack[i]);
+                }
+                ++pathCount;
+                // Exact PP return on rem5 (C(5,2)=10 pairs, all same rank 7!)
+                double pp = 0.0;
+                for (size_t i = 0; i < 5; ++i) {
+                    for (size_t j = i + 1; j < 5; ++j) {
+                        bool ss = (rem5[i] == rem5[j]);
+                        bool sc = ((rem5[i] < 2) == (rem5[j] < 2));
+                        pp += ss ? 26.0 : (sc ? 13.0 : 7.0);
+                    }
+                }
+                sumMixPp += pp / 10.0;
+
+                // Exact 21+3 return on rem5 (C(5,3)=10 triples, all Trips 7-7-7!)
+                double r21 = 0.0;
+                for (size_t i = 0; i < 5; ++i) {
+                    for (size_t j = i + 1; j < 5; ++j) {
+                        for (size_t k = j + 1; k < 5; ++k) {
+                            bool fl = (rem5[i] == rem5[j] && rem5[j] == rem5[k]);
+                            r21 += fl ? 101.0 : 31.0;
+                        }
+                    }
+                }
+                sumMix21 += r21 / 10.0;
+            }
+        }
+        auto sbMix = mixEng.sideBets(R_NONE, 0.25);
+        checkNear(sbMix.perfectPairs.ev, (sumMixPp / pathCount) - 1.0, 1e-12,
+                  "3-Tier Mixed (Exact + Color-Only + Unknown) Perfect Pairs EV matches brute force to 1e-12");
+        checkNear(sbMix.twentyOnePlus3.ev, (sumMix21 / pathCount) - 1.0, 1e-12,
+                  "3-Tier Mixed (Exact + Color-Only + Unknown) 21+3 Suited Trips EV matches brute force to 1e-12");
+
+        // C. Independent Auto-Count Mode: Spade Enrichment & Exact Boundaries
+        CdEngine autoEng(Rules::infinitePreset()); // 8D = 104 per suit
+        // Deal 208 rank-only cards evenly (16 of each rank -> 208 cards remain)
+        for (int r = R_ACE; r < R_COUNT; ++r) {
+            for (int k = 0; k < 16; ++k) autoEng.recordCard(static_cast<Rank>(r));
+        }
+        auto sbBeforeSuits = autoEng.sideBets(R_NONE, 0.25);
+        check(!sbBeforeSuits.twentyOnePlus3.profitable, "Balanced 208-card shoe without suit skew is -EV on 21+3");
+
+        // Scanner independently observed: only 19 Spades dealt, vs 63 Clubs, 63 Hearts, 63 Diamonds dealt (208 scans -> 85S, 41C, 41H, 41D left!)
+        for (int k = 0; k < 19; ++k) check(autoEng.recordIndependentSuit(SuitObs::Spades), "Scan S");
+        for (int k = 0; k < 63; ++k) check(autoEng.recordIndependentSuit(SuitObs::Clubs), "Scan C");
+        for (int k = 0; k < 63; ++k) check(autoEng.recordIndependentSuit(SuitObs::Hearts), "Scan H");
+        for (int k = 0; k < 63; ++k) check(autoEng.recordIndependentSuit(SuitObs::Diamonds), "Scan D");
+
+        auto sbAutoSkew = autoEng.sideBets(R_NONE, 0.25);
+        auto stAuto = autoEng.suitTelemetry();
+        check(stAuto.active && stAuto.scannedCount == 208, "Independent Auto-Count telemetry tracks 208 scanned cards");
+        check(stAuto.dominantSuit == "S" && stAuto.dominantDeltaPct > 0.15, "Spades identified as dominant suit (+15%+ share)");
+        check(stAuto.pFlush3 > 0.088, "Spade concentration lifts 3-card Flush probability from 6.25% above 8.8%");
+        check(sbAutoSkew.twentyOnePlus3.profitable && sbAutoSkew.twentyOnePlus3.ev > 0.025,
+              "Strong Spade concentration flips 21+3 into > +2.5% +EV in Auto-Count mode");
+
+        // Extreme single-suit boundary: deplete all remaining C, H, D -> only Spades left!
+        for (int k = 0; k < 41; ++k) {
+            autoEng.recordIndependentSuit(SuitObs::Clubs);
+            autoEng.recordIndependentSuit(SuitObs::Hearts);
+            autoEng.recordIndependentSuit(SuitObs::Diamonds);
+        }
+        auto stOnlySpades = autoEng.suitTelemetry();
+        auto sbOnlySpades = autoEng.sideBets(R_NONE, 0.25);
+        checkNear(stOnlySpades.pFlush3, 1.0, 1e-12, "Single remaining suit gives pFlush3 == 1.0");
+        check(sbOnlySpades.twentyOnePlus3.ev >= 5.0 - 1e-9, "Guaranteed Flush+ gives 21+3 EV >= +500%");
+
+        // Reset suits restores exact rank-only baseline without losing deck count
+        autoEng.resetSuits();
+        check(autoEng.deck().totalRemaining() == 208, "resetSuits preserves exact remaining rank counts");
+        checkNear(autoEng.sideBets(R_NONE, 0.25).twentyOnePlus3.ev, sbBeforeSuits.twentyOnePlus3.ev, 1e-12,
+                  "resetSuits restores exact rank-only Bayesian 21+3 EV");
+
+        // D. Retroactive upgradeCardSuit (bind_suit), undoCard, and Over-Capacity Guard
+        CdEngine bindDirect(Rules::classicPreset(false, 1));
+        CdEngine bindRetro(Rules::classicPreset(false, 1));
+        bindDirect.recordCard(R_J, SuitObs::Diamonds);
+        bindDirect.recordCard(R_J, SuitObs::Diamonds);
+        bindRetro.recordCard(R_J, SuitObs::Unknown);
+        bindRetro.recordCard(R_J, SuitObs::Unknown);
+        check(bindRetro.upgradeCardSuit(R_J, SuitObs::Unknown, SuitObs::Diamonds) == SuitObs::Diamonds, "bind_suit 1");
+        check(bindRetro.upgradeCardSuit(R_J, SuitObs::Unknown, SuitObs::Diamonds) == SuitObs::Diamonds, "bind_suit 2");
+        checkNear(bindDirect.sideBets(R_NONE, 0.25).perfectPairs.ev,
+                  bindRetro.sideBets(R_NONE, 0.25).perfectPairs.ev, 1e-15,
+                  "Retroactive upgradeCardSuit matches direct suited recordCard to 1e-15");
+
+        bindRetro.undoCard();
+        bindRetro.undoCard();
+        checkNear(bindRetro.sideBets(R_NONE, 0.25).perfectPairs.ev, -0.04096, 0.0005,
+                  "undoCard cleanly restores both rank and suit counts to fresh 8D RTP");
+
+        // Over-capacity safety: scanning 12 Spades of R_ACE in 8D (only 8 Spades of R_ACE exist!)
+        // must never block rank removal!
+        CdEngine capEng(Rules::infinitePreset());
+        for (int k = 0; k < 12; ++k) {
+            check(capEng.recordCard(R_ACE, SuitObs::Spades),
+                  "Over-capacity suit scan gracefully degrades without blocking rank removal");
+        }
+        check(capEng.deck().remaining[R_ACE] == 20, "All 12 Aces removed accurately despite scanner over-count on Spades");
+
+        // E. Manual Suit Tracking Independence: clicking/adjusting one suit NEVER alters the other 3 suits
+        CdEngine indEng(Rules::infinitePreset());  // 8D = 104 per suit
+        // Deal 15 unsuited ranks (previously caused scale = N / poolSum to shift all 4 suits!)
+        for (int k = 0; k < 15; ++k) indEng.recordCard(static_cast<Rank>(R_2 + (k % 9)));
+        auto st0 = indEng.suitTelemetry();
+        checkNear(st0.remaining[0], 104.0, 1e-9, "Unsuited ranks leave tracked Spades at 104");
+        checkNear(st0.remaining[1], 104.0, 1e-9, "Unsuited ranks leave tracked Clubs at 104");
+        checkNear(st0.remaining[2], 104.0, 1e-9, "Unsuited ranks leave tracked Hearts at 104");
+        checkNear(st0.remaining[3], 104.0, 1e-9, "Unsuited ranks leave tracked Diamonds at 104");
+
+        // Clicking Spades 5 times decrements ONLY Spades by 5; C, H, D remain identically 104
+        for (int k = 0; k < 5; ++k) check(indEng.adjustIndependentSuit(SuitObs::Spades, 1), "Manual click S");
+        auto stS = indEng.suitTelemetry();
+        checkNear(stS.remaining[0], 99.0, 1e-9, "5 clicks on Spades -> 99 Spades remaining");
+        checkNear(stS.remaining[1], 104.0, 1e-9, "Clicking Spades never alters Clubs");
+        checkNear(stS.remaining[2], 104.0, 1e-9, "Clicking Spades never alters Hearts");
+        checkNear(stS.remaining[3], 104.0, 1e-9, "Clicking Spades never alters Diamonds");
+
+        // Clicking Hearts 3 times decrements ONLY Hearts; S stays 99, C & D stay 104
+        check(indEng.adjustIndependentSuit(SuitObs::Hearts, 3), "Manual click H x3");
+        auto stH = indEng.suitTelemetry();
+        checkNear(stH.remaining[0], 99.0, 1e-9, "Clicking Hearts never alters Spades");
+        checkNear(stH.remaining[1], 104.0, 1e-9, "Clicking Hearts never alters Clubs");
+        checkNear(stH.remaining[2], 101.0, 1e-9, "3 clicks on Hearts -> 101 Hearts remaining");
+        checkNear(stH.remaining[3], 104.0, 1e-9, "Clicking Hearts never alters Diamonds");
+
+        // Right-clicking Spades restores ONLY Spades (+1 -> 100); C, H, D unchanged
+        check(indEng.adjustIndependentSuit(SuitObs::Spades, -1), "Right-click restore S");
+        auto stSRest = indEng.suitTelemetry();
+        checkNear(stSRest.remaining[0], 100.0, 1e-9, "Right-clicking Spades restores Spades to 100");
+        checkNear(stSRest.remaining[1], 104.0, 1e-9, "Restoring Spades never alters Clubs");
+        checkNear(stSRest.remaining[2], 101.0, 1e-9, "Restoring Spades never alters Hearts");
+        checkNear(stSRest.remaining[3], 104.0, 1e-9, "Restoring Spades never alters Diamonds");
+
+        // Mixed with color-only scans (11 Black-only): clicking Spades decrements ONLY Spades by 1, not Clubs
+        for (int k = 0; k < 11; ++k) check(indEng.recordIndependentSuit(SuitObs::Black), "Black-only scan");
+        auto stBlkBefore = indEng.suitTelemetry();
+        check(indEng.adjustIndependentSuit(SuitObs::Spades, 1), "Click S after Black-only scans");
+        auto stBlkAfter = indEng.suitTelemetry();
+        checkNear(stBlkAfter.remaining[0], stBlkBefore.remaining[0] - 1.0, 1e-9,
+                  "Clicking Spades after Black-only scans decrements Spades by exactly 1.0");
+        checkNear(stBlkAfter.remaining[1], stBlkBefore.remaining[1], 1e-9,
+                  "Clicking Spades after Black-only scans leaves Clubs completely unchanged");
+
+        // Exhausting Spades completely and clicking Spades again never steals from Clubs
+        CdEngine exEng(Rules::infinitePreset());
+        for (int k = 0; k < 104; ++k) check(exEng.recordIndependentSuit(SuitObs::Spades), "Deplete all 104 S");
+        check(!exEng.recordIndependentSuit(SuitObs::Spades), "105th Spade click is a clean no-op");
+        auto stEx = exEng.suitTelemetry();
+        checkNear(stEx.remaining[0], 0.0, 1e-9, "Exhausted Spades stays at 0");
+        checkNear(stEx.remaining[1], 104.0, 1e-9, "Over-clicking exhausted Spades never steals from Clubs");
+    }
+
     std::cout << "All " << g_passed << " verification checks passed!\n";
     return 0;
 }

@@ -1398,7 +1398,82 @@ Action bestOf(double evStand, double evHit, double evDbl, double evSplit, double
 // ---------------------------------------------------------------------------
 CdEngine::CdEngine(Rules rules) : rules_(std::move(rules)) {
     deck_.reset(rules_.decks);
+    for (auto& rs : rankSuits_) rs.reset();
+    shoeSuits_.reset();
 }
+
+namespace {
+
+bj::SuitObs applyRankSuitRemoval(bj::RankSuitState& st, bj::SuitObs suit, int D) {
+    const int remB = std::max(0, 2 * D - st.exactDealt[0] - st.exactDealt[1] - st.blackDealt);
+    const int remR = std::max(0, 2 * D - st.exactDealt[2] - st.exactDealt[3] - st.redDealt);
+    switch (suit) {
+        case bj::SuitObs::Spades:
+            if (st.exactDealt[0] < D && remB > 0) { ++st.exactDealt[0]; return bj::SuitObs::Spades; }
+            if (remB > 0) { ++st.blackDealt; return bj::SuitObs::Black; }
+            ++st.unknownDealt;
+            return bj::SuitObs::Unknown;
+        case bj::SuitObs::Clubs:
+            if (st.exactDealt[1] < D && remB > 0) { ++st.exactDealt[1]; return bj::SuitObs::Clubs; }
+            if (remB > 0) { ++st.blackDealt; return bj::SuitObs::Black; }
+            ++st.unknownDealt;
+            return bj::SuitObs::Unknown;
+        case bj::SuitObs::Hearts:
+            if (st.exactDealt[2] < D && remR > 0) { ++st.exactDealt[2]; return bj::SuitObs::Hearts; }
+            if (remR > 0) { ++st.redDealt; return bj::SuitObs::Red; }
+            ++st.unknownDealt;
+            return bj::SuitObs::Unknown;
+        case bj::SuitObs::Diamonds:
+            if (st.exactDealt[3] < D && remR > 0) { ++st.exactDealt[3]; return bj::SuitObs::Diamonds; }
+            if (remR > 0) { ++st.redDealt; return bj::SuitObs::Red; }
+            ++st.unknownDealt;
+            return bj::SuitObs::Unknown;
+        case bj::SuitObs::Black:
+            if (remB > 0) { ++st.blackDealt; return bj::SuitObs::Black; }
+            ++st.unknownDealt;
+            return bj::SuitObs::Unknown;
+        case bj::SuitObs::Red:
+            if (remR > 0) { ++st.redDealt; return bj::SuitObs::Red; }
+            ++st.unknownDealt;
+            return bj::SuitObs::Unknown;
+        default:
+            ++st.unknownDealt;
+            return bj::SuitObs::Unknown;
+    }
+}
+
+void revertRankSuitRemoval(bj::RankSuitState& st, bj::SuitObs suit) {
+    switch (suit) {
+        case bj::SuitObs::Spades:
+            if (st.exactDealt[0] > 0) { --st.exactDealt[0]; return; }
+            break;
+        case bj::SuitObs::Clubs:
+            if (st.exactDealt[1] > 0) { --st.exactDealt[1]; return; }
+            break;
+        case bj::SuitObs::Hearts:
+            if (st.exactDealt[2] > 0) { --st.exactDealt[2]; return; }
+            break;
+        case bj::SuitObs::Diamonds:
+            if (st.exactDealt[3] > 0) { --st.exactDealt[3]; return; }
+            break;
+        case bj::SuitObs::Black:
+            if (st.blackDealt > 0) { --st.blackDealt; return; }
+            break;
+        case bj::SuitObs::Red:
+            if (st.redDealt > 0) { --st.redDealt; return; }
+            break;
+        default:
+            break;
+    }
+    if (st.unknownDealt > 0) { --st.unknownDealt; return; }
+    if (st.blackDealt > 0) { --st.blackDealt; return; }
+    if (st.redDealt > 0) { --st.redDealt; return; }
+    for (int k = 0; k < 4; ++k) {
+        if (st.exactDealt[k] > 0) { --st.exactDealt[k]; return; }
+    }
+}
+
+}  // namespace
 
 bool CdEngine::setRules(const Rules& r, bool forceReset) {
     bool resetNeeded = forceReset || (r.decks != rules_.decks);
@@ -1406,7 +1481,10 @@ bool CdEngine::setRules(const Rules& r, bool forceReset) {
     ++rulesVersion_;
     if (resetNeeded) {
         deck_.reset(rules_.decks);
+        for (auto& rs : rankSuits_) rs.reset();
+        shoeSuits_.reset();
         cardHistory_.clear();
+        lastEffectiveSuit_ = SuitObs::Unknown;
     }
     bumpVersion();
     return resetNeeded;
@@ -1414,37 +1492,187 @@ bool CdEngine::setRules(const Rules& r, bool forceReset) {
 
 void CdEngine::resetDeck() {
     deck_.reset(rules_.decks);
+    for (auto& rs : rankSuits_) rs.reset();
+    shoeSuits_.reset();
     cardHistory_.clear();
+    lastEffectiveSuit_ = SuitObs::Unknown;
     bumpVersion();
 }
 
-bool CdEngine::recordCard(Rank r) {
+bool CdEngine::recordCard(Rank r, SuitObs suit) {
     if (!deck_.canRemove(r)) return false;
     deck_.remove(r);
-    cardHistory_.push_back(r);
+    SuitObs eff = applyRankSuitRemoval(rankSuits_[r], suit, std::max(1, rules_.decks));
+    lastEffectiveSuit_ = eff;
+    cardHistory_.push_back({r, eff});
     bumpVersion();
     return true;
 }
 
-bool CdEngine::restoreCard(Rank r) {
+bool CdEngine::restoreCard(Rank r, SuitObs suit) {
     if (!deck_.restore(r, 4 * rules_.decks)) return false;
-    for (auto it = cardHistory_.rbegin(); it != cardHistory_.rend(); ++it) {
-        if (*it == r) {
-            cardHistory_.erase(std::next(it).base());
-            break;
+    SuitObs removedSuit = suit;
+    bool found = false;
+    if (suit != SuitObs::Unknown) {
+        for (auto it = cardHistory_.rbegin(); it != cardHistory_.rend(); ++it) {
+            if (it->rank == r && it->suit == suit) {
+                cardHistory_.erase(std::next(it).base());
+                found = true;
+                break;
+            }
         }
     }
+    if (!found) {
+        for (auto it = cardHistory_.rbegin(); it != cardHistory_.rend(); ++it) {
+            if (it->rank == r) {
+                removedSuit = it->suit;
+                cardHistory_.erase(std::next(it).base());
+                break;
+            }
+        }
+    }
+    revertRankSuitRemoval(rankSuits_[r], removedSuit);
     bumpVersion();
     return true;
 }
 
 bool CdEngine::undoCard() {
     if (cardHistory_.empty()) return false;
-    Rank r = cardHistory_.back();
+    CardRecord rec = cardHistory_.back();
     cardHistory_.pop_back();
-    deck_.restore(r, 4 * rules_.decks);
+    deck_.restore(rec.rank, 4 * rules_.decks);
+    revertRankSuitRemoval(rankSuits_[rec.rank], rec.suit);
     bumpVersion();
     return true;
+}
+
+SuitObs CdEngine::upgradeCardSuit(Rank r, SuitObs oldSuit, SuitObs newSuit) {
+    if (r < R_ACE || r >= R_COUNT || newSuit == SuitObs::Unknown) return oldSuit;
+    const int D = std::max(1, rules_.decks);
+    const int seen = 4 * D - deck_.remaining[r];
+    if (seen <= 0) return oldSuit;
+
+    revertRankSuitRemoval(rankSuits_[r], oldSuit);
+    SuitObs eff = applyRankSuitRemoval(rankSuits_[r], newSuit, D);
+    for (auto it = cardHistory_.rbegin(); it != cardHistory_.rend(); ++it) {
+        if (it->rank == r && it->suit == oldSuit) {
+            it->suit = eff;
+            break;
+        }
+    }
+    lastEffectiveSuit_ = eff;
+    bumpSuitVersion();
+    return eff;
+}
+
+bool CdEngine::recordIndependentSuit(SuitObs suit) {
+    if (suit == SuitObs::Unknown) return false;
+    const int D = std::max(1, rules_.decks);
+    std::array<int, 4> perRankExact{};
+    int perRankB = 0, perRankR = 0;
+    for (int r = R_ACE; r < R_COUNT; ++r) {
+        for (int s = 0; s < 4; ++s) perRankExact[s] += rankSuits_[r].exactDealt[s];
+        perRankB += rankSuits_[r].blackDealt;
+        perRankR += rankSuits_[r].redDealt;
+    }
+    const int totExactS = perRankExact[0] + shoeSuits_.exactDealt[0];
+    const int totExactC = perRankExact[1] + shoeSuits_.exactDealt[1];
+    const int totExactH = perRankExact[2] + shoeSuits_.exactDealt[2];
+    const int totExactD = perRankExact[3] + shoeSuits_.exactDealt[3];
+    const int remShoeB = 26 * D - totExactS - totExactC - perRankB - shoeSuits_.blackDealt;
+    const int remShoeR = 26 * D - totExactH - totExactD - perRankR - shoeSuits_.redDealt;
+
+    SuitObs eff = SuitObs::Unknown;
+    switch (suit) {
+        case SuitObs::Spades:
+            if (totExactS < 13 * D && remShoeB > 0) { ++shoeSuits_.exactDealt[0]; eff = SuitObs::Spades; }
+            break;
+        case SuitObs::Clubs:
+            if (totExactC < 13 * D && remShoeB > 0) { ++shoeSuits_.exactDealt[1]; eff = SuitObs::Clubs; }
+            break;
+        case SuitObs::Hearts:
+            if (totExactH < 13 * D && remShoeR > 0) { ++shoeSuits_.exactDealt[2]; eff = SuitObs::Hearts; }
+            break;
+        case SuitObs::Diamonds:
+            if (totExactD < 13 * D && remShoeR > 0) { ++shoeSuits_.exactDealt[3]; eff = SuitObs::Diamonds; }
+            break;
+        case SuitObs::Black:
+            if (remShoeB > 0) { ++shoeSuits_.blackDealt; eff = SuitObs::Black; }
+            break;
+        case SuitObs::Red:
+            if (remShoeR > 0) { ++shoeSuits_.redDealt; eff = SuitObs::Red; }
+            break;
+        default:
+            break;
+    }
+    if (eff == SuitObs::Unknown) return false;
+    shoeSuits_.history.push_back(eff);
+    bumpSuitVersion();
+    return true;
+}
+
+bool CdEngine::undoIndependentSuit() {
+    if (shoeSuits_.history.empty()) return false;
+    SuitObs s = shoeSuits_.history.back();
+    shoeSuits_.history.pop_back();
+    switch (s) {
+        case SuitObs::Spades:   if (shoeSuits_.exactDealt[0] > 0) --shoeSuits_.exactDealt[0]; break;
+        case SuitObs::Clubs:    if (shoeSuits_.exactDealt[1] > 0) --shoeSuits_.exactDealt[1]; break;
+        case SuitObs::Hearts:   if (shoeSuits_.exactDealt[2] > 0) --shoeSuits_.exactDealt[2]; break;
+        case SuitObs::Diamonds: if (shoeSuits_.exactDealt[3] > 0) --shoeSuits_.exactDealt[3]; break;
+        case SuitObs::Black:    if (shoeSuits_.blackDealt > 0) --shoeSuits_.blackDealt; break;
+        case SuitObs::Red:      if (shoeSuits_.redDealt > 0) --shoeSuits_.redDealt; break;
+        default: break;
+    }
+    bumpSuitVersion();
+    return true;
+}
+
+bool CdEngine::adjustIndependentSuit(SuitObs suit, int delta) {
+    if (delta == 0 || suit == SuitObs::Unknown) return false;
+    bool changed = false;
+    if (delta > 0) {
+        for (int k = 0; k < delta; ++k) {
+            if (recordIndependentSuit(suit)) changed = true;
+        }
+    } else {
+        int count = -delta;
+        for (int k = 0; k < count; ++k) {
+            bool decremented = false;
+            switch (suit) {
+                case SuitObs::Spades:   if (shoeSuits_.exactDealt[0] > 0) { --shoeSuits_.exactDealt[0]; decremented = true; } break;
+                case SuitObs::Clubs:    if (shoeSuits_.exactDealt[1] > 0) { --shoeSuits_.exactDealt[1]; decremented = true; } break;
+                case SuitObs::Hearts:   if (shoeSuits_.exactDealt[2] > 0) { --shoeSuits_.exactDealt[2]; decremented = true; } break;
+                case SuitObs::Diamonds: if (shoeSuits_.exactDealt[3] > 0) { --shoeSuits_.exactDealt[3]; decremented = true; } break;
+                case SuitObs::Black:    if (shoeSuits_.blackDealt > 0) { --shoeSuits_.blackDealt; decremented = true; } break;
+                case SuitObs::Red:      if (shoeSuits_.redDealt > 0) { --shoeSuits_.redDealt; decremented = true; } break;
+                default: break;
+            }
+            if (decremented) {
+                changed = true;
+                for (auto it = shoeSuits_.history.rbegin(); it != shoeSuits_.history.rend(); ++it) {
+                    if (*it == suit) {
+                        shoeSuits_.history.erase(std::next(it).base());
+                        break;
+                    }
+                }
+            }
+        }
+        if (changed) bumpSuitVersion();
+    }
+    return changed;
+}
+
+void CdEngine::resetSuits() {
+    const int D = std::max(1, rules_.decks);
+    for (int r = R_ACE; r < R_COUNT; ++r) {
+        rankSuits_[r].reset();
+        rankSuits_[r].unknownDealt = std::max(0, 4 * D - deck_.remaining[r]);
+    }
+    shoeSuits_.reset();
+    for (auto& rec : cardHistory_) rec.suit = SuitObs::Unknown;
+    lastEffectiveSuit_ = SuitObs::Unknown;
+    bumpSuitVersion();
 }
 
 int CdEngine::runningCount() const {
@@ -3262,8 +3490,325 @@ double CdEngine::dealerBustProb(Rank dealerUp) const {
     return d.probBust;
 }
 
+namespace {
+
+struct ComputedSuitModel {
+    bool active = false;
+    int pairedCount = 0;
+    int independentCount = 0;
+    std::array<int, 4> totExact{};
+    int totBlackOnly = 0;
+    int totRedOnly = 0;
+
+    // Shoe-wide survival distributions (used for ranks with no per-rank suit obs)
+    std::array<double, 4> shoeP1{0.25, 0.25, 0.25, 0.25};
+    std::array<double, 4> shoeP2Suit{};
+    double shoeP2SameSuit = 0.0;
+    double shoeP2SameColor = 0.0;
+    double shoeP2Mixed = 1.0;
+    double shoeP3SameSuit = 0.0;
+    double shoeP3DistinctFlush = 1.0 / 16.0;
+
+    // Per-rank distributions (1..13)
+    std::array<bool, bj::R_COUNT> rankHasObs{};
+    std::array<std::array<double, 4>, bj::R_COUNT> p1{};
+    std::array<std::array<double, 4>, bj::R_COUNT> p2Suit{};
+    std::array<double, bj::R_COUNT> p2SameSuit{};
+    std::array<double, bj::R_COUNT> p2SameColor{};
+    std::array<double, bj::R_COUNT> p2Mixed{};
+    std::array<double, bj::R_COUNT> p3SameSuit{};
+};
+
+ComputedSuitModel buildSuitModel(int D,
+                                 const std::array<bj::RankSuitState, bj::R_COUNT>& rankSuits,
+                                 const std::array<int, 4>& shoeExact,
+                                 int shoeBlack,
+                                 int shoeRed) {
+    ComputedSuitModel m{};
+    const double baseP2Same = (4 * D > 1) ? static_cast<double>(D - 1) / (4 * D - 1) : 0.0;
+    const double baseP2Col  = (4 * D > 1) ? static_cast<double>(D) / (4 * D - 1) : 0.0;
+    const double baseP2Mix  = (4 * D > 1) ? static_cast<double>(2 * D) / (4 * D - 1) : 1.0;
+    const double baseP3Same = (4 * D > 2)
+        ? static_cast<double>(D - 1) * (D - 2) / ((4 * D - 1) * (4 * D - 2))
+        : 0.0;
+
+    m.shoeP2Suit.fill(0.25 * baseP2Same);
+    m.shoeP2SameSuit = baseP2Same;
+    m.shoeP2SameColor = baseP2Col;
+    m.shoeP2Mixed = baseP2Mix;
+    m.shoeP3SameSuit = baseP3Same;
+    m.shoeP3DistinctFlush = 1.0 / 16.0;
+
+    std::array<int, 4> perRankExact{};
+    int perRankB = 0, perRankR = 0;
+    for (int r = bj::R_ACE; r < bj::R_COUNT; ++r) {
+        const auto& rs = rankSuits[r];
+        int rObs = rs.exactDealt[0] + rs.exactDealt[1] + rs.exactDealt[2] + rs.exactDealt[3] +
+                   rs.blackDealt + rs.redDealt;
+        if (rObs > 0) {
+            m.rankHasObs[r] = true;
+            m.pairedCount += rObs;
+        }
+        for (int s = 0; s < 4; ++s) perRankExact[s] += rs.exactDealt[s];
+        perRankB += rs.blackDealt;
+        perRankR += rs.redDealt;
+    }
+
+    m.independentCount = shoeExact[0] + shoeExact[1] + shoeExact[2] + shoeExact[3] + shoeBlack + shoeRed;
+    for (int s = 0; s < 4; ++s) m.totExact[s] = perRankExact[s] + shoeExact[s];
+    m.totBlackOnly = perRankB + shoeBlack;
+    m.totRedOnly = perRankR + shoeRed;
+    m.active = (m.pairedCount > 0 || m.independentCount > 0);
+
+    if (!m.active) {
+        for (int r = bj::R_ACE; r < bj::R_COUNT; ++r) {
+            m.p1[r] = {0.25, 0.25, 0.25, 0.25};
+            m.p2Suit[r] = m.shoeP2Suit;
+            m.p2SameSuit[r] = baseP2Same;
+            m.p2SameColor[r] = baseP2Col;
+            m.p2Mixed[r] = baseP2Mix;
+            m.p3SameSuit[r] = baseP3Same;
+        }
+        return m;
+    }
+
+    // 1. Shoe-wide unclaimed survival distributions (for Independent Auto-Count & unobserved ranks)
+    const bool hasShoeObs = (m.independentCount > 0);
+    if (hasShoeObs) {
+        std::array<int, 4> capS{};
+        std::array<int, 4> U{};
+        for (int s = 0; s < 4; ++s) {
+            capS[s] = std::max(0, 13 * D - perRankExact[s]);
+            U[s] = std::clamp(capS[s] - shoeExact[s], 0, capS[s]);
+        }
+        const int unclaimedB = std::max(0, U[0] + U[1] - perRankB);
+        const int unclaimedR = std::max(0, U[2] + U[3] - perRankR);
+        const int RB = std::clamp(unclaimedB - shoeBlack, 0, unclaimedB);
+        const int RR = std::clamp(unclaimedR - shoeRed, 0, unclaimedR);
+
+        const double b1 = (unclaimedB >= 1) ? static_cast<double>(RB) / unclaimedB : 0.0;
+        const double b2 = (unclaimedB >= 2) ? comb2(RB) / comb2(unclaimedB) : 0.0;
+        const double b3 = (unclaimedB >= 3) ? comb3(RB) / comb3(unclaimedB) : 0.0;
+
+        const double r1 = (unclaimedR >= 1) ? static_cast<double>(RR) / unclaimedR : 0.0;
+        const double r2 = (unclaimedR >= 2) ? comb2(RR) / comb2(unclaimedR) : 0.0;
+        const double r3 = (unclaimedR >= 3) ? comb3(RR) / comb3(unclaimedR) : 0.0;
+
+        std::array<double, 4> w1{};
+        std::array<double, 4> surv2Same{};
+        std::array<double, 4> surv3Same{};
+        for (int s = 0; s < 4; ++s) {
+            const double c1 = (s < 2) ? b1 : r1;
+            const double c2 = (s < 2) ? b2 : r2;
+            const double c3 = (s < 2) ? b3 : r3;
+            w1[s] = (capS[s] >= 1) ? c1 * (static_cast<double>(U[s]) / capS[s]) : 0.0;
+            surv2Same[s] = (capS[s] >= 2) ? c2 * (comb2(U[s]) / comb2(capS[s])) : 0.0;
+            surv3Same[s] = (capS[s] >= 3) ? c3 * (comb3(U[s]) / comb3(capS[s])) : 0.0;
+        }
+        const double z1 = w1[0] + w1[1] + w1[2] + w1[3];
+        if (z1 > 0.0) {
+            for (int s = 0; s < 4; ++s) m.shoeP1[s] = w1[s] / z1;
+        }
+
+        const double surv2DiffB = (capS[0] >= 1 && capS[1] >= 1)
+            ? b2 * (static_cast<double>(U[0]) / capS[0]) * (static_cast<double>(U[1]) / capS[1])
+            : 0.0;
+        const double surv2DiffR = (capS[2] >= 1 && capS[3] >= 1)
+            ? r2 * (static_cast<double>(U[2]) / capS[2]) * (static_cast<double>(U[3]) / capS[3])
+            : 0.0;
+
+        const double dd = static_cast<double>(D) * D;
+        std::array<double, 4> Wsame{};
+        for (int s = 0; s < 4; ++s) Wsame[s] = comb2(D) * surv2Same[s];
+        const double WdiffB = dd * surv2DiffB;
+        const double WdiffR = dd * surv2DiffR;
+        const double Wmix   = dd * (w1[0] + w1[1]) * (w1[2] + w1[3]);
+        const double Z2 = Wsame[0] + Wsame[1] + Wsame[2] + Wsame[3] + WdiffB + WdiffR + Wmix;
+        if (Z2 > 0.0) {
+            for (int s = 0; s < 4; ++s) m.shoeP2Suit[s] = Wsame[s] / Z2;
+            m.shoeP2SameSuit = (Wsame[0] + Wsame[1] + Wsame[2] + Wsame[3]) / Z2;
+            m.shoeP2SameColor = (WdiffB + WdiffR) / Z2;
+            m.shoeP2Mixed = Wmix / Z2;
+        }
+
+        // 2+1 same-color slot survival
+        const double surv21_01 = (capS[0] >= 2 && capS[1] >= 1)
+            ? b3 * (comb2(U[0]) / comb2(capS[0])) * (static_cast<double>(U[1]) / capS[1]) : 0.0;
+        const double surv21_10 = (capS[1] >= 2 && capS[0] >= 1)
+            ? b3 * (comb2(U[1]) / comb2(capS[1])) * (static_cast<double>(U[0]) / capS[0]) : 0.0;
+        const double surv21_23 = (capS[2] >= 2 && capS[3] >= 1)
+            ? r3 * (comb2(U[2]) / comb2(capS[2])) * (static_cast<double>(U[3]) / capS[3]) : 0.0;
+        const double surv21_32 = (capS[3] >= 2 && capS[2] >= 1)
+            ? r3 * (comb2(U[3]) / comb2(capS[3])) * (static_cast<double>(U[2]) / capS[2]) : 0.0;
+
+        // 3-card distinct-rank flush (a < b < c)
+        const double numFlushDist = surv3Same[0] + surv3Same[1] + surv3Same[2] + surv3Same[3];
+        const double sameCol21Dist = 3.0 * (surv21_01 + surv21_10 + surv21_23 + surv21_32);
+        const double mix2B1RDist = 3.0 * (surv2Same[0] + surv2Same[1] + 2.0 * surv2DiffB) * (w1[2] + w1[3]);
+        const double mix1B2RDist = 3.0 * (w1[0] + w1[1]) * (surv2Same[2] + surv2Same[3] + 2.0 * surv2DiffR);
+        const double Z3dist = numFlushDist + sameCol21Dist + mix2B1RDist + mix1B2RDist;
+        m.shoeP3DistinctFlush = (Z3dist > 0.0) ? (numFlushDist / Z3dist) : 0.0;
+
+        // 3-card same-rank Suited Trips (a == b == c)
+        if (D >= 3) {
+            const double num3Same = comb3(D) * numFlushDist;
+            const double sameCol21Same = (comb2(D) * D) * (surv21_01 + surv21_10 + surv21_23 + surv21_32);
+            const double mix2B1RSame = (Wsame[0] + Wsame[1] + WdiffB) * D * (w1[2] + w1[3]);
+            const double mix1B2RSame = (Wsame[2] + Wsame[3] + WdiffR) * D * (w1[0] + w1[1]);
+            const double Z3same = num3Same + sameCol21Same + mix2B1RSame + mix1B2RSame;
+            m.shoeP3SameSuit = (Z3same > 0.0) ? (num3Same / Z3same) : 0.0;
+        } else {
+            m.shoeP3SameSuit = 0.0;
+        }
+    }
+
+    // 2. Per-rank distributions (exact 3-level exchangeability when rankHasObs[r] is true)
+    for (int r = bj::R_ACE; r < bj::R_COUNT; ++r) {
+        if (!m.rankHasObs[r]) {
+            m.p1[r] = m.shoeP1;
+            m.p2Suit[r] = m.shoeP2Suit;
+            m.p2SameSuit[r] = m.shoeP2SameSuit;
+            m.p2SameColor[r] = m.shoeP2SameColor;
+            m.p2Mixed[r] = m.shoeP2Mixed;
+            m.p3SameSuit[r] = m.shoeP3SameSuit;
+            continue;
+        }
+
+        const auto& rs = rankSuits[r];
+        std::array<int, 4> u{};
+        for (int s = 0; s < 4; ++s) u[s] = std::max(0, D - rs.exactDealt[s]);
+        const int uB = u[0] + u[1];
+        const int uR = u[2] + u[3];
+        const int poolB = std::clamp(uB - rs.blackDealt, 0, uB);
+        const int poolR = std::clamp(uR - rs.redDealt, 0, uR);
+        const int M = poolB + poolR;
+
+        if (M >= 1) {
+            const double fB = static_cast<double>(poolB) / M;
+            const double fR = static_cast<double>(poolR) / M;
+            m.p1[r][0] = (uB > 0) ? fB * (static_cast<double>(u[0]) / uB) : 0.0;
+            m.p1[r][1] = (uB > 0) ? fB * (static_cast<double>(u[1]) / uB) : 0.0;
+            m.p1[r][2] = (uR > 0) ? fR * (static_cast<double>(u[2]) / uR) : 0.0;
+            m.p1[r][3] = (uR > 0) ? fR * (static_cast<double>(u[3]) / uR) : 0.0;
+        } else {
+            m.p1[r] = {0.25, 0.25, 0.25, 0.25};
+        }
+
+        if (M >= 2) {
+            const double cM2 = comb2(M);
+            const double pBothB = comb2(poolB) / cM2;
+            const double pBothR = comb2(poolR) / cM2;
+            m.p2Suit[r][0] = (uB >= 2) ? pBothB * (comb2(u[0]) / comb2(uB)) : 0.0;
+            m.p2Suit[r][1] = (uB >= 2) ? pBothB * (comb2(u[1]) / comb2(uB)) : 0.0;
+            m.p2Suit[r][2] = (uR >= 2) ? pBothR * (comb2(u[2]) / comb2(uR)) : 0.0;
+            m.p2Suit[r][3] = (uR >= 2) ? pBothR * (comb2(u[3]) / comb2(uR)) : 0.0;
+            m.p2SameSuit[r] = m.p2Suit[r][0] + m.p2Suit[r][1] + m.p2Suit[r][2] + m.p2Suit[r][3];
+
+            const double colDiffB = (uB >= 2) ? pBothB * (static_cast<double>(u[0]) * u[1] / comb2(uB)) : 0.0;
+            const double colDiffR = (uR >= 2) ? pBothR * (static_cast<double>(u[2]) * u[3] / comb2(uR)) : 0.0;
+            m.p2SameColor[r] = colDiffB + colDiffR;
+            m.p2Mixed[r] = (static_cast<double>(poolB) * poolR) / cM2;
+        } else {
+            m.p2Suit[r] = {0.0, 0.0, 0.0, 0.0};
+            m.p2SameSuit[r] = 0.0;
+            m.p2SameColor[r] = 0.0;
+            m.p2Mixed[r] = 1.0;
+        }
+
+        if (M >= 3) {
+            const double cM3 = comb3(M);
+            const double p3B = comb3(poolB) / cM3;
+            const double p3R = comb3(poolR) / cM3;
+            const double s0 = (uB >= 3) ? p3B * (comb3(u[0]) / comb3(uB)) : 0.0;
+            const double s1 = (uB >= 3) ? p3B * (comb3(u[1]) / comb3(uB)) : 0.0;
+            const double s2 = (uR >= 3) ? p3R * (comb3(u[2]) / comb3(uR)) : 0.0;
+            const double s3 = (uR >= 3) ? p3R * (comb3(u[3]) / comb3(uR)) : 0.0;
+            m.p3SameSuit[r] = s0 + s1 + s2 + s3;
+        } else {
+            m.p3SameSuit[r] = 0.0;
+        }
+    }
+
+    return m;
+}
+
+}  // namespace
+
+SuitTelemetry CdEngine::suitTelemetry() const {
+    const int D = std::max(1, rules_.decks);
+    const int N = deck_.totalRemaining();
+    ComputedSuitModel m = buildSuitModel(D, rankSuits_, shoeSuits_.exactDealt,
+                                         shoeSuits_.blackDealt, shoeSuits_.redDealt);
+
+    SuitTelemetry st{};
+    st.active = m.active;
+    st.pairedCount = m.pairedCount;
+    st.independentCount = m.independentCount;
+    st.scannedCount = m.pairedCount + m.independentCount;
+    st.dealtExact = m.totExact;
+    st.dealtBlackOnly = m.totBlackOnly;
+    st.dealtRedOnly = m.totRedOnly;
+
+    std::array<int, 4> U{};
+    for (int s = 0; s < 4; ++s) U[s] = std::max(0, 13 * D - m.totExact[s]);
+
+    // Track each suit's remaining count independently (13*D - exactDealt[s]).
+    // Any color-only observations (R/B fallback) split 50/50 within their color
+    // without rescaling across other suits or by unsuited rank count N, so
+    // clicking/adjusting one suit NEVER alters the other suits' tracked counts.
+    auto splitColorRem = [](int u0, int u1, int colorOnlyDealt) -> std::pair<double, double> {
+        const double remColor = static_cast<double>(std::clamp(u0 + u1 - colorOnlyDealt, 0, u0 + u1));
+        const double half = 0.5 * static_cast<double>(std::max(0, colorOnlyDealt));
+        double r0 = static_cast<double>(u0) - half;
+        double r1 = static_cast<double>(u1) - half;
+        if (r0 < 0.0) { r1 = std::max(0.0, r1 + r0); r0 = 0.0; }
+        if (r1 < 0.0) { r0 = std::max(0.0, r0 + r1); r1 = 0.0; }
+        const double sum = r0 + r1;
+        if (sum > 0.0 && std::fabs(sum - remColor) > 1e-9) {
+            const double k = remColor / sum;
+            r0 *= k;
+            r1 *= k;
+        }
+        return {r0, r1};
+    };
+
+    const auto [remS, remC] = splitColorRem(U[0], U[1], m.totBlackOnly);
+    const auto [remH, remD] = splitColorRem(U[2], U[3], m.totRedOnly);
+    st.remaining[0] = remS;
+    st.remaining[1] = remC;
+    st.remaining[2] = remH;
+    st.remaining[3] = remD;
+    const double remSum = remS + remC + remH + remD;
+
+    static constexpr const char* SUIT_CODES[4] = {"S", "C", "H", "D"};
+    int bestIdx = 0;
+    for (int s = 1; s < 4; ++s) {
+        if (st.remaining[s] > st.remaining[bestIdx]) bestIdx = s;
+    }
+    st.dominantSuit = SUIT_CODES[bestIdx];
+    st.dominantDeltaPct = (remSum > 0.0) ? (st.remaining[bestIdx] / remSum - 0.25) : 0.0;
+
+    if (m.independentCount > 0 && m.pairedCount == 0) {
+        st.pFlush3 = m.shoeP3DistinctFlush;
+    } else if (N > 0) {
+        std::array<double, 4> avgP1{};
+        for (int r = R_ACE; r < R_COUNT; ++r) {
+            if (deck_.remaining[r] <= 0) continue;
+            double w = static_cast<double>(deck_.remaining[r]) / N;
+            for (int s = 0; s < 4; ++s) avgP1[s] += w * m.p1[r][s];
+        }
+        st.pFlush3 = avgP1[0]*avgP1[0]*avgP1[0] + avgP1[1]*avgP1[1]*avgP1[1] +
+                     avgP1[2]*avgP1[2]*avgP1[2] + avgP1[3]*avgP1[3]*avgP1[3];
+    } else {
+        st.pFlush3 = 0.0;
+    }
+    return st;
+}
+
 SideBetResults CdEngine::sideBets(Rank dealerUp, double kellyFrac) const {
-    if (cachedSideBetVersion_ == stateVersion_ && cachedSideBetDealer_ == dealerUp) {
+    if (cachedSideBetVersion_ == stateVersion_ &&
+        cachedSideBetSuitVersion_ == suitVersion_ &&
+        cachedSideBetDealer_ == dealerUp) {
         SideBetResults sb = cachedSideBets_;
         auto updateKelly = [&](SideBetMetrics& m) {
             m.kellyUnits = kellyFraction(m.ev, m.variance, kellyFrac);
@@ -3286,15 +3831,8 @@ SideBetResults CdEngine::sideBets(Rank dealerUp, double kellyFrac) const {
     const int N = deck_.totalRemaining();
     const int D = std::max(1, rules_.decks);
 
-    // Exact Bayesian suit probabilities given unobserved suits in D decks.
-    const double p2SameSuit = (4 * D > 1) ? static_cast<double>(D - 1) / (4 * D - 1) : 0.0;
-    const double p2SameColor = (4 * D > 1) ? static_cast<double>(D) / (4 * D - 1) : 0.0;
-    const double p2Mixed = (4 * D > 1) ? static_cast<double>(2 * D) / (4 * D - 1) : 1.0;
-    const double p3SameSuit = (4 * D > 2)
-        ? static_cast<double>(D - 1) * (D - 2) / ((4 * D - 1) * (4 * D - 2))
-        : 0.0;
-    const double p2SameAnd3rd = p2SameSuit * 0.25;
-    const double p3DistinctSuit = 1.0 / 16.0;
+    const ComputedSuitModel sm = buildSuitModel(D, rankSuits_, shoeSuits_.exactDealt,
+                                                shoeSuits_.blackDealt, shoeSuits_.redDealt);
 
     // 1. Any Pair (25:1 suited, 8:1 unsuited) & Perfect Pairs (25:1, 12:1, 6:1)
     sb.anyPair.id = "anyPair";
@@ -3314,11 +3852,15 @@ SideBetResults CdEngine::sideBets(Rank dealerUp, double kellyFrac) const {
             double w = comb2(deck_.remaining[r]) / totalPairs;
             if (w <= 0.0) continue;
             pWin += w;
-            retAP += w * (p2SameSuit * 26.0 + (1.0 - p2SameSuit) * 9.0);
-            ret2AP += w * (p2SameSuit * 26.0 * 26.0 + (1.0 - p2SameSuit) * 9.0 * 9.0);
+            const double p2Same = sm.p2SameSuit[r];
+            const double p2Col  = sm.p2SameColor[r];
+            const double p2Mix  = sm.p2Mixed[r];
 
-            retPP += w * (p2SameSuit * 26.0 + p2SameColor * 13.0 + p2Mixed * 7.0);
-            ret2PP += w * (p2SameSuit * 26.0 * 26.0 + p2SameColor * 13.0 * 13.0 + p2Mixed * 7.0 * 7.0);
+            retAP += w * (p2Same * 26.0 + (1.0 - p2Same) * 9.0);
+            ret2AP += w * (p2Same * 26.0 * 26.0 + (1.0 - p2Same) * 9.0 * 9.0);
+
+            retPP += w * (p2Same * 26.0 + p2Col * 13.0 + p2Mix * 7.0);
+            ret2PP += w * (p2Same * 26.0 * 26.0 + p2Col * 13.0 * 13.0 + p2Mix * 7.0 * 7.0);
         }
         sb.anyPair.winProb = pWin;
         sb.anyPair.ev = retAP - 1.0;
@@ -3345,8 +3887,10 @@ SideBetResults CdEngine::sideBets(Rank dealerUp, double kellyFrac) const {
     if (N >= 3) {
         double total3 = comb3(N);
         double ret21 = 0.0, ret2_21 = 0.0, win21 = 0.0;
+        double p21Fl = 0.0, p21Str = 0.0, p21Tr = 0.0, p21Sf = 0.0, p21St = 0.0;
         double retH3 = 0.0, ret2_H3 = 0.0, winH3 = 0.0;
         double pH3_19_20 = 0.0, pH3_21 = 0.0, pH3_777 = 0.0;
+        const bool useShoeDistFlush = (sm.independentCount > 0);
 
         for (int a = R_ACE; a < R_COUNT; ++a) {
             if (deck_.remaining[a] == 0) continue;
@@ -3358,16 +3902,25 @@ SideBetResults CdEngine::sideBets(Rank dealerUp, double kellyFrac) const {
                     double pFlush = 0.0;
                     if (a == b && b == c) {
                         ways = comb3(deck_.remaining[a]);
-                        pFlush = p3SameSuit;
+                        pFlush = sm.p3SameSuit[a];
                     } else if (a == b) {
                         ways = comb2(deck_.remaining[a]) * deck_.remaining[c];
-                        pFlush = p2SameAnd3rd;
+                        pFlush = sm.p2Suit[a][0] * sm.p1[c][0] + sm.p2Suit[a][1] * sm.p1[c][1] +
+                                 sm.p2Suit[a][2] * sm.p1[c][2] + sm.p2Suit[a][3] * sm.p1[c][3];
                     } else if (b == c) {
                         ways = deck_.remaining[a] * comb2(deck_.remaining[b]);
-                        pFlush = p2SameAnd3rd;
+                        pFlush = sm.p1[a][0] * sm.p2Suit[b][0] + sm.p1[a][1] * sm.p2Suit[b][1] +
+                                 sm.p1[a][2] * sm.p2Suit[b][2] + sm.p1[a][3] * sm.p2Suit[b][3];
                     } else {
                         ways = static_cast<double>(deck_.remaining[a]) * deck_.remaining[b] * deck_.remaining[c];
-                        pFlush = p3DistinctSuit;
+                        if (useShoeDistFlush && !sm.rankHasObs[a] && !sm.rankHasObs[b] && !sm.rankHasObs[c]) {
+                            pFlush = sm.shoeP3DistinctFlush;
+                        } else {
+                            pFlush = sm.p1[a][0] * sm.p1[b][0] * sm.p1[c][0] +
+                                     sm.p1[a][1] * sm.p1[b][1] * sm.p1[c][1] +
+                                     sm.p1[a][2] * sm.p1[b][2] * sm.p1[c][2] +
+                                     sm.p1[a][3] * sm.p1[b][3] * sm.p1[c][3];
+                        }
                     }
                     if (ways <= 0.0) continue;
                     double p = ways / total3;
@@ -3375,14 +3928,19 @@ SideBetResults CdEngine::sideBets(Rank dealerUp, double kellyFrac) const {
                     // 21+3
                     if (a == b && b == c) {
                         win21 += p;
+                        p21St += p * pFlush;
+                        p21Tr += p * (1.0 - pFlush);
                         ret21 += p * (pFlush * 101.0 + (1.0 - pFlush) * 31.0);
                         ret2_21 += p * (pFlush * 101.0 * 101.0 + (1.0 - pFlush) * 31.0 * 31.0);
                     } else if (a < b && b < c && isStraightRanks(a, b, c)) {
                         win21 += p;
+                        p21Sf += p * pFlush;
+                        p21Str += p * (1.0 - pFlush);
                         ret21 += p * (pFlush * 41.0 + (1.0 - pFlush) * 11.0);
                         ret2_21 += p * (pFlush * 41.0 * 41.0 + (1.0 - pFlush) * 11.0 * 11.0);
                     } else if (pFlush > 0.0) {
                         win21 += p * pFlush;
+                        p21Fl += p * pFlush;
                         ret21 += p * pFlush * 6.0;
                         ret2_21 += p * pFlush * 36.0;
                     }
@@ -3420,6 +3978,11 @@ SideBetResults CdEngine::sideBets(Rank dealerUp, double kellyFrac) const {
         sb.twentyOnePlus3.variance = std::max(0.01, ret2_21 - ret21 * ret21);
         sb.twentyOnePlus3.profitable = (sb.twentyOnePlus3.ev > 0.0);
         sb.twentyOnePlus3.kellyUnits = kellyFraction(sb.twentyOnePlus3.ev, sb.twentyOnePlus3.variance, kellyFrac);
+        sb.p21Flush = p21Fl;
+        sb.p21Straight = p21Str;
+        sb.p21Trips = p21Tr;
+        sb.p21StraightFlush = p21Sf;
+        sb.p21SuitedTrips = p21St;
 
         sb.hot3.winProb = winH3;
         sb.hot3.ev = retH3 - 1.0;
@@ -3532,6 +4095,7 @@ SideBetResults CdEngine::sideBets(Rank dealerUp, double kellyFrac) const {
     }
 
     cachedSideBetVersion_ = stateVersion_;
+    cachedSideBetSuitVersion_ = suitVersion_;
     cachedSideBetDealer_ = dealerUp;
     cachedSideBets_ = sb;
     return sb;
@@ -4152,6 +4716,7 @@ Telemetry CdEngine::telemetry(const Hand& playerHand, Rank dealerUp,
     }
     t.ev = evaluate(playerHand, dealerUp, effOpts);
     t.sideBets = sideBets(dealerUp, betting.kellyFraction);
+    t.suits = suitTelemetry();
 
     auto ht = handTotal(playerHand);
     t.handTotal = ht.total;
@@ -4170,7 +4735,7 @@ Telemetry CdEngine::telemetry(const Hand& playerHand, Rank dealerUp,
     int n = static_cast<int>(cardHistory_.size());
     int start = std::max(0, n - 20);
     for (int i = start; i < n; ++i) {
-        t.recentCards.push_back(rankLabel(cardHistory_[i]));
+        t.recentCards.push_back(rankLabel(cardHistory_[i].rank) + suitGlyph(cardHistory_[i].suit));
     }
     return t;
 }

@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Blackjack CD Advantage Engine</title>
-    <link rel="stylesheet" href="style.css?v=17">
+    <link rel="stylesheet" href="style.css?v=28">
 </head>
 <body class="wf-stream preset-infinite">
     <div class="app">
@@ -24,6 +24,8 @@
                 </div>
             </div>
             <div class="header-right">
+                <button type="button" class="nav-btn scanner-hdr-btn" id="btnToggleScanner" title="Toggle Trainable Stealth Rank &amp; Suit Scanner">Scanner: OFF</button>
+                <a href="trainer.html" class="nav-btn" target="_blank" rel="noopener" title="Open Dedicated Persistent Scanner Trainer Studio (Infinite &amp; Classic Models)">Trainer Studio</a>
                 <a href="instructions.html" class="nav-btn" target="_blank" rel="noopener">Instructions</a>
                 <div class="conn" id="connStatus">connecting…</div>
             </div>
@@ -74,8 +76,71 @@
                 </div>
             </div>
 
-            <!-- Per-Seat Round Bankroll Update Rows (populated dynamically per active seat) -->
-            <div class="settle-bar" id="settleBar"></div>
+            <!-- Standard Manual Suit Tracking Bar (always visible, independent of Scanner) -->
+            <div class="suits-bar" id="suitsBar">
+                <div class="suit-tally" id="suitTally">
+                    <span class="seat-bar-label suit-section-label" title="Left-click a suit to mark 1 dealt · Right-click to restore 1">Suits:</span>
+                    <span role="button" class="suit-pill suit-blk" id="pillSuitS" title="Left-click: mark 1 ♠ dealt · Right-click: restore 1 ♠"><span class="suit-sym">♠</span><b class="suit-cnt" id="remSuitS">104</b></span>
+                    <span role="button" class="suit-pill suit-blk" id="pillSuitC" title="Left-click: mark 1 ♣ dealt · Right-click: restore 1 ♣"><span class="suit-sym">♣</span><b class="suit-cnt" id="remSuitC">104</b></span>
+                    <span role="button" class="suit-pill suit-red" id="pillSuitH" title="Left-click: mark 1 ♥ dealt · Right-click: restore 1 ♥"><span class="suit-sym">♥</span><b class="suit-cnt" id="remSuitH">104</b></span>
+                    <span role="button" class="suit-pill suit-red" id="pillSuitD" title="Left-click: mark 1 ♦ dealt · Right-click: restore 1 ♦"><span class="suit-sym">♦</span><b class="suit-cnt" id="remSuitD">104</b></span>
+                    <span class="suit-meta" id="suitMetaSummary">0 tracked · Flush 6.25%</span>
+                </div>
+                <div class="suits-actions">
+                    <span class="suits-hint">L-click: −1 · R-click: +1</span>
+                    <button type="button" class="act-btn" id="btnScanUndo" title="Undo last tracked suit entry">Undo Suit</button>
+                    <button type="button" class="act-btn" id="btnScanResetSuits" title="Reset tracked suit counts while keeping typed shoe ranks">Reset Suits</button>
+                </div>
+            </div>
+
+            <!-- Optional Stealth Card Rank + Suit Scanner Bar -->
+            <div class="scanner-bar" id="scannerBar" style="display:none;">
+                <div class="scanner-row-top">
+                    <div class="scanner-actions">
+                        <span class="seat-bar-label">Scanner:</span>
+                        <button type="button" class="act-btn act-primary" id="btnScanSource" title="Capture a live browser tab, casino window, or YouTube stream">Select Source</button>
+                        <button type="button" class="act-btn" id="btnScanFile" title="Load a local Blackjack video file (.mp4, .webm, .mkv) to scan">Load Video</button>
+                        <input type="file" id="inpScanVideoFile" accept="video/*" style="display:none;">
+                        <button type="button" class="act-btn" id="btnScanCalib" title="Quick crop &amp; scan-zone verification">Calibrate</button>
+                        <a href="trainer.html" class="act-btn act-primary" target="_blank" rel="noopener" title="Open Dedicated Persistent Trainer Studio to label cards, train Rank+Suit models, and tune deduplication">Train Model ↗</a>
+                        <span class="sb-suit-mode" id="scannerModelBadge" title="Active persistent model status for current table preset">Model: Untrained</span>
+                        <button type="button" class="act-btn" id="btnScanPause" disabled title="Pause or resume live scanning">Pause</button>
+                        <button type="button" class="act-btn act-danger" id="btnScanStop" disabled title="Stop screen capture or video stream">Stop</button>
+                    </div>
+                    <div class="scanner-modes">
+                        <div class="seg-group" title="Confirm Queue recognizes full Rank + Suit and queues each card for confirmation (never auto-feeds). Paired Queue pairs scanned suits with typed ranks. Suit Auto counts suits only.">
+                            <button type="button" class="seg-btn active" id="btnSyncConfirm">Confirm Queue</button>
+                            <button type="button" class="seg-btn" id="btnSyncPaired">Paired</button>
+                            <button type="button" class="seg-btn" id="btnSyncAuto">Suit Auto</button>
+                        </div>
+                        <button type="button" class="act-btn act-played" id="btnConfirmAllQueue" disabled title="Confirm all queued Rank+Suit detections into the engine (Shift+C)">Confirm All (⇧C)</button>
+                        <div class="seg-group" title="4-Suit classifies ♠ ♣ ♥ ♦ with automatic Red/Black fallback when uncertain. R/B Only tracks strictly Red vs Black.">
+                            <button type="button" class="seg-btn active" id="btnTier4Suit">4-Suit + R/B</button>
+                            <button type="button" class="seg-btn" id="btnTierColor">R/B Only</button>
+                        </div>
+                        <label class="scan-chk infinite-only" title="Full-FPS center Hole scanner for fast deals &amp; skipped rounds">
+                            <input type="checkbox" id="chkScanHole" checked>
+                            <span>Fast Hole</span>
+                        </label>
+                        <label class="scan-chk" title="Automatically send inline Rank/Suit corrections and 'Not a Card' rejections to Trainer Studio Inbox on disk">
+                            <input type="checkbox" id="chkLogCorrections" checked>
+                            <span>Log Fixes</span>
+                        </label>
+                    </div>
+                </div>
+                <div class="scan-live-monitor" id="scanLiveMonitorBar" style="display:none;">
+                    <div class="scan-video-host" id="scanBarVideoHost">
+                        <video id="scanLiveVideo" class="scan-mini-video" controls muted playsinline autoplay></video>
+                    </div>
+                    <div class="scan-monitor-meta">
+                        <span class="sb-suit-mode" id="scanStreamDiag">Waiting for frames…</span>
+                        <button type="button" class="act-btn act-played" id="btnScanPlayGesture" title="Start or kick video playback with a user gesture (required by Brave Flatpak autoplay policy)">▶ Play / Kick Stream</button>
+                    </div>
+                </div>
+                <div class="scanner-thumbs" id="scannerThumbStrip">
+                    <span class="scanner-empty-hint">Click "Select Source" to scan, or open "Train Model ↗" to train persistent Rank + Suit recognition.</span>
+                </div>
+            </div>
 
             <!-- Anti-Kick Skip Tracker Bar (visible in 1-in-2 / 1-in-3 skip policies) -->
             <div class="skip-bar" id="skipBar" style="display:none;">
@@ -146,6 +211,9 @@
                 <div class="stat-sub-line" id="signalBetSub">€5.00 (1.0x min)</div>
             </div>
         </section>
+
+        <!-- Per-Seat Round Bankroll Update Rows (populated dynamically per active seat) -->
+        <section class="panel settle-bar" id="settleBar"></section>
 
         <!-- Main Grid -->
         <div class="main-grid" id="mainGrid">
@@ -361,7 +429,10 @@
                     <div class="profile-advice" id="profileAdviceBanner" style="display:none;"></div>
                 </div>
 
-                <h3>Side Bets (+EV Detector)</h3>
+                <div class="sb-hdr-row">
+                    <h3>Side Bets (+EV Detector)</h3>
+                    <span class="sb-suit-mode" id="sideBetSuitBadge" title="Suit probability source used for 21+3, Any Pair, Perfect Pairs &amp; Hot 3">Rank-Only (Bayesian)</span>
+                </div>
                 <div class="sidebet-banner" id="bestSideBetBanner">SKIP SIDE BETS</div>
 
                 <div id="sideBetList">
@@ -416,6 +487,7 @@
                         <div>
                             <div class="sidebet-name">21+3 <span class="sb-pay">(100/40/30/10/5)</span></div>
                             <div class="sidebet-sub" id="meta21Plus3">Win: — · Kelly: —</div>
+                            <div class="sidebet-sub sb-detail" id="detail21Plus3">Flush — · Str — · Trips — · SF —</div>
                         </div>
                         <div class="sidebet-right">
                             <div class="sidebet-ev" id="ev21Plus3">—</div>
@@ -453,6 +525,8 @@
                     <span><code>X</code>→Skipped</span>
                     <span><code>W</code>→Win</span>
                     <span><code>L</code>→Loss</span>
+                    <span><code>C</code>/<code>⇧C</code>→Confirm Scan</span>
+                    <span><code>V</code>→Dismiss Scan</span>
                     <span class="hand-only"><code>+</code>/<code>Space</code>→Next Mode</span>
                     <span class="hand-only"><code>B/D/H/R/O</code>→Mode</span>
                     <span class="hand-only"><code>P</code>→Split</span>
@@ -541,6 +615,72 @@
         </div>
     </div>
 
-    <script src="app.js?v=17"></script>
+    <!-- Stealth Scanner Calibration Modal -->
+    <div class="scanner-modal-backdrop" id="scannerModal" style="display:none;">
+        <div class="scanner-modal">
+            <div class="scanner-modal-hdr">
+                <div>
+                    <h2>Stealth Game / YouTube Video Calibration</h2>
+                    <p class="scanner-stealth-note">Zero DOM interaction — reads passive compositor pixels only. Works with <strong>YouTube Tabs/Windows</strong>, <strong>Casino Popups/Iframes</strong>, and <strong>Local Videos</strong>.</p>
+                </div>
+                <button type="button" class="act-btn" id="btnCalibClose">✕</button>
+            </div>
+            <div class="scanner-modal-toolbar">
+                <div class="seg-group">
+                    <button type="button" class="seg-btn active" id="btnCalibStepCrop">1. Video / Iframe Crop</button>
+                    <button type="button" class="seg-btn" id="btnCalibStepZones">2. Scan Zones</button>
+                </div>
+                <button type="button" class="act-btn" id="btnCalibReselect" title="Pick a different Chrome Tab, Window, or Screen">Reselect Source</button>
+                <button type="button" class="act-btn" id="btnCalibLoadFile" title="Open a local video file (.mp4, .webm)">Load Video</button>
+                <button type="button" class="act-btn" id="btnCalibFullWindow" title="Use 100% of captured source (ideal for popups, fullscreen YouTube, or local videos)">Use Full Window</button>
+                <button type="button" class="act-btn" id="btnCalibAutoFrame" title="Auto-detect 16:9 YouTube video player (Light/Dark/Theater) or casino game iframe">Auto-Detect Player</button>
+                <button type="button" class="act-btn" id="btnCalibSnap169" title="Snap current crop box to exact 16:9 Evolution table aspect ratio">Snap 16:9</button>
+                <button type="button" class="act-btn" id="btnCalibResetZones" title="Reset Dealer / Player / Hole / Felt zones to default preset">Reset Zones</button>
+                <button type="button" class="act-btn" id="btnCalibEmptyFelt" style="display:none;" title="Capture current empty green felt so static table lettering is subtracted">Capture Empty Felt</button>
+                <div class="calib-profile-bar">
+                    <input type="text" id="calibProfileName" class="bankroll-input calib-prof-input" placeholder="Profile name…" value="Evo Default">
+                    <button type="button" class="act-btn" id="btnCalibSaveProfile">Save</button>
+                    <select id="calibProfileSelect" class="pen-select calib-prof-select">
+                        <option value="">-- Saved Profiles --</option>
+                    </select>
+                </div>
+            </div>
+            <div class="calib-monitor-row" id="calibMonitorRow" style="display:none;">
+                <div class="scan-video-host" id="calibVideoHost"></div>
+                <div class="scan-monitor-meta">
+                    <span class="sb-suit-mode" id="calibStreamDiag">Waiting for frames…</span>
+                    <button type="button" class="act-btn act-played" id="btnCalibPlayGesture" title="Start or toggle Play/Pause with a user gesture (fixes Brave Flatpak black/paused capture)">▶ Play / Kick Stream</button>
+                </div>
+            </div>
+            <div class="calib-black-warn" id="calibBlackWarning" style="display:none;">
+                <strong>Playback Paused or Black Frame Detected:</strong> Click <strong>▶ Play / Kick Stream</strong> above (or click Play directly on the video preview) so Brave/Chromium initiates playback from a user gesture.
+            </div>
+            <div class="calib-video-controls" id="calibVideoControls" style="display:none;">
+                <button type="button" class="act-btn" id="btnVideoPlayPause">Pause</button>
+                <input type="range" id="rngVideoSeek" class="calib-seek-slider" min="0" max="1000" value="0">
+                <span class="calib-video-time" id="lblVideoTime">00:00 / 00:00</span>
+                <label class="calib-speed-wrap">Speed
+                    <select id="selVideoSpeed" class="pen-select calib-speed-select">
+                        <option value="0.5">0.5x</option>
+                        <option value="1" selected>1.0x</option>
+                        <option value="1.25">1.25x</option>
+                        <option value="1.5">1.5x</option>
+                        <option value="2">2.0x</option>
+                    </select>
+                </label>
+            </div>
+            <div class="calib-hint" id="calibHintText">Step 1: Drag over the 16:9 YouTube video player or game iframe (or click "Auto-Detect Player" / "Snap 16:9").</div>
+            <div class="calib-canvas-wrap">
+                <canvas id="scannerCalibCanvas"></canvas>
+            </div>
+            <div class="scanner-modal-ftr">
+                <button type="button" class="act-btn act-primary" id="btnCalibDone">Start Scanning</button>
+            </div>
+        </div>
+    </div>
+
+    <script src="scanner_model.js?v=45"></script>
+    <script src="scanner.js?v=45"></script>
+    <script src="app.js?v=45"></script>
 </body>
 </html>

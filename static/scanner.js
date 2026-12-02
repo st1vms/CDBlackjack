@@ -1,0 +1,1792 @@
+// scanner.js — Stealth Browser Screen-Capture Rank + Suit Scanner (Persistent Trainable v2)
+// Uses separate persisted models & calibration configs for:
+//   - "infinite": Evolution Infinite Blackjack (2D Digital Overlays + Fast Center Hole)
+//   - "classic" : Evolution Classic 7-Seat Blackjack (Physical Felt + 7-Seat Arc Deskew)
+// Default mode ("confirm") queues full Rank + Suit predictions for user confirmation (never auto-feeds).
+(function (root, factory) {
+    if (typeof module !== 'undefined' && module.exports) {
+        const ModelCore = require('./scanner_model.js');
+        module.exports = factory(ModelCore);
+    } else {
+        root.BJScanner = factory(root.BJScannerModel);
+    }
+})(typeof self !== 'undefined' ? self : this, function (ModelCore) {
+    'use strict';
+
+    if (!ModelCore) {
+        throw new Error('BJScannerModel must be loaded before scanner.js');
+    }
+
+    const SUIT_GLYPHS = ModelCore.SUIT_GLYPHS;
+    const RANKS = ModelCore.RANKS;
+    const SUITS = ModelCore.SUITS;
+
+    // Headless / Node.js export
+    if (typeof window === 'undefined' || typeof document === 'undefined') {
+        return {
+            VisionCore: ModelCore,
+            ModelCore,
+            SUIT_GLYPHS,
+            RANKS,
+            SUITS
+        };
+    }
+
+    const STORAGE_UI_SETTINGS_KEY = 'bj_scanner_ui_v2';
+    const STORAGE_PROFILES_KEY = 'bj_scanner_profiles_v2';
+
+    let stream = null;
+    let videoEl = null;
+    let sourceType = 'none'; // 'none' | 'display' | 'file'
+    let fileObjectUrl = null;
+    let fileName = '';
+    let streamStartedAtMs = 0;
+    let streamIsBlack = false;
+    let lastBlackCheckMs = 0;
+    let paused = false;
+
+    let presetMode = 'infinite'; // 'infinite' | 'classic'
+    let syncMode = 'confirm';    // 'confirm' (Rank+Suit Confirmation Queue) | 'paired' | 'auto'
+    let colorOnlyMode = false;
+    let logCorrections = true;   // Send inline edits / Not-a-Card rejections to Trainer inbox
+
+    // Strictly separate per-preset configs & hydrated models loaded from /api/scanner/:model/...
+    const configs = {
+        infinite: ModelCore.createDefaultConfig('infinite'),
+        classic: ModelCore.createDefaultConfig('classic')
+    };
+    const models = {
+        infinite: null,
+        classic: null
+    };
+    const modelMeta = {
+        infinite: { trained: false, rankSamples: 0, suitSamples: 0, rankValAcc: null, suitValAcc: null, trainedAt: null },
+        classic:  { trained: false, rankSamples: 0, suitSamples: 0, rankValAcc: null, suitValAcc: null, trainedAt: null }
+    };
+
+    let profiles = {};
+    let activeProfileName = 'Default';
+
+    // Offscreen scratch canvases (reused across frames — zero DOM churn)
+    const holeCanvas = document.createElement('canvas');
+    const holeCtx = holeCanvas.getContext('2d', { willReadFrequently: true });
+    const zoneCanvas = document.createElement('canvas');
+    const zoneCtx = zoneCanvas.getContext('2d', { willReadFrequently: true });
+    const thumbCanvas = document.createElement('canvas');
+    thumbCanvas.width = 36;
+    thumbCanvas.height = 46;
+    const thumbCtx = thumbCanvas.getContext('2d');
+    const blackCheckCanvas = document.createElement('canvas');
+    blackCheckCanvas.width = 48;
+    blackCheckCanvas.height = 27;
+    const blackCheckCtx = blackCheckCanvas.getContext('2d', { willReadFrequently: true });
+
+    // Anti-duplicate persistent trackers
+    const infiniteTracker = ModelCore.createInfiniteSlotTracker(
+        () => configs.infinite,
+        () => models.infinite
+    );
+    const classicTracker = ModelCore.createClassicSeatTracker(
+        () => configs.classic,
+        () => models.classic
+    );
+
+    let lastOverlayTickMs = 0;
+    let lastBetTickMs = 0;
+    let bettingPhaseActive = false;
+    let bettingPhaseColor = 'none';
+    let lastProcessFrameMs = 0;
+    let lastCalibRenderMs = 0;
+    let rvfcHandle = null;
+    let rafHandle = null;
+    let pumpInterval = null;
+
+    // Queues & history
+    let confirmQueue = [];       // Items waiting for user confirmation in 'confirm' mode
+    let pairedQueue = [];        // Items waiting for manual rank keystroke in 'paired' mode
+    let recentDetections = [];   // Recently confirmed/auto-counted items
+    let pendingManualRanks = []; // Manual ranks typed slightly before scan settled in 'paired' mode
+    let selectedQueueId = null;
+    let nextDetId = 1;
+
+    let broadcastChan = null;
+
+    let callbacks = {
+        onSendWs: null,
+        onStateChange: null,
+        getWorkflow: null,
+        getTargetMode: null,
+        getSeats: null
+    };
+
+    function activeConfig() {
+        return configs[presetMode];
+    }
+
+    function activeModel() {
+        return models[presetMode];
+    }
+
+    function loadLocalUiSettings() {
+        try {
+            const s = JSON.parse(localStorage.getItem(STORAGE_UI_SETTINGS_KEY) || 'null');
+            if (s) {
+                if (['confirm', 'paired', 'auto'].includes(s.syncMode)) syncMode = s.syncMode;
+                if (typeof s.colorOnlyMode === 'boolean') colorOnlyMode = s.colorOnlyMode;
+                if (typeof s.logCorrections === 'boolean') logCorrections = s.logCorrections;
+            }
+        } catch (_) {}
+        try {
+            const p = JSON.parse(localStorage.getItem(STORAGE_PROFILES_KEY) || 'null');
+            if (p && typeof p === 'object') profiles = p;
+        } catch (_) {}
+    }
+
+    function saveLocalUiSettings() {
+        try {
+            localStorage.setItem(STORAGE_UI_SETTINGS_KEY, JSON.stringify({
+                syncMode,
+                colorOnlyMode,
+                logCorrections
+            }));
+        } catch (_) {}
+    }
+
+    async function fetchServerModelAndConfig(mType) {
+        try {
+            const [cfgRes, modRes] = await Promise.all([
+                fetch(`/api/scanner/${mType}/config`, { cache: 'no-store' }),
+                fetch(`/api/scanner/${mType}/model`, { cache: 'no-store' })
+            ]);
+            if (cfgRes.ok) {
+                const rawCfg = await cfgRes.json();
+                if (rawCfg && rawCfg.exists !== false) {
+                    configs[mType] = ModelCore.mergeConfig(mType, rawCfg);
+                }
+            }
+            if (modRes.ok) {
+                const rawMod = await modRes.json();
+                if (rawMod && rawMod.trained) {
+                    models[mType] = ModelCore.hydrateModel(rawMod);
+                    modelMeta[mType] = {
+                        trained: true,
+                        rankSamples: (rawMod.stats && rawMod.stats.rankSamples) || 0,
+                        suitSamples: (rawMod.stats && rawMod.stats.suitSamples) || 0,
+                        rankValAcc: (rawMod.metrics && rawMod.metrics.rankValAcc) ?? null,
+                        suitValAcc: (rawMod.metrics && rawMod.metrics.suitValAcc) ?? null,
+                        trainedAt: rawMod.trainedAt || null
+                    };
+                } else {
+                    models[mType] = null;
+                    modelMeta[mType] = { trained: false, rankSamples: 0, suitSamples: 0, rankValAcc: null, suitValAcc: null, trainedAt: null };
+                }
+            }
+            notifyUi();
+        } catch (_) {}
+    }
+
+    async function persistConfigToServer(mType) {
+        const target = mType || presetMode;
+        try {
+            await fetch(`/api/scanner/${target}/config`, {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(configs[target])
+            });
+        } catch (_) {}
+    }
+
+    async function postInboxFeedback(mType, payload) {
+        if (!logCorrections) return;
+        try {
+            await fetch(`/api/scanner/${mType}/inbox`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload)
+            });
+        } catch (_) {}
+    }
+
+    function setupHotReloadChannel() {
+        if (typeof BroadcastChannel === 'undefined') return;
+        try {
+            broadcastChan = new BroadcastChannel('bj_scanner_model_updates');
+            broadcastChan.onmessage = (ev) => {
+                const data = ev.data || {};
+                if (data.modelType === 'infinite' || data.modelType === 'classic') {
+                    fetchServerModelAndConfig(data.modelType);
+                } else {
+                    fetchServerModelAndConfig('infinite');
+                    fetchServerModelAndConfig('classic');
+                }
+            };
+        } catch (_) {}
+    }
+
+    function sendWs(obj) {
+        if (callbacks.onSendWs) callbacks.onSendWs(obj);
+    }
+
+    function notifyUi() {
+        if (callbacks.onStateChange) callbacks.onStateChange(getState());
+    }
+
+    function resetTrackingBuffers(flushPaired) {
+        if (flushPaired && syncMode === 'paired' && pairedQueue.length > 0) {
+            for (const item of pairedQueue) {
+                sendWs({ type: 'suit_scan', suit: item.suit });
+            }
+        }
+        infiniteTracker.reset();
+        classicTracker.reset(true);
+        bettingPhaseActive = false;
+        bettingPhaseColor = 'none';
+        lastBetTickMs = 0;
+        confirmQueue = [];
+        pairedQueue = [];
+        pendingManualRanks = [];
+        selectedQueueId = null;
+    }
+
+    function makeThumbnailDataUrl(sourceCanvas, box) {
+        try {
+            thumbCtx.fillStyle = '#141820';
+            thumbCtx.fillRect(0, 0, thumbCanvas.width, thumbCanvas.height);
+            const sx = Math.max(0, Math.floor(box.x - 2));
+            const sy = Math.max(0, Math.floor(box.y - 2));
+            const sw = Math.min(sourceCanvas.width - sx, Math.ceil(box.w + 4));
+            const sh = Math.min(sourceCanvas.height - sy, Math.ceil(box.h + 4));
+            if (sw > 2 && sh > 2) {
+                thumbCtx.drawImage(sourceCanvas, sx, sy, sw, sh, 1, 1, thumbCanvas.width - 2, thumbCanvas.height - 2);
+            }
+            return thumbCanvas.toDataURL('image/png');
+        } catch (_) {
+            return '';
+        }
+    }
+
+    function packFeatureSnapshot(det) {
+        const f = det && det.feats;
+        if (!f) return null;
+        const round4 = (arr) => Array.from(arr, v => Math.round(v * 10000) / 10000);
+        return {
+            rank20x24: f.rank20x24 ? round4(f.rank20x24) : null,
+            suit16x16: f.suit16x16 ? round4(f.suit16x16) : null,
+            rankFeat: f.rankFeat ? round4(f.rankFeat) : null,
+            suitFeat: f.suitFeat ? round4(f.suitFeat) : null,
+            validFeat: f.validFeat ? round4(f.validFeat) : null
+        };
+    }
+
+    // -----------------------------------------------------------------------
+    // Detection Handling: Confirm Queue (Rank+Suit) / Paired Queue / Auto-Count
+    // -----------------------------------------------------------------------
+    function emitConfirmedCard(det, zoneTag, thumbUrl) {
+        const now = performance.now();
+        pendingManualRanks = pendingManualRanks.filter(m => (now - m.ts) <= 3800);
+
+        const cfg = activeConfig();
+        const rankThresh = (cfg.tracker && cfg.tracker.rankConfMin) || 0.50;
+        const predRank = (det.rank && (det.rankConf || 0) >= rankThresh) ? det.rank : (det.rank || '');
+        const predSuit = colorOnlyMode ? det.color : det.suit;
+
+        const item = {
+            id: nextDetId++,
+            modelType: presetMode,
+            rank: predRank,
+            rawPredRank: det.rank || '',
+            rankConf: det.rankConf || 0,
+            top2Rank: det.top2Rank || '',
+            suit: predSuit,
+            rawPredSuit: predSuit,
+            suitConf: det.suitConf || det.colorConf || 0.85,
+            color: det.color,
+            cardProb: det.cardProb ?? 0.9,
+            zone: zoneTag,
+            seat: det.seatEstimate || null,
+            thumbUrl: thumbUrl || '',
+            edited: false,
+            featsSnapshot: packFeatureSnapshot(det),
+            ts: now
+        };
+
+        if (syncMode === 'auto') {
+            sendWs({ type: 'suit_scan', suit: item.suit });
+            recentDetections.unshift(item);
+            if (recentDetections.length > 10) recentDetections.pop();
+            notifyUi();
+            return;
+        }
+
+        if (syncMode === 'confirm') {
+            confirmQueue.push(item);
+            if (confirmQueue.length > 24) {
+                confirmQueue.shift();
+            }
+            if (!selectedQueueId && confirmQueue.length > 0) {
+                selectedQueueId = confirmQueue[0].id;
+            }
+            notifyUi();
+            return;
+        }
+
+        // 'paired' mode: match with recently typed manual rank or push to pairedQueue
+        const wf = callbacks.getWorkflow ? callbacks.getWorkflow() : 'stream';
+        let matchIdx = -1;
+        for (let i = 0; i < pendingManualRanks.length; i++) {
+            const pm = pendingManualRanks[i];
+            if (wf === 'hand' && zoneModeMismatch(item.zone, pm.mode)) continue;
+            matchIdx = i;
+            break;
+        }
+        if (matchIdx >= 0) {
+            const pm = pendingManualRanks.splice(matchIdx, 1)[0];
+            sendWs({ type: 'bind_suit', seq: pm.seq, suit: item.suit });
+            item.boundRank = pm.rank;
+            recentDetections.unshift(item);
+            if (recentDetections.length > 10) recentDetections.pop();
+            notifyUi();
+            return;
+        }
+
+        pairedQueue.push(item);
+        if (pairedQueue.length > 14) {
+            const overflow = pairedQueue.shift();
+            sendWs({ type: 'suit_scan', suit: overflow.suit });
+        }
+        if (!selectedQueueId && pairedQueue.length > 0) {
+            selectedQueueId = pairedQueue[0].id;
+        }
+        notifyUi();
+    }
+
+    function zoneModeMismatch(zone, mode) {
+        if (!mode || mode === 'STREAM') return false;
+        if (zone === 'dealer') return (mode !== 'DEALER' && mode !== 'DEALER_DRAW');
+        if (zone === 'player') return (mode !== 'SHARED' && mode !== 'MY_HIT');
+        return false;
+    }
+
+    function resolveInputModeForDetection(item) {
+        if (callbacks.getTargetMode) {
+            return callbacks.getTargetMode(item);
+        }
+        const wf = callbacks.getWorkflow ? callbacks.getWorkflow() : 'stream';
+        if (wf === 'stream') return 'STREAM';
+        if (item.zone === 'dealer') return 'DEALER';
+        if (item.zone === 'player') return 'SHARED';
+        return 'TABLE_HIT';
+    }
+
+    function confirmQueueItem(id, overrideRank, overrideSuit) {
+        const idx = confirmQueue.findIndex(q => q.id === id);
+        if (idx < 0) return false;
+        const item = confirmQueue[idx];
+        const finalRank = overrideRank || item.rank;
+        const finalSuit = overrideSuit || item.suit;
+        if (!RANKS.includes(finalRank)) {
+            selectedQueueId = item.id;
+            notifyUi();
+            return false;
+        }
+        const wasEdited = item.edited ||
+            (item.rawPredRank !== finalRank) ||
+            (SUITS.includes(finalSuit) && item.rawPredSuit !== finalSuit);
+
+        confirmQueue.splice(idx, 1);
+        if (selectedQueueId === id) {
+            selectedQueueId = confirmQueue.length > 0 ? confirmQueue[0].id : null;
+        }
+
+        const mode = resolveInputModeForDetection(item);
+        sendWs({
+            type: 'card_input',
+            mode,
+            value: finalRank,
+            suit: finalSuit || ''
+        });
+
+        item.rank = finalRank;
+        item.suit = finalSuit;
+        item.boundRank = finalRank;
+        recentDetections.unshift(item);
+        if (recentDetections.length > 10) recentDetections.pop();
+
+        if (wasEdited && item.featsSnapshot) {
+            postInboxFeedback(item.modelType || presetMode, {
+                id: `live_fix_${Date.now()}_${item.id}`,
+                source: 'live_correction',
+                createdAt: new Date().toISOString(),
+                isNegative: false,
+                rank: finalRank,
+                suit: SUITS.includes(finalSuit) ? finalSuit : '',
+                predRank: item.rawPredRank,
+                predSuit: item.rawPredSuit,
+                zone: item.zone,
+                thumbUrl: item.thumbUrl,
+                feats: item.featsSnapshot
+            });
+        }
+
+        notifyUi();
+        return true;
+    }
+
+    function confirmNextInQueue() {
+        if (confirmQueue.length === 0) return false;
+        if (selectedQueueId !== null) {
+            const sel = confirmQueue.find(q => q.id === selectedQueueId);
+            if (sel && RANKS.includes(sel.rank)) {
+                return confirmQueueItem(sel.id);
+            }
+        }
+        const firstReady = confirmQueue.find(q => RANKS.includes(q.rank));
+        if (firstReady) return confirmQueueItem(firstReady.id);
+        return false;
+    }
+
+    function confirmAllQueue() {
+        let count = 0;
+        const snapshot = confirmQueue.slice();
+        for (const it of snapshot) {
+            if (RANKS.includes(it.rank)) {
+                if (confirmQueueItem(it.id)) count++;
+            }
+        }
+        return count;
+    }
+
+    function updateQueueItem(id, patch) {
+        const list = syncMode === 'confirm' ? confirmQueue : pairedQueue;
+        const item = list.find(q => q.id === id);
+        if (!item || !patch) return false;
+        if (typeof patch.rank === 'string' && RANKS.includes(patch.rank)) {
+            item.rank = patch.rank;
+            item.edited = true;
+        }
+        if (typeof patch.suit === 'string' && ['S', 'C', 'H', 'D', 'B', 'R'].includes(patch.suit)) {
+            item.suit = patch.suit;
+            item.color = (patch.suit === 'H' || patch.suit === 'D' || patch.suit === 'R') ? 'R' : 'B';
+            item.edited = true;
+        }
+        notifyUi();
+        return true;
+    }
+
+    function cycleQueueItemSuit(id) {
+        const order = ['S', 'C', 'H', 'D', 'B', 'R'];
+        const list = syncMode === 'confirm' ? confirmQueue : pairedQueue;
+        const q = list.find(item => item.id === id);
+        if (q) {
+            const idx = order.indexOf(q.suit);
+            const nextSuit = order[(idx + 1) % order.length];
+            updateQueueItem(id, { suit: nextSuit });
+        }
+    }
+
+    function dismissDetection(id, isQueuedItem, reason) {
+        if (isQueuedItem || syncMode === 'confirm') {
+            const list = syncMode === 'confirm' ? confirmQueue : pairedQueue;
+            const idx = list.findIndex(q => q.id === id);
+            if (idx >= 0) {
+                const removed = list.splice(idx, 1)[0];
+                if (selectedQueueId === id) {
+                    selectedQueueId = list.length > 0 ? list[0].id : null;
+                }
+                if (reason === 'not_card' && removed.featsSnapshot) {
+                    postInboxFeedback(removed.modelType || presetMode, {
+                        id: `live_neg_${Date.now()}_${removed.id}`,
+                        source: 'live_not_card',
+                        createdAt: new Date().toISOString(),
+                        isNegative: true,
+                        rank: '',
+                        suit: '',
+                        predRank: removed.rawPredRank,
+                        predSuit: removed.rawPredSuit,
+                        zone: removed.zone,
+                        thumbUrl: removed.thumbUrl,
+                        feats: removed.featsSnapshot
+                    });
+                }
+                notifyUi();
+                return;
+            }
+        }
+        const rIdx = recentDetections.findIndex(r => r.id === id);
+        if (rIdx >= 0) {
+            const removed = recentDetections.splice(rIdx, 1)[0];
+            if (!removed.boundRank) {
+                sendWs({ type: 'suit_adjust', suit: removed.suit, delta: -1 });
+            }
+            notifyUi();
+        }
+    }
+
+    function clearConfirmQueue() {
+        confirmQueue = [];
+        selectedQueueId = null;
+        notifyUi();
+    }
+
+    // Paired mode helpers for manual rank typing in app.js
+    function consumeSuitForManualCard(rankLabel, mode) {
+        if (!isRunning()) return '';
+        // If user is in 'confirm' mode and types a rank key while a selected queued item has no rank OR matches rank,
+        // stay non-intrusive: let app.js send manual card, OR if in 'paired' mode consume suit!
+        if (syncMode !== 'paired' || pairedQueue.length === 0) return '';
+        const wf = callbacks.getWorkflow ? callbacks.getWorkflow() : 'stream';
+        const validIndices = [];
+        for (let i = 0; i < pairedQueue.length; i++) {
+            if (wf === 'hand' && zoneModeMismatch(pairedQueue[i].zone, mode)) continue;
+            validIndices.push(i);
+        }
+        if (validIndices.length === 0) return '';
+
+        let chosen = validIndices[0];
+        if (selectedQueueId !== null) {
+            const sIdx = pairedQueue.findIndex(q => q.id === selectedQueueId);
+            if (sIdx >= 0 && validIndices.includes(sIdx)) chosen = sIdx;
+        }
+        // Prefer item whose trained rank prediction matches `rankLabel`
+        for (const idx of validIndices) {
+            if (pairedQueue[idx].rank === rankLabel && pairedQueue[idx].rankConf >= 0.65) {
+                chosen = idx;
+                break;
+            }
+        }
+        const item = pairedQueue.splice(chosen, 1)[0];
+        selectedQueueId = pairedQueue.length > 0 ? pairedQueue[0].id : null;
+        item.boundRank = rankLabel;
+        recentDetections.unshift(item);
+        if (recentDetections.length > 10) recentDetections.pop();
+        notifyUi();
+        return item.suit;
+    }
+
+    function registerUnpairedManualAction(seq, rankLabel, mode) {
+        if (!isRunning() || syncMode !== 'paired' || !seq) return;
+        pendingManualRanks.push({ seq, rank: rankLabel, mode, ts: performance.now() });
+        if (pendingManualRanks.length > 8) pendingManualRanks.shift();
+    }
+
+    function flushPairedQueueToShoe() {
+        if (pairedQueue.length === 0) return;
+        while (pairedQueue.length > 0) {
+            const item = pairedQueue.shift();
+            sendWs({ type: 'suit_scan', suit: item.suit });
+            recentDetections.unshift(item);
+            if (recentDetections.length > 10) recentDetections.pop();
+        }
+        selectedQueueId = null;
+        notifyUi();
+    }
+
+    // -----------------------------------------------------------------------
+    // Frame Processing Pipeline
+    // -----------------------------------------------------------------------
+    const frameBridge = ModelCore.createLiveFrameBridge();
+    let streamPlayBlocked = false;
+
+    function getActiveDrawable() {
+        if (sourceType === 'display' && frameBridge) {
+            const dr = frameBridge.getDrawable();
+            if (dr) return dr;
+        }
+        if (videoEl && videoEl.videoWidth > 0 && videoEl.videoHeight > 0) {
+            return { el: videoEl, w: videoEl.videoWidth, h: videoEl.videoHeight, mode: 'video' };
+        }
+        return null;
+    }
+
+    function getGameRectPx() {
+        const dr = getActiveDrawable();
+        if (!dr) return null;
+        const vw = dr.w, vh = dr.h;
+        const gc = activeConfig().gameCrop || [0, 0, 1, 1];
+        return {
+            x: Math.round(gc[0] * vw),
+            y: Math.round(gc[1] * vh),
+            w: Math.max(64, Math.round(gc[2] * vw)),
+            h: Math.max(48, Math.round(gc[3] * vh))
+        };
+    }
+
+    function extractZonePixels(gameRect, normZone, targetCanvas, targetCtx, maxDim) {
+        const dr = getActiveDrawable();
+        const sx = Math.round(gameRect.x + normZone[0] * gameRect.w);
+        const sy = Math.round(gameRect.y + normZone[1] * gameRect.h);
+        const sw = Math.max(16, Math.round(normZone[2] * gameRect.w));
+        const sh = Math.max(16, Math.round(normZone[3] * gameRect.h));
+        let dw = sw, dh = sh;
+        if (maxDim && Math.max(sw, sh) > maxDim) {
+            const scale = maxDim / Math.max(sw, sh);
+            dw = Math.max(16, Math.round(sw * scale));
+            dh = Math.max(16, Math.round(sh * scale));
+        }
+        if (targetCanvas.width !== dw || targetCanvas.height !== dh) {
+            targetCanvas.width = dw;
+            targetCanvas.height = dh;
+        }
+        targetCtx.drawImage(dr ? dr.el : videoEl, sx, sy, sw, sh, 0, 0, dw, dh);
+        const imgData = targetCtx.getImageData(0, 0, dw, dh);
+        const scaleBack = dw / sw;
+        return {
+            rgba: imgData.data,
+            w: dw,
+            h: dh,
+            refGameW: gameRect.w * scaleBack,
+            refGameH: gameRect.h * scaleBack
+        };
+    }
+
+    function hasSource() {
+        return (sourceType === 'display' && !!stream) ||
+               (sourceType === 'file' && !!videoEl && !!fileObjectUrl);
+    }
+
+    function processFrame(nowMs) {
+        const dr = getActiveDrawable();
+        if (!hasSource() || !dr || paused || calibOpen) return;
+        if (dr.mode === 'video' && (!videoEl || videoEl.readyState < 2 || videoEl.paused)) return;
+        const gameRect = getGameRectPx();
+        if (!gameRect) return;
+
+        const cfg = activeConfig();
+        const opts = { colorOnly: colorOnlyMode };
+
+        // 0. Betting-phase ("PLACE YOUR BETS" / "LAST BETS") detector -> pauses Hole while dealer scoops cards!
+        if (presetMode === 'infinite' && cfg.pauseHoleOnBets !== false && cfg.zones.bets && (nowMs - lastBetTickMs >= 65)) {
+            lastBetTickMs = nowMs;
+            const bp = extractZonePixels(gameRect, cfg.zones.bets, zoneCanvas, zoneCtx, 360);
+            const bRes = infiniteTracker.stepBettingPhase(bp.rgba, bp.w, bp.h, nowMs, opts);
+            if (bRes.active !== bettingPhaseActive || bRes.barColor !== bettingPhaseColor) {
+                bettingPhaseActive = bRes.active;
+                bettingPhaseColor = bRes.barColor;
+                notifyUi();
+            }
+        } else if (presetMode !== 'infinite' || cfg.pauseHoleOnBets === false) {
+            if (bettingPhaseActive) {
+                bettingPhaseActive = false;
+                bettingPhaseColor = 'none';
+                infiniteTracker.setBettingPhase(false, nowMs);
+                notifyUi();
+            }
+        }
+
+        // A. Fast Center Hole path (Infinite preset)
+        if (presetMode === 'infinite' && cfg.monitorHole && cfg.zones.hole) {
+            const zp = extractZonePixels(gameRect, cfg.zones.hole, holeCanvas, holeCtx, 140);
+            const readyHoleCards = infiniteTracker.stepHole(zp.rgba, zp.w, zp.h, nowMs, opts);
+            for (const hc of readyHoleCards) {
+                const thumbUrl = makeThumbnailDataUrl(holeCanvas, hc.box || { x: 0, y: 0, w: zp.w, h: zp.h });
+                emitConfirmedCard(hc, 'hole', thumbUrl);
+            }
+        }
+
+        // B. ~15 FPS Zone Overlay / Classic Felt path
+        if (nowMs - lastOverlayTickMs >= 65) {
+            lastOverlayTickMs = nowMs;
+            if (presetMode === 'infinite') {
+                if (cfg.zones.dealer) {
+                    const dz = extractZonePixels(gameRect, cfg.zones.dealer, zoneCanvas, zoneCtx, 340);
+                    const resD = infiniteTracker.stepOverlayZone('dealer', dz.rgba, dz.w, dz.h, dz.refGameW, dz.refGameH, nowMs, opts);
+                    for (const c of resD.emitted) {
+                        emitConfirmedCard(c, 'dealer', makeThumbnailDataUrl(zoneCanvas, c.box));
+                    }
+                }
+                if (cfg.zones.player) {
+                    const pz = extractZonePixels(gameRect, cfg.zones.player, zoneCanvas, zoneCtx, 340);
+                    const resP = infiniteTracker.stepOverlayZone('player', pz.rgba, pz.w, pz.h, pz.refGameW, pz.refGameH, nowMs, opts);
+                    for (const c of resP.emitted) {
+                        emitConfirmedCard(c, 'player', makeThumbnailDataUrl(zoneCanvas, c.box));
+                    }
+                }
+            } else {
+                if (cfg.zones.dealerFelt) {
+                    const dz = extractZonePixels(gameRect, cfg.zones.dealerFelt, zoneCanvas, zoneCtx, 280);
+                    const resD = classicTracker.stepZone('dealerFelt', dz.rgba, dz.w, dz.h, dz.refGameW, dz.refGameH, nowMs, opts);
+                    for (const c of resD.emitted) {
+                        emitConfirmedCard(c, 'dealer', makeThumbnailDataUrl(zoneCanvas, c.box));
+                    }
+                }
+                if (cfg.zones.playerArc) {
+                    const pz = extractZonePixels(gameRect, cfg.zones.playerArc, zoneCanvas, zoneCtx, 640);
+                    const resP = classicTracker.stepZone('playerArc', pz.rgba, pz.w, pz.h, pz.refGameW, pz.refGameH, nowMs, opts);
+                    if (resP.cleared && syncMode === 'paired') flushPairedQueueToShoe();
+                    for (const c of resP.emitted) {
+                        emitConfirmedCard(c, 'seat', makeThumbnailDataUrl(zoneCanvas, c.box));
+                    }
+                }
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Stream / Video Capture Lifecycle & Calibration Modal
+    // -----------------------------------------------------------------------
+    function dockLiveVideoElement() {
+        const v = document.getElementById('scanLiveVideo');
+        if (!v) return;
+        const barHost = document.getElementById('scanBarVideoHost');
+        const calibHost = document.getElementById('calibVideoHost');
+        const target = calibOpen ? calibHost : barHost;
+        if (target && v.parentNode !== target) {
+            target.appendChild(v);
+        }
+        const barRow = document.getElementById('scanLiveMonitorBar');
+        const calibRow = document.getElementById('calibMonitorRow');
+        const show = hasSource();
+        if (barRow) barRow.style.display = (show && !calibOpen) ? 'flex' : 'none';
+        if (calibRow) calibRow.style.display = (show && calibOpen) ? 'flex' : 'none';
+    }
+
+    function updateLiveMonitorDiagnostics() {
+        const diag = frameBridge ? frameBridge.getDiagnostics() : null;
+        if (!diag) return;
+        const dims = (diag.width && diag.height) ? `${diag.width}×${diag.height}` : 'waiting…';
+        const needGesture = diag.paused || diag.playBlocked;
+        const text = needGesture
+            ? `${dims} · PAUSED (${diag.lastPlayError || 'click ▶ Play'})`
+            : (streamIsBlack
+                ? `${dims} · BLACK (${diag.mode}, max=${diag.lastMaxLuma})`
+                : `${dims} · LIVE (${diag.mode})`);
+        const cls = (needGesture || streamIsBlack) ? 'sb-suit-mode' : 'sb-suit-mode live';
+
+        ['scanStreamDiag', 'calibStreamDiag'].forEach(id => {
+            const el = document.getElementById(id);
+            if (el) { el.textContent = text; el.className = cls; }
+        });
+        ['scanLiveMonitorBar', 'calibMonitorRow'].forEach(id => {
+            const el = document.getElementById(id);
+            if (el) el.classList.toggle('needs-gesture', needGesture || streamIsBlack);
+        });
+    }
+
+    async function kickPlaybackFromGesture() {
+        if (!videoEl || !frameBridge) return;
+        if (videoEl.paused) {
+            await frameBridge.tryPlay(videoEl);
+        } else if (streamIsBlack) {
+            // Pause then play inside a real user gesture (fixes Brave Flatpak PipeWire black window frame!)
+            try { videoEl.pause(); } catch (_) {}
+            await new Promise(r => setTimeout(r, 80));
+            await frameBridge.tryPlay(videoEl);
+        } else {
+            await frameBridge.tryPlay(videoEl);
+        }
+        checkStreamBlackPixels(performance.now());
+        syncModalControls();
+        if (calibOpen) renderCalibrationPreview();
+        notifyUi();
+    }
+
+    function checkStreamBlackPixels(nowMs) {
+        if (sourceType !== 'display' || !videoEl || !frameBridge) return;
+        lastBlackCheckMs = nowMs;
+        const h = frameBridge.checkHealth(nowMs);
+        const prevBlack = streamIsBlack;
+        const prevBlocked = streamPlayBlocked;
+        streamIsBlack = !!h.isBlack;
+        streamPlayBlocked = !!h.playBlocked;
+        updateLiveMonitorDiagnostics();
+        if (prevBlack !== streamIsBlack || prevBlocked !== streamPlayBlocked) {
+            syncModalControls();
+            notifyUi();
+        }
+    }
+
+    function onPumpTick(nowMs) {
+        if (!hasSource() || !videoEl) return;
+        if (sourceType === 'display' && (nowMs - lastBlackCheckMs) >= 400) {
+            checkStreamBlackPixels(nowMs);
+        }
+        const dr = getActiveDrawable();
+        if (!paused && !calibOpen && dr && (videoEl.readyState >= 2 || dr.mode !== 'video') && (nowMs - lastProcessFrameMs) >= 16) {
+            lastProcessFrameMs = nowMs;
+            processFrame(nowMs);
+        }
+        if (calibOpen && (nowMs - lastCalibRenderMs) >= 85) {
+            lastCalibRenderMs = nowMs;
+            updateFileTransportUi();
+            renderCalibrationPreview();
+        }
+    }
+
+    function scheduleNextVideoCallback() {
+        if (!hasSource() || !videoEl) return;
+        if (typeof videoEl.requestVideoFrameCallback === 'function') {
+            rvfcHandle = videoEl.requestVideoFrameCallback(() => {
+                onPumpTick(performance.now());
+                scheduleNextVideoCallback();
+            });
+        } else {
+            rafHandle = requestAnimationFrame((now) => {
+                onPumpTick(now);
+                scheduleNextVideoCallback();
+            });
+        }
+    }
+
+    function startFrameLoop() {
+        cancelFrameLoop();
+        lastProcessFrameMs = 0;
+        lastCalibRenderMs = 0;
+        scheduleNextVideoCallback();
+        // Steady heartbeat so paused/autoplay-blocked streams & TrackProcessor fallback never stall
+        pumpInterval = setInterval(() => {
+            onPumpTick(performance.now());
+        }, 55);
+    }
+
+    function cancelFrameLoop() {
+        if (rvfcHandle !== null && videoEl && typeof videoEl.cancelVideoFrameCallback === 'function') {
+            try { videoEl.cancelVideoFrameCallback(rvfcHandle); } catch (_) {}
+        }
+        if (rafHandle !== null) cancelAnimationFrame(rafHandle);
+        if (pumpInterval !== null) clearInterval(pumpInterval);
+        rvfcHandle = null;
+        rafHandle = null;
+        pumpInterval = null;
+    }
+
+    function destroyVideoEl() {
+        if (frameBridge) frameBridge.stop();
+        if (!videoEl) return;
+        try { videoEl.pause(); } catch (_) {}
+        videoEl.srcObject = null;
+        videoEl.removeAttribute('src');
+        try { videoEl.load(); } catch (_) {}
+        videoEl = null;
+        dockLiveVideoElement();
+    }
+
+    function ensureAttachedVideoEl() {
+        destroyVideoEl();
+        let v = document.getElementById('scanLiveVideo');
+        if (!v) {
+            v = document.createElement('video');
+            v.id = 'scanLiveVideo';
+            v.className = 'scan-mini-video';
+            document.body.appendChild(v);
+        }
+        v.muted = true;
+        v.defaultMuted = true;
+        v.playsInline = true;
+        v.autoplay = true;
+        v.controls = true;
+        v.setAttribute('muted', '');
+        v.setAttribute('playsinline', '');
+        v.setAttribute('autoplay', '');
+        v.setAttribute('controls', '');
+
+        if (v.dataset.boundEvents !== '1') {
+            v.dataset.boundEvents = '1';
+            const refresh = () => {
+                updateLiveMonitorDiagnostics();
+                if (calibOpen) { updateFileTransportUi(); renderCalibrationPreview(); }
+                notifyUi();
+            };
+            ['loadedmetadata', 'loadeddata', 'canplay', 'playing', 'play', 'pause', 'resize'].forEach(ev => v.addEventListener(ev, refresh));
+            v.addEventListener('seeked', () => { resetTrackingBuffers(false); refresh(); });
+            v.addEventListener('ended', refresh);
+        }
+        videoEl = v;
+        dockLiveVideoElement();
+        return v;
+    }
+
+    function waitForVideoReady(v, timeoutMs) {
+        if (v && v.videoWidth > 0 && v.videoHeight > 0 && v.readyState >= 2) {
+            return Promise.resolve(true);
+        }
+        return new Promise((resolve) => {
+            let done = false;
+            const evs = ['loadeddata', 'canplay', 'playing', 'resize'];
+            const finish = () => {
+                if (done) return;
+                done = true;
+                clearInterval(poll);
+                clearTimeout(timer);
+                evs.forEach(ev => v.removeEventListener(ev, check));
+                resolve(!!(v && v.videoWidth > 0));
+            };
+            const check = () => {
+                if (v && v.videoWidth > 0 && v.videoHeight > 0 && v.readyState >= 2) finish();
+            };
+            evs.forEach(ev => v.addEventListener(ev, check));
+            const poll = setInterval(check, 40);
+            const timer = setTimeout(finish, timeoutMs || 1400);
+        });
+    }
+
+    async function startCapture(openCalibAfter) {
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
+            alert('Screen Capture API (getDisplayMedia) requires a modern browser on http://localhost or HTTPS.');
+            return false;
+        }
+        let nextStream = null;
+        try {
+            // Match Mozilla gum_test.html constraints verbatim for Brave Flatpak / PipeWire compatibility
+            nextStream = await navigator.mediaDevices.getDisplayMedia({
+                video: true,
+                audio: false
+            });
+        } catch (_) {
+            return false;
+        }
+
+        stopCapture();
+        stream = nextStream;
+        sourceType = 'display';
+        streamStartedAtMs = performance.now();
+        streamIsBlack = false;
+        streamPlayBlocked = false;
+        lastBlackCheckMs = 0;
+
+        const v = ensureAttachedVideoEl();
+        v.srcObject = stream;
+        if (frameBridge) frameBridge.attach(stream, v);
+        const [track] = stream.getVideoTracks();
+        if (track) track.addEventListener('ended', () => stopCapture());
+
+        if (frameBridge) await frameBridge.tryPlay(v);
+        else await v.play().catch(() => {});
+        await waitForVideoReady(v, 1400);
+
+        paused = false;
+        resetTrackingBuffers(false);
+        startFrameLoop();
+        updateLiveMonitorDiagnostics();
+        syncModalControls();
+        notifyUi();
+        if (openCalibAfter !== false) openCalibrationModal();
+        else if (calibOpen) renderCalibrationPreview();
+        return true;
+    }
+
+    async function startVideoFile(file, openCalibAfter) {
+        if (!file) return false;
+        stopCapture();
+        fileObjectUrl = URL.createObjectURL(file);
+        fileName = file.name || 'Video';
+        sourceType = 'file';
+        streamStartedAtMs = performance.now();
+        streamIsBlack = false;
+        streamPlayBlocked = false;
+
+        const v = ensureAttachedVideoEl();
+        v.src = fileObjectUrl;
+        if (frameBridge) frameBridge.attach(null, v);
+        const speedSel = document.getElementById('selVideoSpeed');
+        if (speedSel) v.playbackRate = parseFloat(speedSel.value) || 1.0;
+
+        if (frameBridge) await frameBridge.tryPlay(v);
+        else await v.play().catch(() => {});
+        await waitForVideoReady(v, 1500);
+
+        paused = false;
+        resetTrackingBuffers(false);
+        startFrameLoop();
+        updateLiveMonitorDiagnostics();
+        syncModalControls();
+        notifyUi();
+        if (openCalibAfter !== false) openCalibrationModal();
+        else if (calibOpen) renderCalibrationPreview();
+        return true;
+    }
+
+    function stopCapture() {
+        cancelFrameLoop();
+        if (stream) {
+            stream.getTracks().forEach(t => t.stop());
+            stream = null;
+        }
+        if (fileObjectUrl) {
+            try { URL.revokeObjectURL(fileObjectUrl); } catch (_) {}
+            fileObjectUrl = null;
+        }
+        fileName = '';
+        sourceType = 'none';
+        streamIsBlack = false;
+        destroyVideoEl();
+        paused = false;
+        resetTrackingBuffers(true);
+        syncModalControls();
+        if (calibOpen) renderCalibrationPreview();
+        notifyUi();
+    }
+
+    function togglePause() {
+        if (!hasSource()) return;
+        paused = !paused;
+        if (videoEl) {
+            if (paused) {
+                try { videoEl.pause(); } catch (_) {}
+            } else if (frameBridge) {
+                frameBridge.tryPlay(videoEl);
+            } else {
+                videoEl.play().catch(() => {});
+            }
+        }
+        if (!paused) {
+            infiniteTracker.reset();
+            classicTracker.reset(true);
+        }
+        syncModalControls();
+        notifyUi();
+    }
+
+    function isRunning() {
+        return hasSource() && !paused;
+    }
+
+    function formatTimeSec(sec) {
+        if (!isFinite(sec) || sec < 0) return '00:00';
+        const s = Math.floor(sec);
+        return `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
+    }
+
+    function updateFileTransportUi() {
+        const wrap = document.getElementById('calibVideoControls');
+        if (!wrap) return;
+        if (sourceType !== 'file' || !videoEl) {
+            wrap.style.display = 'none';
+            return;
+        }
+        wrap.style.display = 'flex';
+        const btnPP = document.getElementById('btnVideoPlayPause');
+        const rng = document.getElementById('rngVideoSeek');
+        const lbl = document.getElementById('lblVideoTime');
+        if (btnPP) btnPP.textContent = (videoEl.paused || paused) ? 'Play' : 'Pause';
+        const dur = videoEl.duration || 0;
+        const cur = videoEl.currentTime || 0;
+        if (rng && dur > 0 && document.activeElement !== rng) {
+            rng.value = String(Math.round((cur / dur) * 1000));
+        }
+        if (lbl) lbl.textContent = `${formatTimeSec(cur)} / ${formatTimeSec(dur)}`;
+    }
+
+    function captureEmptyClassicFeltNow() {
+        if (!videoEl || videoEl.readyState < 2) return false;
+        const gameRect = getGameRectPx();
+        if (!gameRect) return false;
+        const cfg = configs.classic;
+        const dZp = extractZonePixels(gameRect, cfg.zones.dealerFelt, zoneCanvas, zoneCtx, 280);
+        classicTracker.setEmptyFeltBg('dealerFelt', dZp.rgba);
+        const pZp = extractZonePixels(gameRect, cfg.zones.playerArc, zoneCanvas, zoneCtx, 640);
+        classicTracker.setEmptyFeltBg('playerArc', pZp.rgba);
+        notifyUi();
+        return true;
+    }
+
+    function findBestActiveSpan(arr, len, thresh, maxGap) {
+        let bestS = 0, bestE = len - 1, bestLen = 0, i = 0;
+        while (i < len) {
+            if (arr[i] < thresh) { i++; continue; }
+            const s = i;
+            let e = i, gap = 0;
+            i++;
+            while (i < len) {
+                if (arr[i] >= thresh) { e = i; gap = 0; }
+                else { gap++; if (gap > maxGap) break; }
+                i++;
+            }
+            if ((e - s + 1) > bestLen) { bestLen = e - s + 1; bestS = s; bestE = e; }
+        }
+        return bestLen > 0 ? [bestS, bestE] : [0, len - 1];
+    }
+
+    function autoDetectIframeBounds() {
+        const dr = getActiveDrawable();
+        if (!dr) return;
+        const vw = dr.w, vh = dr.h;
+        const sw = 320, sh = Math.max(120, Math.round((vh / vw) * 320));
+        zoneCanvas.width = sw;
+        zoneCanvas.height = sh;
+        zoneCtx.drawImage(dr.el, 0, 0, vw, vh, 0, 0, sw, sh);
+        const rgba = zoneCtx.getImageData(0, 0, sw, sh).data;
+        const lums = new Uint8Array(sw * sh);
+        for (let p = 0, i = 0; p < sw * sh; p++, i += 4) {
+            lums[p] = (0.299 * rgba[i] + 0.587 * rgba[i + 1] + 0.114 * rgba[i + 2]) | 0;
+        }
+        const rich = new Uint8Array(sw * sh);
+        for (let y = 1; y < sh - 1; y++) {
+            for (let x = 1; x < sw - 1; x++) {
+                const p = y * sw + x;
+                const i = p * 4;
+                const r = rgba[i], g = rgba[i + 1], b = rgba[i + 2];
+                const lum = lums[p];
+                if (lum < 7) continue;
+                const chroma = Math.max(r, g, b) - Math.min(r, g, b);
+                if (lum > 238 && chroma < 12) continue;
+                const grad = Math.abs(lum - lums[p - 1]) + Math.abs(lum - lums[p - sw]);
+                if (chroma <= 7 && grad <= 3 && (lum < 32 || lum > 212)) continue;
+                if (chroma >= 10 || (grad >= 5 && lum >= 10 && lum <= 235)) rich[p] = 1;
+            }
+        }
+        const rowCoarse = new Float32Array(sh);
+        for (let y = 0; y < sh; y++) {
+            let cnt = 0;
+            for (let x = 0; x < sw; x++) cnt += rich[y * sw + x];
+            rowCoarse[y] = cnt / sw;
+        }
+        const [cy0, cy1] = findBestActiveSpan(rowCoarse, sh, 0.14, 2);
+        const colRich = new Float32Array(sw);
+        const cH = Math.max(1, cy1 - cy0 + 1);
+        for (let x = 0; x < sw; x++) {
+            let cnt = 0;
+            for (let y = cy0; y <= cy1; y++) cnt += rich[y * sw + x];
+            colRich[x] = cnt / cH;
+        }
+        const [x0, x1] = findBestActiveSpan(colRich, sw, 0.12, 2);
+        const rowExact = new Float32Array(sh);
+        const cW = Math.max(1, x1 - x0 + 1);
+        for (let y = 0; y < sh; y++) {
+            let cnt = 0;
+            for (let x = x0; x <= x1; x++) cnt += rich[y * sw + x];
+            rowExact[y] = cnt / cW;
+        }
+        const [y0, y1] = findBestActiveSpan(rowExact, sh, 0.14, 2);
+        if ((x1 - x0) >= sw * 0.28 && (y1 - y0) >= sh * 0.24) {
+            activeConfig().gameCrop = [
+                Math.max(0, x0 / sw),
+                Math.max(0, y0 / sh),
+                Math.min(1, (x1 - x0 + 1) / sw),
+                Math.min(1, (y1 - y0 + 1) / sh)
+            ];
+            persistConfigToServer(presetMode);
+            infiniteTracker.reset();
+            classicTracker.reset(true);
+            renderCalibrationPreview();
+        }
+    }
+
+    function snapCropTo169() {
+        const dr = getActiveDrawable();
+        if (!dr) return;
+        const vw = dr.w, vh = dr.h;
+        const gc = activeConfig().gameCrop;
+        let px = gc[0] * vw, py = gc[1] * vh, pw = gc[2] * vw, ph = gc[3] * vh;
+        const cx = px + pw * 0.5, cy = py + ph * 0.5;
+        let targetW = pw, targetH = targetW * (9 / 16);
+        if (targetH > vh) { targetH = vh; targetW = targetH * (16 / 9); }
+        if (targetW > vw) { targetW = vw; targetH = targetW * (9 / 16); }
+        px = Math.max(0, Math.min(vw - targetW, cx - targetW * 0.5));
+        py = Math.max(0, Math.min(vh - targetH, cy - targetH * 0.5));
+        activeConfig().gameCrop = [px / vw, py / vh, targetW / vw, targetH / vh];
+        persistConfigToServer(presetMode);
+        infiniteTracker.reset();
+        classicTracker.reset(true);
+        renderCalibrationPreview();
+    }
+
+    // --- Interactive Calibration Modal ---
+    let calibOpen = false;
+    let calibStep = 'crop';
+    let calibDrag = null;
+
+    function openCalibrationModal() {
+        const modal = document.getElementById('scannerModal');
+        if (!modal) return;
+        calibOpen = true;
+        modal.style.display = 'flex';
+        dockLiveVideoElement();
+        updateLiveMonitorDiagnostics();
+        syncModalControls();
+        updateFileTransportUi();
+        renderCalibrationPreview();
+    }
+
+    function closeCalibrationModal() {
+        const modal = document.getElementById('scannerModal');
+        if (modal) modal.style.display = 'none';
+        calibOpen = false;
+        calibDrag = null;
+        dockLiveVideoElement();
+    }
+
+    function syncModalControls() {
+        const stepCropBtn = document.getElementById('btnCalibStepCrop');
+        const stepZonesBtn = document.getElementById('btnCalibStepZones');
+        if (stepCropBtn) stepCropBtn.classList.toggle('active', calibStep === 'crop');
+        if (stepZonesBtn) stepZonesBtn.classList.toggle('active', calibStep === 'zones');
+        const warnEl = document.getElementById('calibBlackWarning');
+        if (warnEl) warnEl.style.display = streamIsBlack ? 'block' : 'none';
+        const btnEmptyFelt = document.getElementById('btnCalibEmptyFelt');
+        if (btnEmptyFelt) btnEmptyFelt.style.display = (presetMode === 'classic') ? 'inline-block' : 'none';
+        const hint = document.getElementById('calibHintText');
+        if (hint) {
+            hint.textContent = calibStep === 'crop'
+                ? 'Step 1: Drag over the 16:9 player or game iframe (or click "Auto-Detect Player" / "Snap 16:9"). Saved persistently per preset.'
+                : 'Step 2: Adjust scan zones. Live Rank + Suit detections from your trained model highlight automatically.';
+        }
+        const profSel = document.getElementById('calibProfileSelect');
+        if (profSel) {
+            const names = Object.keys(profiles);
+            profSel.innerHTML = `<option value="">-- Saved Profiles (${names.length}) --</option>` +
+                names.map(n => `<option value="${n.replace(/"/g, '&quot;')}" ${n === activeProfileName ? 'selected' : ''}>${n}</option>`).join('');
+        }
+        updateFileTransportUi();
+    }
+
+    function renderCalibrationPreview() {
+        const canvas = document.getElementById('scannerCalibCanvas');
+        if (!canvas) return;
+        const ctx = canvas.getContext('2d');
+        const dr = getActiveDrawable();
+        if (!hasSource() || !dr) {
+            canvas.width = 800;
+            canvas.height = 450;
+            ctx.fillStyle = '#0d1016';
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+            ctx.fillStyle = '#98a2b3';
+            ctx.font = '14px sans-serif';
+            ctx.textAlign = 'center';
+            ctx.fillText(hasSource()
+                ? 'Waiting for first video frame… (Click "▶ Play / Kick Stream" above if paused)'
+                : 'No active source. Click "Reselect Source" or open Trainer Studio to train this model.', 400, 225);
+            return;
+        }
+
+        const vw = dr.w, vh = dr.h;
+        const maxW = 920;
+        const cfg = activeConfig();
+        const gc = cfg.gameCrop;
+
+        if (calibStep === 'crop') {
+            const scale = Math.min(1, maxW / vw);
+            const cw = Math.round(vw * scale), ch = Math.round(vh * scale);
+            if (canvas.width !== cw || canvas.height !== ch) { canvas.width = cw; canvas.height = ch; }
+            ctx.drawImage(dr.el, 0, 0, cw, ch);
+            const gx = gc[0] * cw, gy = gc[1] * ch, gw = gc[2] * cw, gh = gc[3] * ch;
+            ctx.fillStyle = 'rgba(0, 0, 0, 0.58)';
+            ctx.fillRect(0, 0, cw, gy);
+            ctx.fillRect(0, gy + gh, cw, ch - (gy + gh));
+            ctx.fillRect(0, gy, gx, gh);
+            ctx.fillRect(gx + gw, gy, cw - (gx + gw), gh);
+            ctx.strokeStyle = '#38bdf8';
+            ctx.lineWidth = 2;
+            ctx.strokeRect(gx, gy, gw, gh);
+            ctx.fillStyle = '#38bdf8';
+            const hs = 8;
+            ctx.fillRect(gx - 2, gy - 2, hs, hs);
+            ctx.fillRect(gx + gw - hs + 2, gy - 2, hs, hs);
+            ctx.fillRect(gx - 2, gy + gh - hs + 2, hs, hs);
+            ctx.fillRect(gx + gw - hs + 2, gy + gh - hs + 2, hs, hs);
+            const pw = Math.round(gc[2] * vw), ph = Math.round(gc[3] * vh);
+            ctx.font = 'bold 12px monospace';
+            ctx.textAlign = 'left';
+            ctx.fillText(`GAME CROP [${presetMode.toUpperCase()}] (${pw}×${ph})`, gx + 6, Math.max(14, gy - 6));
+        } else {
+            const sx = gc[0] * vw, sy = gc[1] * vh;
+            const sw = Math.max(64, gc[2] * vw), sh = Math.max(48, gc[3] * vh);
+            const zScale = Math.min(1, maxW / sw);
+            const zw = Math.round(sw * zScale), zh = Math.round(sh * zScale);
+            if (canvas.width !== zw || canvas.height !== zh) { canvas.width = zw; canvas.height = zh; }
+            ctx.drawImage(dr.el, sx, sy, sw, sh, 0, 0, zw, zh);
+
+            const activeZones = cfg.zones;
+            const zoneColors = { dealer: '#38bdf8', player: '#00e676', hole: '#ffa502', bets: '#a855f7', dealerFelt: '#38bdf8', playerArc: '#00e676' };
+            const zoneLabels = {
+                dealer: 'DEALER OVERLAY',
+                player: 'PLAYER OVERLAY',
+                hole: 'FAST HOLE',
+                bets: 'PLACE BETS BAR',
+                dealerFelt: 'DEALER FELT',
+                playerArc: '7-SEAT FELT ARC'
+            };
+
+            let previewBettingInfo = null;
+            if (presetMode === 'infinite' && cfg.pauseHoleOnBets !== false && activeZones.bets) {
+                const gameRect = getGameRectPx();
+                if (gameRect) {
+                    const bp = extractZonePixels(gameRect, activeZones.bets, zoneCanvas, zoneCtx, 360);
+                    previewBettingInfo = ModelCore.detectInfiniteBettingPhase(bp.rgba, bp.w, bp.h, cfg);
+                }
+            }
+
+            for (const key of Object.keys(activeZones)) {
+                if (key === 'hole' && !cfg.monitorHole) continue;
+                if (key === 'bets' && cfg.pauseHoleOnBets === false) continue;
+                const z = activeZones[key];
+                const rx = z[0] * zw, ry = z[1] * zh, rw = z[2] * zw, rh = z[3] * zh;
+                const isBetsActive = (key === 'bets' && previewBettingInfo && previewBettingInfo.active);
+                const isHolePaused = (key === 'hole' && previewBettingInfo && previewBettingInfo.active);
+                const col = isBetsActive ? '#00e676' : (zoneColors[key] || '#38bdf8');
+                ctx.strokeStyle = col;
+                ctx.lineWidth = isBetsActive ? 2.5 : 2;
+                if (isHolePaused) ctx.setLineDash([5, 4]);
+                ctx.strokeRect(rx, ry, rw, rh);
+                ctx.setLineDash([]);
+                ctx.fillStyle = col;
+                ctx.fillRect(rx + rw - 8, ry + rh - 8, 8, 8);
+                ctx.font = 'bold 11px monospace';
+                ctx.textAlign = 'left';
+                let lbl = zoneLabels[key] || key;
+                if (key === 'bets' && previewBettingInfo) {
+                    lbl = previewBettingInfo.active
+                        ? `BETS [ACTIVE · ${previewBettingInfo.barColor.toUpperCase()} ${Math.round(previewBettingInfo.barFrac * 100)}% — HOLE PAUSED]`
+                        : 'PLACE BETS BAR [idle]';
+                } else if (isHolePaused) {
+                    lbl = 'FAST HOLE [PAUSED: BETTING]';
+                }
+                ctx.fillText(lbl, rx + 4, Math.max(12, ry - 4));
+                if (key !== 'bets' && !isHolePaused) {
+                    drawLivePreviewDetections(ctx, key, z, zw, zh);
+                }
+            }
+        }
+    }
+
+    function drawLivePreviewDetections(ctx, zoneKey, normZone, zw, zh) {
+        const gameRect = getGameRectPx();
+        if (!gameRect) return;
+        const cfg = activeConfig();
+        const mod = activeModel();
+        const opts = { colorOnly: colorOnlyMode };
+        const maxDim = zoneKey === 'playerArc' ? 640 : (zoneKey === 'hole' ? 140 : (zoneKey === 'dealerFelt' ? 280 : 340));
+        const zp = extractZonePixels(gameRect, normZone, zoneCanvas, zoneCtx, maxDim);
+        let cards = [];
+        if (zoneKey === 'dealer') {
+            cards = ModelCore.detectInfiniteDealerZone(zp.rgba, zp.w, zp.h, zp.refGameW, zp.refGameH, mod, cfg, opts);
+        } else if (zoneKey === 'player') {
+            cards = ModelCore.detectInfinitePlayerZone(zp.rgba, zp.w, zp.h, zp.refGameW, zp.refGameH, mod, cfg, opts);
+        } else if (zoneKey === 'hole') {
+            const hObs = ModelCore.detectInfiniteHoleZone(zp.rgba, zp.w, zp.h, mod, cfg, opts);
+            if (hObs.present && hObs.card) cards = [hObs.card];
+        } else {
+            const isD = (zoneKey === 'dealerFelt');
+            const bg = classicTracker.getBg(zoneKey);
+            const { solid } = ModelCore.buildClassicFeltSolidMask(zp.rgba, zp.w, zp.h, bg, cfg);
+            cards = ModelCore.detectClassicFeltZone(zp.rgba, zp.w, zp.h, zp.refGameW, zp.refGameH, solid, mod, cfg,
+                Object.assign({ isDealerFelt: isD }, opts));
+        }
+
+        const rx = normZone[0] * zw, ry = normZone[1] * zh;
+        const scaleX = (normZone[2] * zw) / zp.w;
+        const scaleY = (normZone[3] * zh) / zp.h;
+        const boxes = cards.map(c => ({
+            c,
+            x: rx + c.box.x * scaleX,
+            y: ry + c.box.y * scaleY,
+            w: c.box.w * scaleX,
+            h: c.box.h * scaleY
+        }));
+        for (const item of boxes) {
+            const isRed = (item.c.color === 'R');
+            ctx.strokeStyle = isRed ? '#ff4757' : '#e8ecf2';
+            ctx.lineWidth = 1.6;
+            ctx.strokeRect(item.x, item.y, item.w, item.h);
+        }
+        const placed = [];
+        ctx.font = 'bold 11px monospace';
+        for (const item of boxes) {
+            const isRed = (item.c.color === 'R');
+            const lbl = `${item.c.rank || '?'}${SUIT_GLYPHS[item.c.suit] || item.c.suit}`;
+            const tw = Math.max(26, Math.ceil(ctx.measureText(lbl).width) + 8);
+            const th = 16;
+            const clampX = (x) => Math.max(1, Math.min(zw - tw - 1, x));
+            const clampY = (y) => Math.max(1, Math.min(zh - th - 1, y));
+            const overlapsAny = (x, y) => placed.some(r =>
+                !(x + tw + 2 <= r.x || x >= r.x + r.w + 2 || y + th + 2 <= r.y || y >= r.y + r.h + 2)
+            );
+            const tries = [
+                { x: clampX(item.x), y: clampY(item.y - th - 2) },
+                { x: clampX(item.x), y: clampY(item.y - (th + 2) * 2) },
+                { x: clampX(item.x), y: clampY(item.y - (th + 2) * 3) },
+                { x: clampX(item.x), y: clampY(item.y + item.h + 2) },
+                { x: clampX(item.x + item.w + 3), y: clampY(item.y) },
+                { x: clampX(item.x - tw - 3), y: clampY(item.y) }
+            ];
+            let chosen = tries[0];
+            for (const t of tries) { if (!overlapsAny(t.x, t.y)) { chosen = t; break; } }
+            placed.push({ x: chosen.x, y: chosen.y, w: tw, h: th });
+            const bg = isRed ? 'rgba(255, 71, 87, 0.92)' : 'rgba(25, 29, 36, 0.92)';
+            const ax = Math.max(item.x + 2, Math.min(item.x + item.w - 2, chosen.x + Math.min(8, tw * 0.5)));
+            if (chosen.y + th < item.y - 3) {
+                ctx.strokeStyle = bg; ctx.lineWidth = 1.2;
+                ctx.beginPath(); ctx.moveTo(ax, chosen.y + th); ctx.lineTo(ax, item.y); ctx.stroke();
+            } else if (chosen.y > item.y + item.h + 3) {
+                ctx.strokeStyle = bg; ctx.lineWidth = 1.2;
+                ctx.beginPath(); ctx.moveTo(ax, chosen.y); ctx.lineTo(ax, item.y + item.h); ctx.stroke();
+            }
+            ctx.fillStyle = bg;
+            ctx.fillRect(chosen.x, chosen.y, tw, th);
+            ctx.fillStyle = '#ffffff';
+            ctx.fillText(lbl, chosen.x + 4, chosen.y + 12);
+        }
+    }
+
+    function bindCalibrationCanvasEvents() {
+        const canvas = document.getElementById('scannerCalibCanvas');
+        if (!canvas || canvas.dataset.bound === '1') return;
+        canvas.dataset.bound = '1';
+
+        const getNormPt = (e) => {
+            const rect = canvas.getBoundingClientRect();
+            return {
+                x: Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width))),
+                y: Math.max(0, Math.min(1, (e.clientY - rect.top) / Math.max(1, rect.height)))
+            };
+        };
+
+        canvas.addEventListener('mousedown', (e) => {
+            if (videoEl && (videoEl.paused || streamIsBlack)) {
+                kickPlaybackFromGesture();
+            }
+            const pt = getNormPt(e);
+            const cfg = activeConfig();
+            if (calibStep === 'crop') {
+                const [cx, cy, cw, ch] = cfg.gameCrop;
+                const corners = [
+                    { id: 'nw', x: cx, y: cy },
+                    { id: 'ne', x: cx + cw, y: cy },
+                    { id: 'sw', x: cx, y: cy + ch },
+                    { id: 'se', x: cx + cw, y: cy + ch }
+                ];
+                for (const c of corners) {
+                    if (Math.abs(pt.x - c.x) < 0.028 && Math.abs(pt.y - c.y) < 0.036) {
+                        calibDrag = { type: 'crop_corner', corner: c.id, orig: cfg.gameCrop.slice() };
+                        return;
+                    }
+                }
+                if ((cw < 0.97 || ch < 0.97) && pt.x >= cx && pt.x <= cx + cw && pt.y >= cy && pt.y <= cy + ch) {
+                    calibDrag = { type: 'crop_move', orig: cfg.gameCrop.slice(), sx: pt.x, sy: pt.y };
+                    return;
+                }
+                calibDrag = { type: 'crop_new', sx: pt.x, sy: pt.y };
+            } else {
+                const activeZones = cfg.zones;
+                for (const key of Object.keys(activeZones)) {
+                    if (key === 'hole' && !cfg.monitorHole) continue;
+                    if (key === 'bets' && cfg.pauseHoleOnBets === false) continue;
+                    const z = activeZones[key];
+                    if (Math.abs(pt.x - (z[0] + z[2])) < 0.025 && Math.abs(pt.y - (z[1] + z[3])) < 0.035) {
+                        calibDrag = { type: 'resize', key, orig: z.slice(), sx: pt.x, sy: pt.y };
+                        return;
+                    }
+                    if (pt.x >= z[0] && pt.x <= z[0] + z[2] && pt.y >= z[1] && pt.y <= z[1] + z[3]) {
+                        calibDrag = { type: 'move', key, orig: z.slice(), sx: pt.x, sy: pt.y };
+                        return;
+                    }
+                }
+            }
+        });
+
+        window.addEventListener('mousemove', (e) => {
+            if (!calibDrag || !calibOpen) return;
+            const pt = getNormPt(e);
+            const cfg = activeConfig();
+            if (calibDrag.type === 'crop_new') {
+                const x0 = Math.min(calibDrag.sx, pt.x), y0 = Math.min(calibDrag.sy, pt.y);
+                const w = Math.max(0.10, Math.abs(pt.x - calibDrag.sx));
+                const h = Math.max(0.10, Math.abs(pt.y - calibDrag.sy));
+                cfg.gameCrop = [x0, y0, Math.min(1 - x0, w), Math.min(1 - y0, h)];
+            } else if (calibDrag.type === 'crop_move') {
+                const c = calibDrag.orig;
+                cfg.gameCrop = [
+                    Math.max(0, Math.min(1 - c[2], c[0] + (pt.x - calibDrag.sx))),
+                    Math.max(0, Math.min(1 - c[3], c[1] + (pt.y - calibDrag.sy))),
+                    c[2], c[3]
+                ];
+            } else if (calibDrag.type === 'crop_corner') {
+                const [ox, oy, ow, oh] = calibDrag.orig;
+                let x0 = ox, y0 = oy, x1 = ox + ow, y1 = oy + oh;
+                if (calibDrag.corner.includes('w')) x0 = Math.min(x1 - 0.10, pt.x);
+                if (calibDrag.corner.includes('e')) x1 = Math.max(x0 + 0.10, pt.x);
+                if (calibDrag.corner.includes('n')) y0 = Math.min(y1 - 0.10, pt.y);
+                if (calibDrag.corner.includes('s')) y1 = Math.max(y0 + 0.10, pt.y);
+                cfg.gameCrop = [x0, y0, x1 - x0, y1 - y0];
+            } else if (calibDrag.type === 'move') {
+                const z = calibDrag.orig;
+                cfg.zones[calibDrag.key] = [
+                    Math.max(0, Math.min(1 - z[2], z[0] + (pt.x - calibDrag.sx))),
+                    Math.max(0, Math.min(1 - z[3], z[1] + (pt.y - calibDrag.sy))),
+                    z[2], z[3]
+                ];
+            } else if (calibDrag.type === 'resize') {
+                const z = calibDrag.orig;
+                cfg.zones[calibDrag.key] = [
+                    z[0], z[1],
+                    Math.max(0.04, Math.min(1 - z[0], z[2] + (pt.x - calibDrag.sx))),
+                    Math.max(0.05, Math.min(1 - z[1], z[3] + (pt.y - calibDrag.sy)))
+                ];
+            }
+            renderCalibrationPreview();
+        });
+
+        window.addEventListener('mouseup', () => {
+            if (calibDrag) {
+                calibDrag = null;
+                persistConfigToServer(presetMode);
+                infiniteTracker.reset();
+                classicTracker.reset(true);
+            }
+        });
+    }
+
+    function saveProfile(name) {
+        const clean = String(name || 'Custom').trim().slice(0, 32) || 'Custom';
+        activeProfileName = clean;
+        const cfg = activeConfig();
+        profiles[clean] = {
+            presetMode,
+            gameCrop: cfg.gameCrop.slice(),
+            zones: JSON.parse(JSON.stringify(cfg.zones))
+        };
+        try { localStorage.setItem(STORAGE_PROFILES_KEY, JSON.stringify(profiles)); } catch (_) {}
+        persistConfigToServer(presetMode);
+        notifyUi();
+    }
+
+    function loadProfile(name) {
+        const p = profiles[name];
+        if (!p) return false;
+        activeProfileName = name;
+        const cfg = activeConfig();
+        if (Array.isArray(p.gameCrop)) cfg.gameCrop = p.gameCrop.slice();
+        if (p.zones) Object.assign(cfg.zones, JSON.parse(JSON.stringify(p.zones)));
+        persistConfigToServer(presetMode);
+        infiniteTracker.reset();
+        classicTracker.reset(true);
+        notifyUi();
+        return true;
+    }
+
+    function resetZonesToDefault() {
+        const def = ModelCore.createDefaultConfig(presetMode);
+        activeConfig().zones = def.zones;
+        persistConfigToServer(presetMode);
+        infiniteTracker.reset();
+        classicTracker.reset(true);
+        notifyUi();
+    }
+
+    // -----------------------------------------------------------------------
+    // Public API for Dashboard (app.js)
+    // -----------------------------------------------------------------------
+    function init(cbs) {
+        callbacks = Object.assign(callbacks, cbs || {});
+        loadLocalUiSettings();
+        setupHotReloadChannel();
+        bindCalibrationCanvasEvents();
+
+        fetchServerModelAndConfig('infinite');
+        fetchServerModelAndConfig('classic');
+
+        const btnStepCrop = document.getElementById('btnCalibStepCrop');
+        const btnStepZones = document.getElementById('btnCalibStepZones');
+        const btnReselect = document.getElementById('btnCalibReselect');
+        const btnCalibLoad = document.getElementById('btnCalibLoadFile');
+        const inpFile = document.getElementById('inpScanVideoFile');
+        const btnFullWin = document.getElementById('btnCalibFullWindow');
+        const btnAutoFrame = document.getElementById('btnCalibAutoFrame');
+        const btnSnap169 = document.getElementById('btnCalibSnap169');
+        const btnResetZones = document.getElementById('btnCalibResetZones');
+        const btnEmptyFelt = document.getElementById('btnCalibEmptyFelt');
+        const btnSaveProf = document.getElementById('btnCalibSaveProfile');
+        const selProf = document.getElementById('calibProfileSelect');
+        const btnDone = document.getElementById('btnCalibDone');
+        const btnClose = document.getElementById('btnCalibClose');
+        const btnScanPlay = document.getElementById('btnScanPlayGesture');
+        const btnCalibPlay = document.getElementById('btnCalibPlayGesture');
+        const btnVidPP = document.getElementById('btnVideoPlayPause');
+        const rngVidSeek = document.getElementById('rngVideoSeek');
+        const selVidSpeed = document.getElementById('selVideoSpeed');
+
+        if (btnScanPlay) btnScanPlay.addEventListener('click', () => kickPlaybackFromGesture());
+        if (btnCalibPlay) btnCalibPlay.addEventListener('click', () => kickPlaybackFromGesture());
+
+        if (btnStepCrop) btnStepCrop.addEventListener('click', () => { calibStep = 'crop'; syncModalControls(); renderCalibrationPreview(); });
+        if (btnStepZones) btnStepZones.addEventListener('click', () => { calibStep = 'zones'; syncModalControls(); renderCalibrationPreview(); });
+        if (btnReselect) btnReselect.addEventListener('click', () => startCapture(false));
+        if (btnCalibLoad && inpFile) btnCalibLoad.addEventListener('click', () => inpFile.click());
+        if (inpFile) {
+            inpFile.addEventListener('change', () => {
+                const f = inpFile.files && inpFile.files[0];
+                if (f) startVideoFile(f, true);
+                inpFile.value = '';
+            });
+        }
+        if (btnFullWin) btnFullWin.addEventListener('click', () => {
+            activeConfig().gameCrop = [0, 0, 1, 1];
+            calibStep = 'zones';
+            persistConfigToServer(presetMode);
+            syncModalControls();
+            renderCalibrationPreview();
+        });
+        if (btnAutoFrame) btnAutoFrame.addEventListener('click', () => {
+            autoDetectIframeBounds();
+            calibStep = 'zones';
+            syncModalControls();
+            renderCalibrationPreview();
+        });
+        if (btnSnap169) btnSnap169.addEventListener('click', () => {
+            snapCropTo169();
+            syncModalControls();
+        });
+        if (btnResetZones) btnResetZones.addEventListener('click', () => {
+            resetZonesToDefault();
+            renderCalibrationPreview();
+        });
+        if (btnEmptyFelt) btnEmptyFelt.addEventListener('click', () => {
+            captureEmptyClassicFeltNow();
+            renderCalibrationPreview();
+        });
+        if (btnSaveProf) btnSaveProf.addEventListener('click', () => {
+            const inp = document.getElementById('calibProfileName');
+            saveProfile(inp && inp.value.trim() ? inp.value.trim() : activeProfileName);
+            syncModalControls();
+        });
+        if (selProf) selProf.addEventListener('change', () => {
+            if (selProf.value) { loadProfile(selProf.value); renderCalibrationPreview(); }
+        });
+        if (btnVidPP) btnVidPP.addEventListener('click', () => {
+            if (sourceType !== 'file' || !videoEl) return;
+            if (videoEl.paused || paused) { paused = false; videoEl.play().catch(() => {}); }
+            else videoEl.pause();
+            updateFileTransportUi();
+            notifyUi();
+        });
+        if (rngVidSeek) rngVidSeek.addEventListener('input', () => {
+            if (sourceType !== 'file' || !videoEl || !videoEl.duration) return;
+            videoEl.currentTime = (parseFloat(rngVidSeek.value) / 1000) * videoEl.duration;
+            resetTrackingBuffers(false);
+            updateFileTransportUi();
+            renderCalibrationPreview();
+        });
+        if (selVidSpeed) selVidSpeed.addEventListener('change', () => {
+            if (videoEl && sourceType === 'file') videoEl.playbackRate = parseFloat(selVidSpeed.value) || 1.0;
+        });
+        if (btnDone) btnDone.addEventListener('click', closeCalibrationModal);
+        if (btnClose) btnClose.addEventListener('click', closeCalibrationModal);
+
+        notifyUi();
+    }
+
+    function setPreset(preset) {
+        const next = preset === 'classic' ? 'classic' : 'infinite';
+        if (next !== presetMode) {
+            presetMode = next;
+            resetTrackingBuffers(true);
+            syncModalControls();
+            if (calibOpen) renderCalibrationPreview();
+            notifyUi();
+        }
+    }
+
+    function setSyncMode(mode) {
+        const next = ['confirm', 'paired', 'auto'].includes(mode) ? mode : 'confirm';
+        if (next !== syncMode) {
+            if (syncMode === 'paired' && next !== 'paired') flushPairedQueueToShoe();
+            syncMode = next;
+            selectedQueueId = null;
+            saveLocalUiSettings();
+            notifyUi();
+        }
+    }
+
+    function setColorOnlyMode(flag) {
+        colorOnlyMode = !!flag;
+        saveLocalUiSettings();
+        notifyUi();
+    }
+
+    function setMonitorHole(flag) {
+        configs.infinite.monitorHole = !!flag;
+        if (!flag) infiniteTracker.reset();
+        persistConfigToServer('infinite');
+        notifyUi();
+    }
+
+    function setLogCorrections(flag) {
+        logCorrections = !!flag;
+        saveLocalUiSettings();
+        notifyUi();
+    }
+
+    function selectQueueItem(id) {
+        selectedQueueId = id;
+        notifyUi();
+    }
+
+    function reloadModels() {
+        return Promise.all([
+            fetchServerModelAndConfig('infinite'),
+            fetchServerModelAndConfig('classic')
+        ]);
+    }
+
+    function onRoundBoundary() {
+        if (syncMode === 'paired') flushPairedQueueToShoe();
+    }
+
+    function onShoeReset() {
+        resetTrackingBuffers(false);
+        recentDetections = [];
+        notifyUi();
+    }
+
+    function getState() {
+        const cfg = activeConfig();
+        return {
+            streaming: hasSource(),
+            sourceType,
+            fileName,
+            streamIsBlack,
+            paused,
+            running: isRunning(),
+            presetMode,
+            syncMode,
+            colorOnlyMode,
+            monitorHole: !!configs.infinite.monitorHole,
+            pauseHoleOnBets: configs.infinite.pauseHoleOnBets !== false,
+            bettingPhaseActive,
+            bettingPhaseColor,
+            logCorrections,
+            activeProfileName,
+            modelInfo: Object.assign({}, modelMeta[presetMode]),
+            confirmQueue: confirmQueue.slice(),
+            pairedQueue: pairedQueue.slice(),
+            recentDetections: recentDetections.slice(),
+            selectedQueueId,
+            gameCrop: cfg.gameCrop.slice()
+        };
+    }
+
+    return {
+        VisionCore: ModelCore,
+        ModelCore,
+        SUIT_GLYPHS,
+        RANKS,
+        SUITS,
+        init,
+        startCapture,
+        startVideoFile,
+        stopCapture,
+        togglePause,
+        openCalibrationModal,
+        closeCalibrationModal,
+        snapCropTo169,
+        setPreset,
+        setSyncMode,
+        setColorOnlyMode,
+        setMonitorHole,
+        setLogCorrections,
+        selectQueueItem,
+        confirmQueueItem,
+        confirmNextInQueue,
+        confirmAllQueue,
+        updateQueueItem,
+        cycleQueueItemSuit,
+        dismissDetection,
+        clearConfirmQueue,
+        consumeSuitForManualCard,
+        registerUnpairedManualAction,
+        captureEmptyClassicFeltNow,
+        reloadModels,
+        onRoundBoundary,
+        onShoeReset,
+        getState
+    };
+});

@@ -1,0 +1,575 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Scanner Trainer Studio — Blackjack CD Engine</title>
+    <link rel="stylesheet" href="style.css?v=28">
+    <link rel="stylesheet" href="trainer.css?v=35">
+</head>
+<body>
+    <div class="trainer-app">
+        <!-- Top Header & Isolated Model Switcher -->
+        <header class="header">
+            <div class="header-left">
+                <h1>Scanner Trainer Studio</h1>
+                <div class="trainer-model-switch" id="modelSwitcher" title="Each table mode trains and saves a 100% separate persistent model on disk">
+                    <button type="button" class="model-sw-btn active" data-model="infinite">Infinite Blackjack Model</button>
+                    <button type="button" class="model-sw-btn" data-model="classic">Classic 7-Seat Model</button>
+                </div>
+            </div>
+            <div class="header-right">
+                <button type="button" class="act-btn" id="btnExportBundle" title="Export full dataset + config + trained model JSON backup">Export Backup</button>
+                <button type="button" class="act-btn" id="btnImportBundle" title="Import a saved backup JSON bundle">Import Backup</button>
+                <input type="file" id="inpImportBundle" accept=".json,application/json" style="display:none;">
+                <a href="index.html" class="nav-btn">← Back to Dashboard</a>
+            </div>
+        </header>
+
+        <!-- Persistent Model Status Strip -->
+        <section class="trainer-status-strip">
+            <div class="ts-badges">
+                <span class="ts-pill" id="stActiveModel">Model: INFINITE</span>
+                <span class="ts-pill" id="stSampleCounts">Samples: 0 pos · 0 neg</span>
+                <span class="ts-pill" id="stCoverage">Coverage: 0/13 Ranks · 0/4 Suits</span>
+                <span class="ts-pill warn" id="stModelAcc">Untrained (Canonical Fallback)</span>
+            </div>
+            <div class="ts-badges">
+                <span class="ts-pill ok" id="stDiskSync">Saved on Disk ✓</span>
+            </div>
+        </section>
+
+        <!-- Live Dashboard Feedback Inbox Banner -->
+        <section class="inbox-banner" id="inboxBanner" style="display:none;">
+            <span id="inboxText"><strong>Live Dashboard Corrections:</strong> 0 items waiting in inbox.</span>
+            <div class="quick-actions">
+                <button type="button" class="act-btn act-primary" id="btnImportInbox">Import All into Dataset</button>
+                <button type="button" class="act-btn act-danger" id="btnClearInbox">Discard Inbox</button>
+            </div>
+        </section>
+
+        <!-- Live Stream Monitor (visible across all tabs so Chromium/Wayland never suspends video decoding) -->
+        <section class="live-monitor-bar" id="trLiveMonitorBar" style="display:none;">
+            <video id="trLiveVideo" class="live-monitor-video" controls muted playsinline autoplay></video>
+            <div class="live-monitor-info">
+                <div class="live-monitor-hdr">
+                    <strong>Live Source Monitor</strong>
+                    <span class="ts-pill" id="trStreamDiag">Waiting for frames…</span>
+                </div>
+                <p class="live-monitor-hint" id="trPlayGestureHint">
+                    If your browser (e.g. Brave Flatpak) paused autoplay after picking a window, click <strong>▶ Play / Pause Stream</strong> or click Play directly on the video preview on the left.
+                </p>
+                <div class="tr-toolbar" style="margin:0;">
+                    <button type="button" class="act-btn act-played" id="btnTrPlayGesture">▶ Play / Resume Stream</button>
+                    <button type="button" class="act-btn" id="btnTrPauseGesture">⏸ Pause / Play Toggle</button>
+                </div>
+            </div>
+        </section>
+
+        <!-- 4 Studio Tabs -->
+        <nav class="trainer-tabs">
+            <button type="button" class="tr-tab-btn active" data-tab="capture">1. Capture &amp; Calibrate</button>
+            <button type="button" class="tr-tab-btn" data-tab="label">2. Freeze-Frame &amp; Label</button>
+            <button type="button" class="tr-tab-btn" data-tab="dataset">3. Dataset &amp; Coverage</button>
+            <button type="button" class="tr-tab-btn" data-tab="train">4. Train &amp; Dedup Benchmark</button>
+        </nav>
+
+        <!-- =============================================================== -->
+        <!-- TAB 1: CAPTURE & CALIBRATE                                      -->
+        <!-- =============================================================== -->
+        <div class="tr-pane active" id="pane-capture">
+            <div class="tr-split-layout">
+                <section class="panel">
+                    <div class="tr-toolbar">
+                        <button type="button" class="act-btn act-primary" id="btnTrCapture">Select Live Tab / Window</button>
+                        <button type="button" class="act-btn" id="btnTrLoadMedia" title="Optional fallback: load local video or screenshot">Load Video / Image</button>
+                        <input type="file" id="inpTrMedia" accept="video/*,image/*" style="display:none;">
+                        <button type="button" class="act-btn act-danger" id="btnTrStopCapture" disabled>Stop Source</button>
+
+                        <div class="seg-group">
+                            <button type="button" class="seg-btn active" id="btnTrStepCrop">Step 1: Crop</button>
+                            <button type="button" class="seg-btn" id="btnTrStepZones">Step 2: Zones</button>
+                        </div>
+                        <button type="button" class="act-btn" id="btnTrAutoCrop">Auto-Detect 16:9</button>
+                        <button type="button" class="act-btn" id="btnTrSnap169">Snap 16:9</button>
+                        <button type="button" class="act-btn" id="btnTrFullCrop">Full Frame</button>
+                        <button type="button" class="act-btn" id="btnTrResetZones">Reset Zones</button>
+                        <button type="button" class="act-btn" id="btnTrEmptyFelt" style="display:none;">Capture Empty Felt</button>
+                    </div>
+
+                    <div class="calib-black-warn" id="trBlackWarn" style="display:none;">
+                        <strong>Black / Empty Capture Detected:</strong> Pick a <strong>Browser Tab</strong> in "Select Live Tab / Window", or check Wayland/PipeWire flags if capturing a separate OS window.
+                    </div>
+
+                    <div class="tr-toolbar">
+                        <span class="seat-bar-label">Overlay View:</span>
+                        <div class="seg-group" id="debugViewGroup">
+                            <button type="button" class="seg-btn active" data-dbg="normal">Live Boxes + Predictions</button>
+                            <button type="button" class="seg-btn" data-dbg="white">White Card Mask</button>
+                            <button type="button" class="seg-btn" data-dbg="ink">Red / Black Ink Mask</button>
+                        </div>
+                        <button type="button" class="act-btn act-primary" id="btnJumpFreeze" style="margin-left:auto;">Freeze &amp; Label Now (Space) →</button>
+                    </div>
+
+                    <div class="tr-canvas-box">
+                        <canvas id="trCalibCanvas" width="880" height="495"></canvas>
+                    </div>
+                </section>
+
+                <section class="panel">
+                    <h2>Color, Geometry &amp; Seat Calibration</h2>
+                    <p class="docs-lead" style="font-size:0.80rem;">
+                        Saved persistently to <code>data/scanner/<span id="lblCfgModel">infinite</span>/config.json</code>. Tune so card paper is crisp white and red/black glyphs separate cleanly.
+                    </p>
+                    <div class="tr-slider-grid">
+                        <label class="tr-slider-item">
+                            <span class="tr-slider-hdr"><span>Paper Lum Min</span><b id="valPaperLum">178</b></span>
+                            <input type="range" id="sldPaperLum" min="130" max="230" step="2" value="178">
+                        </label>
+                        <label class="tr-slider-item">
+                            <span class="tr-slider-hdr"><span>Paper Sat Max</span><b id="valPaperSat">44</b></span>
+                            <input type="range" id="sldPaperSat" min="18" max="75" step="1" value="44">
+                        </label>
+                        <label class="tr-slider-item">
+                            <span class="tr-slider-hdr"><span>Redness Cutoff</span><b id="valRedness">30</b></span>
+                            <input type="range" id="sldRedness" min="14" max="60" step="1" value="30">
+                        </label>
+                        <label class="tr-slider-item">
+                            <span class="tr-slider-hdr"><span>Black Contrast Off</span><b id="valBlackOff">44</b></span>
+                            <input type="range" id="sldBlackOff" min="24" max="85" step="2" value="44">
+                        </label>
+                        <label class="tr-slider-item">
+                            <span class="tr-slider-hdr"><span>Red Ink Ratio Min</span><b id="valRedRatio">0.38</b></span>
+                            <input type="range" id="sldRedRatio" min="0.25" max="0.60" step="0.01" value="0.38">
+                        </label>
+                        <label class="tr-slider-item">
+                            <span class="tr-slider-hdr"><span>Suit Conf Min</span><b id="valSuitConf">0.65</b></span>
+                            <input type="range" id="sldSuitConf" min="0.40" max="0.92" step="0.02" value="0.65">
+                        </label>
+                        <label class="tr-slider-item">
+                            <span class="tr-slider-hdr"><span>Rank Conf Min</span><b id="valRankConf">0.50</b></span>
+                            <input type="range" id="sldRankConf" min="0.30" max="0.90" step="0.02" value="0.50">
+                        </label>
+                        <label class="tr-slider-item">
+                            <span class="tr-slider-hdr"><span>Card Validator Min</span><b id="valCardConf">0.50</b></span>
+                            <input type="range" id="sldCardConf" min="0.25" max="0.85" step="0.02" value="0.50">
+                        </label>
+                    </div>
+
+                    <div id="classicSeatsAngleBox" style="display:none; margin-top:12px;">
+                        <h3>7-Seat Nominal Card Tilt Angles (S7 → S1)</h3>
+                        <div class="tr-slider-grid" id="classicSeatAnglesGrid"></div>
+                    </div>
+
+                    <div id="infiniteHoleOptBox" style="margin-top:12px;">
+                        <label class="scan-chk">
+                            <input type="checkbox" id="chkTrMonitorHole" checked>
+                            <span>Enable Fast Center Hole Zone (Infinite Blackjack)</span>
+                        </label>
+                        <label class="scan-chk" style="margin-top:6px;">
+                            <input type="checkbox" id="chkTrPauseHoleOnBets" checked>
+                            <span>Pause Hole on <strong>PLACE YOUR BETS</strong> bar (stops dealer discard re-scans)</span>
+                        </label>
+                    </div>
+
+                    <div class="tr-toolbar" style="margin-top:14px;">
+                        <button type="button" class="act-btn act-primary" id="btnSaveConfigDisk">Save Calibration to Disk</button>
+                        <button type="button" class="act-btn" id="btnResetColorDefaults">Reset Thresholds</button>
+                    </div>
+                </section>
+            </div>
+        </div>
+
+        <!-- =============================================================== -->
+        <!-- TAB 2: FREEZE-FRAME & FAST LABELING                             -->
+        <!-- =============================================================== -->
+        <div class="tr-pane" id="pane-label">
+            <div class="tr-split-layout">
+                <section class="panel">
+                    <div class="tr-toolbar">
+                        <button type="button" class="act-btn act-primary" id="btnFreezeToggle">Freeze Frame (Space)</button>
+                        <button type="button" class="act-btn" id="btnRecordBurst" title="Record an 8-second frame burst from live stream to step through deals &amp; test deduplication">Record 8s Burst Clip</button>
+                        <button type="button" class="act-btn" id="btnRedetectFrame" title="Re-run candidate detection on current frozen frame">Re-Detect Boxes</button>
+                        <button type="button" class="act-btn act-played" id="btnAcceptHighConf" title="Save all auto-detected boxes on this frame with ≥85% Rank &amp; Suit confidence">Accept All ≥85% Conf</button>
+                        <label class="pen-select" style="margin-left:auto; display:inline-flex; align-items:center; gap:6px;">
+                            <span>Draw Zone:</span>
+                            <select id="selManualZone" class="pen-select" style="border:none; padding:0;">
+                                <option value="auto">Auto</option>
+                                <option value="dealer">Dealer</option>
+                                <option value="player">Player / Seat</option>
+                                <option value="hole">Center Hole</option>
+                            </select>
+                        </label>
+                    </div>
+
+                    <!-- Burst Clip Scrubber (shown when a burst clip is recorded or loaded) -->
+                    <div class="burst-scrubber" id="burstScrubber" style="display:none;">
+                        <button type="button" class="act-btn" id="btnBurstPrev">◀</button>
+                        <input type="range" id="rngBurstFrame" min="0" max="0" value="0">
+                        <button type="button" class="act-btn" id="btnBurstNext">▶</button>
+                        <span id="lblBurstFrame">Frame 1 / 1</span>
+                        <button type="button" class="act-btn act-primary" id="btnSaveBurstToClips" title="Save this burst clip to disk for Tab 4 Replay &amp; Duplicate Benchmarking">Save Clip for Benchmark</button>
+                    </div>
+
+                    <div class="calib-hint" id="lblFreezeHint">
+                        Press <strong>Space</strong> to freeze a live frame. Click any detected box (or drag to draw a missed card box), press Rank (<code>A,2-9,0/T,J,Q,K</code>) + Suit (<code>S,C,H,D</code>) or <code>N</code> (Not a Card), then press <strong>Enter</strong> to save to disk!
+                    </div>
+
+                    <div class="tr-canvas-box" style="margin-top:8px;">
+                        <canvas id="trLabelCanvas" width="880" height="495"></canvas>
+                    </div>
+
+                    <div class="cand-list" id="candidateStrip"></div>
+                </section>
+
+                <section class="panel">
+                    <h2>Selected Candidate &amp; Crop Inspector</h2>
+                    <div class="inspector-crops">
+                        <div class="crop-card">
+                            <div class="crop-card-title">Card Patch (<span style="color:#38bdf8;">Rank</span> / <span style="color:#ffa502;">Suit</span>)</div>
+                            <canvas id="cvInspCard" width="112" height="140" style="cursor:crosshair;" title="Drag on Card Patch to reposition the active sub-box (Left-drag = active mode, Right-drag or Shift+drag = Suit)"></canvas>
+                        </div>
+                        <div class="crop-card">
+                            <div class="crop-card-title">Rank Input (20×24)</div>
+                            <canvas id="cvInspRank" width="100" height="120"></canvas>
+                        </div>
+                        <div class="crop-card">
+                            <div class="crop-card-title">Suit Input (16×16)</div>
+                            <canvas id="cvInspSuit" width="96" height="96"></canvas>
+                        </div>
+                    </div>
+
+                    <div class="kelly-row" style="margin-bottom:8px;">
+                        <span class="kelly-label">Model Prediction:</span>
+                        <span class="kelly-val" id="lblCurrentPred">—</span>
+                    </div>
+
+                    <h3>1. Rank Label (<code>1/A</code>, <code>2–9</code>, <code>0/T</code>, <code>J</code>, <code>Q</code>, <code>K</code>)</h3>
+                    <div class="lbl-rank-grid" id="lblRankGrid">
+                        <button type="button" class="lbl-btn" data-rank="A">A</button>
+                        <button type="button" class="lbl-btn" data-rank="2">2</button>
+                        <button type="button" class="lbl-btn" data-rank="3">3</button>
+                        <button type="button" class="lbl-btn" data-rank="4">4</button>
+                        <button type="button" class="lbl-btn" data-rank="5">5</button>
+                        <button type="button" class="lbl-btn" data-rank="6">6</button>
+                        <button type="button" class="lbl-btn" data-rank="7">7</button>
+                        <button type="button" class="lbl-btn" data-rank="8">8</button>
+                        <button type="button" class="lbl-btn" data-rank="9">9</button>
+                        <button type="button" class="lbl-btn" data-rank="10">10</button>
+                        <button type="button" class="lbl-btn" data-rank="J">J</button>
+                        <button type="button" class="lbl-btn" data-rank="Q">Q</button>
+                        <button type="button" class="lbl-btn" data-rank="K">K</button>
+                    </div>
+
+                    <h3>2. Suit Label (<code>S</code> ♠ · <code>C</code> ♣ · <code>H</code> ♥ · <code>D</code> ♦)</h3>
+                    <div class="lbl-suit-grid" id="lblSuitGrid">
+                        <button type="button" class="lbl-btn" data-suit="S">♠ S</button>
+                        <button type="button" class="lbl-btn" data-suit="C">♣ C</button>
+                        <button type="button" class="lbl-btn suit-r" data-suit="H">♥ H</button>
+                        <button type="button" class="lbl-btn suit-r" data-suit="D">♦ D</button>
+                    </div>
+
+                    <div class="tr-toolbar">
+                        <button type="button" class="lbl-btn neg-btn" id="btnToggleNegative" style="flex:1;" title="Mark false positive (WIN badge, score oval, dealer finger, felt text, card back) as NOT A CARD">NOT A CARD / False Positive (N)</button>
+                    </div>
+
+                    <div class="tr-toolbar" style="margin-top:10px;">
+                        <button type="button" class="act-btn act-primary" id="btnSaveSample" style="flex:2; padding:10px;">Save Sample to Disk (Enter)</button>
+                        <button type="button" class="act-btn act-danger" id="btnDeleteCand">Remove Box</button>
+                    </div>
+
+                    <details id="detSubBoxTune" style="margin-top:12px; font-size:0.78rem; color:var(--muted);">
+                        <summary style="cursor:pointer; color:var(--accent);">Fine-tune Rank / Suit Sub-Boxes (Drag on Card Patch or use Sliders)</summary>
+                        <div class="tr-toolbar" style="margin-top:8px;">
+                            <span style="font-size:0.75rem;">Drag on Card Patch draws:</span>
+                            <div class="seg-group" id="inspDrawModeGroup">
+                                <button type="button" class="seg-btn active" data-draw="rank" style="color:#38bdf8;">Blue Rank Box</button>
+                                <button type="button" class="seg-btn" data-draw="suit" style="color:#ffa502;">Orange Suit Box</button>
+                            </div>
+                            <button type="button" class="act-btn" id="btnFlipRank180" title="Rotate Rank 20x24 by 180° (auto-enabled for bottom-right upside-down ranks)">Flip Rank 180°</button>
+                            <button type="button" class="act-btn" id="btnFlipSuit180" title="Rotate Suit 16x16 by 180° (auto-enabled for bottom-half inverted pips)">Flip Suit 180°</button>
+                        </div>
+                        <div class="tr-slider-grid" style="margin-top:8px;">
+                            <label class="tr-slider-item">
+                                <span class="tr-slider-hdr"><span style="color:#38bdf8;">Rank X</span><b id="valAncRankX">auto</b></span>
+                                <input type="range" id="sldAncRankX" min="0.00" max="0.85" step="0.02" value="0.04">
+                            </label>
+                            <label class="tr-slider-item">
+                                <span class="tr-slider-hdr"><span style="color:#38bdf8;">Rank Y</span><b id="valAncRankY">auto</b></span>
+                                <input type="range" id="sldAncRankY" min="0.00" max="0.85" step="0.02" value="0.04">
+                            </label>
+                            <label class="tr-slider-item">
+                                <span class="tr-slider-hdr"><span style="color:#38bdf8;">Rank Width</span><b id="valAncRankW">auto</b></span>
+                                <input type="range" id="sldAncRankW" min="0.10" max="0.98" step="0.02" value="0.46">
+                            </label>
+                            <label class="tr-slider-item">
+                                <span class="tr-slider-hdr"><span style="color:#38bdf8;">Rank Height</span><b id="valAncRankH">auto</b></span>
+                                <input type="range" id="sldAncRankH" min="0.10" max="0.75" step="0.02" value="0.40">
+                            </label>
+                            <label class="tr-slider-item">
+                                <span class="tr-slider-hdr"><span style="color:#ffa502;">Suit X</span><b id="valAncSuitX">auto</b></span>
+                                <input type="range" id="sldAncSuitX" min="0.00" max="0.85" step="0.02" value="0.52">
+                            </label>
+                            <label class="tr-slider-item">
+                                <span class="tr-slider-hdr"><span style="color:#ffa502;">Suit Y</span><b id="valAncSuitY">auto</b></span>
+                                <input type="range" id="sldAncSuitY" min="0.00" max="0.85" step="0.02" value="0.04">
+                            </label>
+                            <label class="tr-slider-item">
+                                <span class="tr-slider-hdr"><span style="color:#ffa502;">Suit Width</span><b id="valAncSuitW">auto</b></span>
+                                <input type="range" id="sldAncSuitW" min="0.10" max="0.98" step="0.02" value="0.42">
+                            </label>
+                            <label class="tr-slider-item">
+                                <span class="tr-slider-hdr"><span style="color:#ffa502;">Suit Height</span><b id="valAncSuitH">auto</b></span>
+                                <input type="range" id="sldAncSuitH" min="0.10" max="0.75" step="0.02" value="0.38">
+                            </label>
+                        </div>
+                        <div class="tr-toolbar" style="margin-top:8px;">
+                            <button type="button" class="act-btn" id="btnResetCardSubBox">Reset This Card</button>
+                            <button type="button" class="act-btn" id="btnSaveZoneAnchor">Lock for Whole Zone</button>
+                            <button type="button" class="act-btn" id="btnClearZoneAnchor">Clear Zone Lock (Auto)</button>
+                        </div>
+                    </details>
+                </section>
+            </div>
+        </div>
+
+        <!-- =============================================================== -->
+        <!-- TAB 3: DATASET & COVERAGE MATRIX                                -->
+        <!-- =============================================================== -->
+        <div class="tr-pane" id="pane-dataset">
+            <section class="panel" style="margin-bottom:12px;">
+                <div class="panel-hdr-row">
+                    <h2>52-Card Rank × Suit Coverage Matrix</h2>
+                    <span class="suit-meta" id="lblDatasetGaps">0 samples collected</span>
+                </div>
+                <div style="overflow-x:auto;">
+                    <table class="cov-table" id="tblCoverage"></table>
+                </div>
+            </section>
+
+            <section class="panel">
+                <div class="tr-toolbar">
+                    <h2 style="margin:0; margin-right:12px;">Persisted Sample Gallery</h2>
+                    <select id="fltGalleryMode" class="pen-select">
+                        <option value="all">All Samples</option>
+                        <option value="errors">Validation Errors Only</option>
+                        <option value="neg">NOT A CARD (Negatives)</option>
+                        <option value="pos">Positive Cards Only</option>
+                    </select>
+                    <select id="fltGalleryRank" class="pen-select">
+                        <option value="">All Ranks</option>
+                    </select>
+                    <select id="fltGallerySuit" class="pen-select">
+                        <option value="">All Suits</option>
+                        <option value="S">♠ Spades</option>
+                        <option value="C">♣ Clubs</option>
+                        <option value="H">♥ Hearts</option>
+                        <option value="D">♦ Diamonds</option>
+                    </select>
+                    <button type="button" class="act-btn" id="btnDedupDataset" title="Remove exact duplicate samples saved from the same frozen card">Remove Duplicates</button>
+                    <button type="button" class="act-btn act-primary" id="btnGoTrainFromDataset" style="margin-left:auto;">Go to Train Model →</button>
+                </div>
+
+                <div id="sampleEditorPanel" class="sample-editor-panel" style="display:none;">
+                    <div class="panel-hdr-row" style="margin-bottom:8px;">
+                        <h3 style="margin:0; color:var(--accent);">Inspect &amp; Fix Sample <span id="lblEditSampleMeta" style="color:var(--text); font-weight:600;"></span></h3>
+                        <button type="button" class="act-btn" id="btnCloseSampleEditor">Close ✕</button>
+                    </div>
+                    <div class="sample-editor-grid">
+                        <div class="inspector-crops" style="margin-bottom:0;">
+                            <div class="crop-card">
+                                <div class="crop-card-title">Saved Patch (<span style="color:#38bdf8;">Rank</span> / <span style="color:#ffa502;">Suit</span>)</div>
+                                <canvas id="cvEditPatch" width="112" height="140" style="cursor:crosshair;" title="Drag on Patch to re-crop Rank or Suit sub-box (Right-drag or Shift+drag = Suit)"></canvas>
+                            </div>
+                            <div class="crop-card">
+                                <div class="crop-card-title">Rank Input (20×24)</div>
+                                <canvas id="cvEditRank" width="100" height="120"></canvas>
+                            </div>
+                            <div class="crop-card">
+                                <div class="crop-card-title">Suit Input (16×16)</div>
+                                <canvas id="cvEditSuit" width="96" height="96"></canvas>
+                            </div>
+                        </div>
+                        <div>
+                            <div class="kelly-row" style="margin-bottom:8px;">
+                                <span class="kelly-label">Model Prediction:</span>
+                                <span class="kelly-val" id="lblEditSamplePred">—</span>
+                            </div>
+                            <div class="tr-toolbar" style="margin-bottom:8px;">
+                                <span style="font-size:0.76rem; color:var(--muted);">Drag on Patch draws:</span>
+                                <div class="seg-group" id="editDrawModeGroup">
+                                    <button type="button" class="seg-btn active" data-draw="rank" style="color:#38bdf8;">Blue Rank Box</button>
+                                    <button type="button" class="seg-btn" data-draw="suit" style="color:#ffa502;">Orange Suit Box</button>
+                                </div>
+                                <button type="button" class="act-btn" id="btnEditFlipRank180">Flip Rank 180°</button>
+                                <button type="button" class="act-btn" id="btnEditFlipSuit180">Flip Suit 180°</button>
+                                <button type="button" class="act-btn" id="btnEditAutoExtract" title="Re-run smart auto-extraction on this saved patch PNG">Auto Re-Extract</button>
+                            </div>
+                            <div class="tr-toolbar" style="margin-bottom:10px;">
+                                <label style="display:flex; align-items:center; gap:5px; font-size:0.8rem;">
+                                    <span>Rank:</span>
+                                    <select id="selEditRank" class="pen-select"></select>
+                                </label>
+                                <label style="display:flex; align-items:center; gap:5px; font-size:0.8rem;">
+                                    <span>Suit:</span>
+                                    <select id="selEditSuit" class="pen-select">
+                                        <option value="">-</option>
+                                        <option value="S">♠ Spades</option>
+                                        <option value="C">♣ Clubs</option>
+                                        <option value="H">♥ Hearts</option>
+                                        <option value="D">♦ Diamonds</option>
+                                    </select>
+                                </label>
+                                <label style="display:flex; align-items:center; gap:5px; font-size:0.8rem; cursor:pointer;">
+                                    <input type="checkbox" id="chkEditNegative">
+                                    <span>NOT A CARD</span>
+                                </label>
+                            </div>
+                            <div class="tr-toolbar">
+                                <button type="button" class="act-btn act-primary" id="btnSaveSampleEdit">Save Changes to Disk</button>
+                                <button type="button" class="act-btn act-danger" id="btnDeleteSampleEdit">Delete Sample</button>
+                                <button type="button" class="act-btn needs-retrain" id="btnEditGoRetrain" style="display:none; margin-left:auto;">Retrain Model Now →</button>
+                            </div>
+                            <div id="lblEditFixStatus" style="margin-top:8px; font-size:0.78rem; color:var(--green); font-weight:600; display:none;"></div>
+                        </div>
+                    </div>
+                </div>
+
+                <div id="retrainNoticeTab3" class="retrain-banner" style="display:none;">
+                    <span><strong>Dataset updated:</strong> your fixes are saved on disk — retrain the model to update validation accuracy.</span>
+                    <button type="button" class="act-btn needs-retrain" id="btnBannerGoRetrain">Go to Train &amp; Retrain →</button>
+                </div>
+
+                <div class="suit-meta" style="margin-bottom:6px;">Click any sample thumbnail below to inspect its 20×24 Rank &amp; 16×16 Suit crops, re-crop sub-boxes, or fix its label.</div>
+                <div class="sample-gallery" id="sampleGallery"></div>
+            </section>
+        </div>
+
+        <!-- =============================================================== -->
+        <!-- TAB 4: TRAIN & DEDUPLICATION REPLAY BENCHMARK                   -->
+        <!-- =============================================================== -->
+        <div class="tr-pane" id="pane-train">
+            <div class="tr-split-layout">
+                <section class="panel">
+                    <h2>1. Train Neural + Multi-Prototype Model</h2>
+                    <p class="docs-lead" style="font-size:0.80rem;">
+                        Trains the 3-head ensemble (<strong>Card Validator</strong>, <strong>4-Suit Classifier</strong>, <strong>13-Rank Classifier</strong> + Multi-Prototype Bank) inside a background Web Worker with domain-specific shift/scale/rotation/contrast augmentation.
+                    </p>
+                    <div id="retrainNoticeTab4" class="retrain-banner" style="display:none;">
+                        <span><strong>Dataset changed since last training:</strong> click <strong>Train Model Now</strong> below to apply your sample fixes, then <strong>Save &amp; Publish to Dashboard</strong>.</span>
+                    </div>
+                    <div class="tr-toolbar">
+                        <label class="kelly-field" style="flex-direction:row; align-items:center; gap:6px;">
+                            <span>Preset:</span>
+                            <select id="selTrainPreset" class="pen-select">
+                                <option value="fast">Fast (~2s · 28 epochs)</option>
+                                <option value="balanced" selected>Balanced (~4s · 45 epochs)</option>
+                                <option value="thorough">Thorough (~9s · 70 epochs)</option>
+                            </select>
+                        </label>
+                        <button type="button" class="act-btn act-primary" id="btnRunTraining">Train Model Now</button>
+                        <button type="button" class="act-btn act-played" id="btnPublishModel" disabled>Save &amp; Publish to Dashboard</button>
+                    </div>
+
+                    <div class="train-progress-bar">
+                        <div class="train-progress-fill" id="trainProgFill"></div>
+                    </div>
+                    <div class="suit-meta" id="lblTrainStatus" style="margin-bottom:8px;">Ready to train.</div>
+
+                    <div class="metric-cards-3">
+                        <div class="stat-box">
+                            <div class="stat-label">Rank Val Accuracy</div>
+                            <div class="stat-value" id="metRankAcc">—</div>
+                        </div>
+                        <div class="stat-box">
+                            <div class="stat-label">4-Suit Val Accuracy</div>
+                            <div class="stat-value" id="metSuitAcc">—</div>
+                        </div>
+                        <div class="stat-box">
+                            <div class="stat-label">Card vs Non-Card</div>
+                            <div class="stat-value" id="metValidAcc">—</div>
+                        </div>
+                    </div>
+
+                    <h3>Training Loss Curves (Rank / Suit / Validator)</h3>
+                    <canvas id="cvLossChart" width="560" height="150" style="width:100%; background:#0c0f15; border:1px solid var(--panel-border); border-radius:6px;"></canvas>
+
+                    <h3>13-Rank Confusion Matrix (Rows = True, Cols = Predicted)</h3>
+                    <div style="overflow-x:auto;">
+                        <table class="conf-matrix" id="tblRankConf"></table>
+                    </div>
+
+                    <h3>4-Suit Confusion Matrix</h3>
+                    <div style="overflow-x:auto; max-width:340px;">
+                        <table class="conf-matrix" id="tblSuitConf"></table>
+                    </div>
+                </section>
+
+                <section class="panel">
+                    <h2>2. Anti-Duplicate Tuner &amp; Clip Replay Benchmark</h2>
+                    <p class="docs-lead" style="font-size:0.80rem;">
+                        Replays recorded Burst Clips through the exact live temporal state machine to measure <strong>Duplicate Count</strong>, <strong>Recall</strong>, <strong>Rank/Suit Accuracy</strong>, and <strong>ms/frame</strong> speed.
+                    </p>
+
+                    <div class="tr-slider-grid">
+                        <label class="tr-slider-item">
+                            <span class="tr-slider-hdr"><span>Confirm Frames</span><b id="valConfirmFrames">3</b></span>
+                            <input type="range" id="sldConfirmFrames" min="2" max="7" step="1" value="3">
+                        </label>
+                        <label class="tr-slider-item">
+                            <span class="tr-slider-hdr"><span>Same-Slot NCC Lock</span><b id="valSameNcc">0.60</b></span>
+                            <input type="range" id="sldSameNcc" min="0.35" max="0.85" step="0.02" value="0.60">
+                        </label>
+                        <label class="tr-slider-item">
+                            <span class="tr-slider-hdr"><span>Same-Card Cooldown (ms)</span><b id="valCooldownMs">900</b></span>
+                            <input type="range" id="sldCooldownMs" min="300" max="2500" step="100" value="900">
+                        </label>
+                        <label class="tr-slider-item">
+                            <span class="tr-slider-hdr"><span>Motion Mean Gate</span><b id="valMotionMean">3.5</b></span>
+                            <input type="range" id="sldMotionMean" min="1.5" max="7.0" step="0.2" value="3.5">
+                        </label>
+                        <label class="tr-slider-item">
+                            <span class="tr-slider-hdr"><span>Motion Block Gate</span><b id="valMotionBlock">12.0</b></span>
+                            <input type="range" id="sldMotionBlock" min="6.0" max="24.0" step="0.5" value="12.0">
+                        </label>
+                        <label class="tr-slider-item">
+                            <span class="tr-slider-hdr"><span>Empty Clear Delay (ms)</span><b id="valEmptyClear">550</b></span>
+                            <input type="range" id="sldEmptyClear" min="250" max="1500" step="50" value="550">
+                        </label>
+                    </div>
+
+                    <div class="tr-toolbar" style="margin-top:10px;">
+                        <button type="button" class="act-btn act-primary" id="btnSaveTrackerDisk">Save Dedup Settings to Disk</button>
+                    </div>
+
+                    <hr style="border:none; border-top:1px solid var(--panel-border); margin:14px 0;">
+
+                    <h3>Saved Replay Clips</h3>
+                    <div class="tr-toolbar">
+                        <select id="selSavedClip" class="pen-select" style="flex:1;">
+                            <option value="">-- Current Unsaved Burst / Select Clip --</option>
+                        </select>
+                        <button type="button" class="act-btn act-danger" id="btnDeleteClip">Delete Clip</button>
+                    </div>
+
+                    <label class="kelly-field" style="margin-bottom:8px;">
+                        <span>Expected Ground-Truth Cards in Clip (space/comma separated, e.g. <code>K♠ 6♥ 10♦ 4♣</code> or <code>KS 6H 10D 4C</code>):</span>
+                        <input type="text" id="inpClipGroundTruth" class="bankroll-input" style="width:100%; text-align:left;" placeholder="e.g. KS 6H 10D 4C">
+                    </label>
+
+                    <div class="tr-toolbar">
+                        <button type="button" class="act-btn act-primary" id="btnRunClipBenchmark">Run Deterministic Replay Benchmark</button>
+                    </div>
+
+                    <div class="bench-report" id="benchReport">
+                        Record an 8s Burst Clip in Tab 2 (or select a saved clip above), enter the ground-truth cards dealt, and click "Run Deterministic Replay Benchmark".
+                    </div>
+                </section>
+            </div>
+        </div>
+    </div>
+
+    <script src="scanner_model.js?v=45"></script>
+    <script src="trainer.js?v=45"></script>
+</body>
+</html>

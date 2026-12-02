@@ -13,7 +13,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Instructions — Blackjack CD Advantage Engine</title>
-    <link rel="stylesheet" href="style.css?v=17">
+    <link rel="stylesheet" href="style.css?v=27">
 </head>
 <body>
     <div class="app docs-app">
@@ -22,6 +22,7 @@
                 <h1>Blackjack CD Advantage Engine — Instructions</h1>
             </div>
             <div class="header-right">
+                <a href="trainer.html" class="nav-btn">Trainer Studio</a>
                 <a href="index.html" class="nav-btn">← Back to Dashboard</a>
             </div>
         </header>
@@ -34,7 +35,8 @@
             <a href="#splits">5. Splitting Hands</a>
             <a href="#telemetry">6. Play-All Kelly, Deviations &amp; Profitability</a>
             <a href="#sidebets">7. Side Bets (+EV Detector)</a>
-            <a href="#maintenance">8. Update Checklist</a>
+            <a href="#scanner">8. Manual Suit Tracking &amp; Optional Stealth Scanner</a>
+            <a href="#maintenance">9. Update Checklist</a>
         </nav>
 
         <!-- 1. Table Modes -->
@@ -143,6 +145,8 @@
                     <tr><td><code>X</code></td><td>Mark Round Skipped</td><td>Increments consecutive anti-kick skip counter (e.g. <code>0/1 → 1/1 MUST PLAY NEXT</code>)</td></tr>
                     <tr><td><code>W</code></td><td>Round Won (+)</td><td>Adds <strong>Round Bet</strong> to Bankroll, resets skip counter, unlocks next bet suggestion</td></tr>
                     <tr><td><code>L</code></td><td>Round Lost (−)</td><td>Subtracts <strong>Round Bet</strong> from Bankroll, resets skip counter, unlocks next bet suggestion</td></tr>
+                    <tr><td><code>C</code> / <code>Shift+C</code></td><td>Confirm Queued Scan</td><td>Confirms next (<code>C</code>) or all (<code>Shift+C</code>) queued Rank+Suit detections into the CD engine</td></tr>
+                    <tr><td><code>V</code> / <code>Shift+V</code></td><td>Dismiss Queued Scan</td><td>Discards duplicate (<code>V</code>) or marks <code>NOT A CARD</code> negative for Trainer Inbox (<code>Shift+V</code>)</td></tr>
                     <tr><td><code>Esc</code></td><td>Clear Pinned Column</td><td>Clears locked dealer column highlight in the Strategy Grid</td></tr>
                     <tr><td><code>+</code> or <code>Space</code></td><td>Next Input Mode <em>(Exact Hand)</em></td><td>Cycles modes (<code>Shift</code>+<code>+</code>/<code>Space</code> goes back)</td></tr>
                     <tr><td><code>B</code> / <code>D</code> / <code>H</code> / <code>R</code> / <code>O</code></td><td>Jump to Mode <em>(Exact Hand)</em></td><td><code>B</code> Base · <code>D</code> Dealer Up · <code>H</code> My Hit · <code>R</code> Dealer Draw · <code>O</code> Table/Other</td></tr>
@@ -181,7 +185,7 @@
                 </li>
                 <li><strong>Shoe Metrics (<code>EV / 100 · RoR</code> &amp; <code>Play% · SCORE · P(2x)</code>):</strong> Displays expected <code>EV / 100 played</code> and <code>EV / 100 table rounds</code>, infinite-horizon <code>Risk of Ruin (RoR)</code>, Gambler's Ruin probability of doubling bankroll before busting (<code>P(2x)</code>), play rate, and live advice (explicitly distinguishing reloadable micro-BR trips from low-RoR full bankrolls).</li>
                 <li><strong>Per-Seat Round Bankroll Rows (<code>Lock</code> / <code>2×</code> / <code>Win</code> / <code>Loss</code>):</strong>
-                    Directly below the card pad, one <strong>Seat Bet (€)</strong> row appears for each active seat you play (1 row in Infinite; 1–3+ rows in Classic matching your active/dynamic seats), each defaulting to the engine's suggested <strong>per-seat</strong> bet. Click <strong>Lock</strong> on a row to freeze its bet before streaming cards (click again to unlock), click <strong>2×</strong> to double and lock it (e.g. doubles/splits), or type any custom amount — locked rows stay visible and highlighted orange even if the count drops mid-hand, until you click <strong>Win (W)</strong> or <strong>Loss (L)</strong> to update your Bankroll and unlock the next suggestion.
+                    Between the count stats row and the strategy grid section, one <strong>Round Bet (€)</strong> / <strong>Seat Bet (€)</strong> row appears for each active seat you play (1 row in Infinite; 1–3+ rows in Classic matching your active/dynamic seats), each defaulting to the engine's suggested <strong>per-seat</strong> bet. Click <strong>Lock</strong> on a row to freeze its bet before streaming cards (click again to unlock), click <strong>2×</strong> to double and lock it (e.g. doubles/splits), or type any custom amount — locked rows stay visible and highlighted orange even if the count drops mid-hand, until you click <strong>Win (W)</strong> or <strong>Loss (L)</strong> to update your Bankroll and unlock the next suggestion.
                 </li>
                 <li><strong>Risk-Averse Plays (RA):</strong> Compares actions by certainty equivalent (<code>EV − 0.5 × marginalRiskFrac × Var</code>). In Non-Kelly micro-BR modes, RA anchors to the ramp's equivalent Kelly scale so overbetting a micro-bankroll does not reject core profitable doubles.</li>
             </ul>
@@ -191,23 +195,56 @@
         <section class="panel docs-section" id="sidebets">
             <h2>7. Side Bets (+EV Detector)</h2>
             <p>
-                Side-bet EVs and exact variances are computed pre-round from the current shoe composition (using exact Bayesian suit probabilities for fast rank-only tracking):
+                Side-bet EVs and exact variances are computed pre-round from the current shoe composition — automatically upgrading from rank-only Bayesian suit priors to <strong>exact 3-tier hierarchical 4-suit &amp; Red/Black combinatorics</strong> whenever you click suits manually in the always-visible <strong>Suits</strong> bar or run the optional Stealth Suit Scanner:
             </p>
             <ul>
                 <li><strong>Perfect Pairs (Classic 8D 50%):</strong> Perfect <code>25:1</code>, Colored <code>12:1</code>, Mixed <code>6:1</code> (fresh 8D RTP: <code>95.90%</code>).</li>
                 <li><strong>Any Pair (Infinite):</strong> Suited <code>25:1</code>, Unsuited <code>8:1</code> (fresh 8D RTP: <code>95.90%</code>).</li>
                 <li><strong>Bust It (Infinite):</strong> Dealer busts with 3 cards <code>1:1</code>, 4 cards <code>2:1</code>, 5 cards <code>9:1</code>, 6 cards <code>50:1</code>, 7 cards <code>100:1</code>, 8+ cards <code>250:1</code>, plus exact Evolution <strong>Player-Blackjack automatic push</strong> rule (fresh 8D RTP: <code>94.12%</code>). Displays the exact live pre-deal <code>3c / 4c / 5c / 6c+</code> bust breakdown and remaining <code>2/3/A</code> fuel surplus (plus live dealer-upcard bust odds once dealt).</li>
                 <li><strong>Hot 3 (Infinite):</strong> <code>7-7-7</code> <code>100:1</code>, 21 suited <code>20:1</code>, 21 unsuited <code>4:1</code>, total 20 <code>2:1</code>, total 19 <code>1:1</code> (fresh 8D RTP: <code>94.60%</code>). Displays the exact live pre-deal <code>19–20 / 21 / 777</code> hit odds and remaining <code>7/A</code> fuel surplus.</li>
-                <li><strong>21+3 (All Modes):</strong> Suited Trips <code>100:1</code>, Straight Flush <code>40:1</code>, Three of a Kind <code>30:1</code>, Straight <code>10:1</code>, Flush <code>5:1</code> (fresh 8D RTP: <code>96.30%</code>).</li>
+                <li><strong>21+3 (All Modes):</strong> Suited Trips <code>100:1</code>, Straight Flush <code>40:1</code>, Three of a Kind <code>30:1</code>, Straight <code>10:1</code>, Flush <code>5:1</code> (fresh 8D RTP: <code>96.30%</code>). Displays live <code>Flush / Straight / Trips / SF+ST</code> probabilities plus dominant suit surplus when suit tracking is active.</li>
             </ul>
             <p class="docs-note">
                 Side-bet lights transition from <strong>Red</strong> (cold) → <strong>Amber / <code>WARMING UP</code></strong> (once EV climbs above <code>−2.0%</code>, approaching breakeven) → <strong>Green / <code>BET NOW (+EV)</code></strong> (above <code>0.00%</code>). In <strong>Infinite (Evo 8D 50%)</strong> mode, enable <strong>Combine Bust It (+EV &amp; RoR)</strong> (included automatically in the <code>Micro-BR 1–5€</code> preset) to integrate covariance-aware <strong>Bust It</strong> sizing (<code>Cov(Main, BustIt) = +0.8834</code>, <code>ρ = +0.241</code>): the engine automatically trims the side bet when you already have a large main bet on the table, upgrades <code>SKIP HAND</code> into <code>SNIPE BUST IT</code> whenever min-main + optimal <code>Bust It</code> yields <code>&gt; +0.5%</code> net combined IBA (resetting your anti-kick skip token!), and folds the exact combined Main + <code>Bust It</code> EV and RoR into the shoe profitability profile.
             </p>
         </section>
 
-        <!-- 8. Maintenance -->
+        <!-- 8. Manual Suit Tracking & Optional Stealth Scanner -->
+        <section class="panel docs-section" id="scanner">
+            <h2>8. Manual Suit Tracking &amp; Optional Stealth Scanner (Live Tables, YouTube &amp; Video Files)</h2>
+            <p class="docs-lead">
+                The <strong>Suits</strong> bar (<code>♠ ♣ ♥ ♦</code>) is always visible right below the card rank pad by default — no scanner needed. Each suit tracks its own remaining count independently (starting at <code>13 × decks</code>, e.g. <code>104</code> per suit in 8D): <strong>left-click</strong> any suit to mark <code>1</code> card dealt, <strong>right-click</strong> to restore <code>1</code>, or use <strong>Undo Suit</strong> and <strong>Reset Suits</strong> (which resets only suits while preserving your typed ranks and counts). For automated capture, click <strong>Scanner</strong> in the top-right header to open the optional passive scanner panel directly below the Suits bar.
+            </p>
+            <ul>
+                <li><strong>Zero-Interaction Capture, YouTube Streams &amp; Local Videos:</strong>
+                    <ul>
+                        <li><strong>Live Casino &amp; YouTube Tabs/Windows (<code>Select Source</code>):</strong> Uses standard browser Screen Capture (<code>getDisplayMedia</code>) inside <code>http://localhost:8080</code> with zero extensions or DOM injection. Supports embedded casino iframes, standalone casino popups, and <strong>any YouTube video of Evolution Infinite or Classic Blackjack</strong> (Default, Theater, Fullscreen, Light or Dark Mode).</li>
+                        <li><strong>Linux Wayland &amp; Flatpak Tips (Avoiding Black Captures):</strong> On Linux Wayland, OS-level <em>Window</em> capture returns blank pixels under XWayland, and <strong>Flatpak browsers (e.g. Brave Flatpak)</strong> sandbox PipeWire and GPU DMA-BUF buffers. Open the YouTube/game tab in the same browser and pick the <strong>Tab</strong> capture source (works even when popped out into its own window), or use native/Distrobox Chrome, or click <strong>Load Video</strong>. To fix Screen/Window capture inside Brave Flatpak: enable <code>brave://flags/#enable-webrtc-pipewire-capturer</code> &amp; set <code>#ozone-platform-hint</code> to <em>Wayland/Auto</em>, grant <code>--socket=wayland</code> + <code>--filesystem=xdg-run/pipewire-0</code>, disable <code>#zero-copy-video-capture</code> (or Graphics Acceleration) if canvas frames stay black, and lower Brave Shields on <code>localhost:8080</code> so pixel data isn't farbled.</li>
+                        <li><strong>Local Video Files (<code>Load Video</code>):</strong> Open any saved <code>.mp4</code> / <code>.webm</code> Blackjack recording directly with built-in Play/Pause, timeline scrubbing, and <code>0.5x–2.0x</code> speed controls.</li>
+                        <li><strong>16:9 Alignment &amp; Jump-Cut Resilience:</strong> Click <strong>Auto-Detect Player</strong> or <strong>Snap 16:9</strong> in Step 1 of calibration (or drag inside / resize the 4 corners of the crop box) so Evolution's 16:9 broadcast aligns with the preset zones. Both Infinite and Classic trackers automatically handle paused frames, <code>1.25x–2x</code> YouTube speeds, timeline scrubbing, and edited jump-cuts between hands without getting stuck.</li>
+                    </ul>
+                </li>
+                <li><strong>Infinite &amp; Classic 7-Seat Table Pipelines:</strong>
+                    <ul>
+                        <li><strong>Infinite (Evo 8D):</strong> Reads crisp 2D Dealer &amp; Player digital overlays (handling horizontal fans, diagonal staircases, post-split hand insertions, face-down grey hole cards, and 180°-inverted bottom pips) plus a dedicated <strong>30–60 FPS Fast Hole</strong> tracker that catches rapid slides, skipped rounds, and other players' hits after you Stand (automatically deduplicated against the Player overlay).</li>
+                        <li><strong>Classic (8D 7-Seat):</strong> Uses two ROIs (<em>Dealer Felt</em> + <em>7-Seat Felt Arc</em>) with 5×5 interior density + empty-felt background subtraction (eliminating static <code>BLACKJACK PAYS 3 TO 2</code> felt text), dusty-pink hole-card &amp; skin-tone rejection, 16×16 local block motion gating, global &amp; local white-pixel conservation (so straightening, grouping, moving, or sweeping cards never re-scans existing cards), and PCA rotation-deskewed 4-suit classification.</li>
+                    </ul>
+                </li>
+                <li><strong>4-Suit + Automatic Red/Black Confidence Fallback:</strong> Classifies exact <code>♠ ♣ ♥ ♦</code> whenever pip confidence exceeds threshold, and automatically falls back to ~99.9%-accurate <code>Red / Black</code> on small, blurred, or steep outer-seat pips. Both tiers feed the C++ engine's exact 3-tier hierarchical exchangeability math.</li>
+                <li><strong>Confirm Queue (Default) vs. Paired Queue vs. Suit Auto-Count:</strong>
+                    <ul>
+                        <li><strong>Confirm Queue (Full Rank + Suit):</strong> Uses your persistently trained model (<code>data/scanner/infinite/</code> or <code>data/scanner/classic/</code>) to recognize both <strong>Rank (<code>A–K</code>) and Suit (<code>♠ ♣ ♥ ♦</code>)</strong> and holds each card in a confirmation strip rather than auto-feeding. Click <code>✓</code> (or press <code>C</code> / <code>Shift+C</code>) to commit to the shoe, tweak Rank/Suit inline if needed, or click <code>⊘</code> (<code>Shift+V</code>) to reject a false positive into the Trainer Inbox.</li>
+                        <li><strong>Dedicated Persistent Trainer Studio (<code>/trainer.html</code>):</strong> Trains two completely separate models (<strong>Infinite Blackjack</strong> and <strong>Classic 7-Seat</strong>) with on-disk persistence: freeze live frames (<code>Space</code>), record 8-second burst clips, label cards &amp; <code>NOT A CARD</code> negatives with 1-key shortcuts, inspect <code>20×24</code> Rank &amp; <code>16×16</code> Suit crops, train the 3-head neural + multi-prototype ensemble in a Web Worker, and run deterministic clip replay benchmarks to verify zero duplicates.</li>
+                        <li><strong>Paired Queue:</strong> Displays mini cropped card thumbnails waiting for your next manual rank keystroke.</li>
+                        <li><strong>Suit Auto-Count:</strong> Counts shoe-wide suits independently while you type ranks freely in any order.</li>
+                    </ul>
+                </li>
+            </ul>
+        </section>
+
+        <!-- 9. Maintenance -->
         <section class="panel docs-section" id="maintenance">
-            <h2>8. Documentation Maintenance Policy</h2>
+            <h2>9. Documentation Maintenance Policy</h2>
             <p class="docs-note">
                 This page (<code>static/instructions.html</code>) is maintained alongside the codebase. Whenever an update modifies table presets, rule defaults, side-bet paytables, keyboard shortcuts, input modes, or telemetry panels, update the corresponding section above before completing the change.
             </p>

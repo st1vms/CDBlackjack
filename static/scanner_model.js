@@ -1,0 +1,4746 @@
+// scanner_model.js — Persistent Trainable Card Vision, Neural+Prototype Classifier & Anti-Duplicate Trackers
+// Supports two strictly isolated models:
+//   - "infinite": Evolution Infinite Blackjack (2D Digital Overlays + Optional Fast Center Hole)
+//   - "classic" : Evolution Classic 7-Seat Blackjack (Physical Felt Cards + 7-Seat Arc Deskew)
+// Zero external dependencies. Runs identically in Browser Main Thread, Web Worker, and Node.js tests.
+(function (root, factory) {
+    if (typeof module !== 'undefined' && module.exports) {
+        module.exports = factory();
+    } else {
+        root.BJScannerModel = factory();
+    }
+})(typeof self !== 'undefined' ? self : this, function () {
+    'use strict';
+
+    const RANKS = ['A', '2', '3', '4', '5', '6', '7', '8', '9', '10', 'J', 'Q', 'K'];
+    const SUITS = ['S', 'C', 'H', 'D'];
+    const SUIT_GLYPHS = {
+        S: '\u2660',
+        C: '\u2663',
+        H: '\u2665',
+        D: '\u2666',
+        B: '\u25CF B',
+        R: '\u25CF R'
+    };
+
+    const RANK_W = 20;
+    const RANK_H = 24;
+    const RANK_PIXELS = RANK_W * RANK_H; // 480
+    const RANK_EXTRA_DIMS = 10;
+    const RANK_FEAT_DIM = RANK_PIXELS + RANK_EXTRA_DIMS; // 490
+
+    const SUIT_N = 16;
+    const SUIT_PIXELS = SUIT_N * SUIT_N; // 256
+    const CHROMA_N = 8;
+    const CHROMA_PIXELS = CHROMA_N * CHROMA_N; // 64
+    const SUIT_EXTRA_DIMS = 12;
+    const SUIT_FEAT_DIM = SUIT_PIXELS + CHROMA_PIXELS + SUIT_EXTRA_DIMS; // 332
+
+    const VALID_N = 16;
+    const VALID_PIXELS = VALID_N * VALID_N; // 256
+    const VALID_EXTRA_DIMS = 12;
+    const VALID_FEAT_DIM = VALID_PIXELS + VALID_EXTRA_DIMS; // 268
+
+    function buildDefaultClassicSeats() {
+        // 7 seats arranged left-to-right (Seat 7 leftmost -> Seat 1 rightmost) along the table arc
+        // Each entry: { seat: 7..1, rect: [x, y, w, h] in gameCrop coords, angleDeg }
+        const angles = [26, 17, 9, 0, -9, -17, -26];
+        const yArc = [0.635, 0.665, 0.690, 0.700, 0.690, 0.665, 0.635];
+        const seats = [];
+        for (let i = 0; i < 7; i++) {
+            const seatNum = 7 - i;
+            const x = 0.225 + i * 0.078;
+            seats.push({
+                seat: seatNum,
+                rect: [Number(x.toFixed(4)), yArc[i], 0.074, 0.145],
+                angleDeg: angles[i]
+            });
+        }
+        return seats;
+    }
+
+    function createDefaultConfig(modelType) {
+        if (modelType === 'classic') {
+            return {
+                version: 2,
+                modelType: 'classic',
+                gameCrop: [0, 0, 1, 1],
+                zones: {
+                    dealerFelt: [0.440, 0.575, 0.155, 0.075],
+                    playerArc:  [0.235, 0.635, 0.535, 0.230]
+                },
+                seats: buildDefaultClassicSeats(),
+                useExplicitSeats: false,
+                colorCalib: {
+                    paperLumMin: 186,
+                    paperSatMax: 38,
+                    feltGreenDelta: 10,
+                    skinWarmDelta: 14,
+                    redMinR: 100,
+                    rednessMin: 28,
+                    redSatMin: 0.22,
+                    blackLumOffset: 46,
+                    redRatioRed: 0.38,
+                    redRatioBlack: 0.24
+                },
+                geometry: {
+                    dealerCardRelH: 0.056,
+                    seatCardRelH: 0.068,
+                    cardAspect: 0.70,
+                    minCardAreaFrac: 0.0018
+                },
+                anchors: {
+                    dealerFelt: null,
+                    seat: null
+                },
+                tracker: {
+                    confirmFrames: 3,
+                    motionMeanMax: 2.8,
+                    motionBlockMax: 10.5,
+                    emptyQuietTicks: 4,
+                    sameSlotNccMin: 0.58,
+                    sameSlotIoUMin: 0.32,
+                    sameCardCooldownMs: 1100,
+                    conservationRatio: 0.40,
+                    cardConfMin: 0.50,
+                    suitConfMin: 0.66,
+                    rankConfMin: 0.50
+                }
+            };
+        }
+        return {
+            version: 2,
+            modelType: 'infinite',
+            gameCrop: [0, 0, 1, 1],
+            zones: {
+                dealer: [0.278, 0.478, 0.145, 0.132],
+                player: [0.435, 0.705, 0.215, 0.205],
+                hole:   [0.464, 0.632, 0.076, 0.092],
+                bets:   [0.380, 0.345, 0.230, 0.105]
+            },
+            monitorHole: true,
+            pauseHoleOnBets: true,
+            colorCalib: {
+                paperLumMin: 178,
+                paperSatMax: 44,
+                feltGreenDelta: 14,
+                skinWarmDelta: 26,
+                redMinR: 100,
+                rednessMin: 30,
+                redSatMin: 0.22,
+                blackLumOffset: 44,
+                redRatioRed: 0.38,
+                redRatioBlack: 0.24
+            },
+            geometry: {
+                dealerFullAspect: 0.68,
+                dealerStripAspect: 0.385,
+                playerCardRelH: 0.066,
+                playerCardAspect: 0.90
+            },
+            anchors: {
+                dealer: null,
+                player: null,
+                hole: null
+            },
+            tracker: {
+                confirmFrames: 3,
+                motionMeanMax: 3.5,
+                motionBlockMax: 12.0,
+                emptyClearMs: 550,
+                sameSlotNccMin: 0.60,
+                sameSlotIoUMin: 0.35,
+                sameCardCooldownMs: 900,
+                cardConfMin: 0.50,
+                suitConfMin: 0.65,
+                rankConfMin: 0.50,
+                holeDedupWindowMs: 3200,
+                bettingHoleGraceMs: 1400
+            }
+        };
+    }
+
+    function mergeConfig(modelType, partial) {
+        const base = createDefaultConfig(modelType);
+        if (!partial || typeof partial !== 'object') return base;
+        if (Array.isArray(partial.gameCrop) && partial.gameCrop.length === 4) {
+            base.gameCrop = partial.gameCrop.map(Number);
+        }
+        if (typeof partial.monitorHole === 'boolean') base.monitorHole = partial.monitorHole;
+        if (typeof partial.pauseHoleOnBets === 'boolean') base.pauseHoleOnBets = partial.pauseHoleOnBets;
+        if (typeof partial.useExplicitSeats === 'boolean') base.useExplicitSeats = partial.useExplicitSeats;
+        if (partial.zones && typeof partial.zones === 'object') {
+            for (const k of Object.keys(base.zones)) {
+                if (Array.isArray(partial.zones[k]) && partial.zones[k].length === 4) {
+                    base.zones[k] = partial.zones[k].map(Number);
+                }
+            }
+        }
+        if (Array.isArray(partial.seats) && partial.seats.length === 7) {
+            base.seats = partial.seats.map((s, idx) => ({
+                seat: s.seat || (7 - idx),
+                rect: Array.isArray(s.rect) && s.rect.length === 4 ? s.rect.map(Number) : base.seats[idx].rect,
+                angleDeg: typeof s.angleDeg === 'number' ? s.angleDeg : base.seats[idx].angleDeg
+            }));
+        }
+        for (const sec of ['colorCalib', 'geometry', 'tracker']) {
+            if (partial[sec] && typeof partial[sec] === 'object') {
+                Object.assign(base[sec], partial[sec]);
+            }
+        }
+        if (partial.anchors && typeof partial.anchors === 'object') {
+            Object.assign(base.anchors, partial.anchors);
+        }
+        return base;
+    }
+
+    // -----------------------------------------------------------------------
+    // 1. Reusable Typed-Array Scratch Pool & Prefix-Sum Integral Images
+    // -----------------------------------------------------------------------
+    function createScratchPool() {
+        const bufs = new Map();
+        return {
+            u8(key, len) {
+                let b = bufs.get(key);
+                if (!b || !(b instanceof Uint8Array) || b.length < len) {
+                    b = new Uint8Array(Math.max(len, 1024));
+                    bufs.set(key, b);
+                }
+                b.fill(0, 0, len);
+                return b;
+            },
+            i32(key, len) {
+                let b = bufs.get(key);
+                if (!b || !(b instanceof Int32Array) || b.length < len) {
+                    b = new Int32Array(Math.max(len, 1024));
+                    bufs.set(key, b);
+                }
+                b.fill(0, 0, len);
+                return b;
+            },
+            f32(key, len) {
+                let b = bufs.get(key);
+                if (!b || !(b instanceof Float32Array) || b.length < len) {
+                    b = new Float32Array(Math.max(len, 1024));
+                    bufs.set(key, b);
+                }
+                b.fill(0, 0, len);
+                return b;
+            }
+        };
+    }
+
+    const sharedScratch = createScratchPool();
+
+    // Build (w+1) x (h+1) integral image for O(1) rectangle sum queries
+    function buildIntegralU8(mask, w, h, outInt32) {
+        const stride = w + 1;
+        for (let x = 0; x <= w; x++) outInt32[x] = 0;
+        for (let y = 1; y <= h; y++) {
+            let rowSum = 0;
+            const prevOff = (y - 1) * stride;
+            const curOff = y * stride;
+            const mOff = (y - 1) * w;
+            outInt32[curOff] = 0;
+            for (let x = 1; x <= w; x++) {
+                rowSum += mask[mOff + x - 1];
+                outInt32[curOff + x] = outInt32[prevOff + x] + rowSum;
+            }
+        }
+    }
+
+    // Inclusive rectangle sum [x0..x1, y0..y1] clamped to [0..w-1, 0..h-1]
+    function rectSumIntegral(intBuf, w, h, x0, y0, x1, y1) {
+        const ax0 = x0 < 0 ? 0 : (x0 > w ? w : x0);
+        const ay0 = y0 < 0 ? 0 : (y0 > h ? h : y0);
+        const ax1 = (x1 + 1) < 0 ? 0 : ((x1 + 1) > w ? w : (x1 + 1));
+        const ay1 = (y1 + 1) < 0 ? 0 : ((y1 + 1) > h ? h : (y1 + 1));
+        if (ax1 <= ax0 || ay1 <= ay0) return 0;
+        const stride = w + 1;
+        return intBuf[ay1 * stride + ax1] - intBuf[ay0 * stride + ax1] -
+               intBuf[ay1 * stride + ax0] + intBuf[ay0 * stride + ax0];
+    }
+
+    // Fast 2x2 subsampled motion estimator (< 0.08ms on 640x240)
+    function measureFastMotion(prevSubLums, rgba, w, h) {
+        const sw = (w >> 1) || 1;
+        const sh = (h >> 1) || 1;
+        const subLen = sw * sh;
+        const curSub = new Uint8Array(subLen);
+        let idx = 0;
+        for (let sy = 0; sy < sh; sy++) {
+            const y = sy << 1;
+            const rowOff = y * w * 4;
+            for (let sx = 0; sx < sw; sx++) {
+                const i = rowOff + (sx << 1) * 4;
+                curSub[idx++] = (0.299 * rgba[i] + 0.587 * rgba[i + 1] + 0.114 * rgba[i + 2]) | 0;
+            }
+        }
+        if (!prevSubLums || prevSubLums.length !== subLen) {
+            return { curSubLums: curSub, meanDiff: 99, maxBlockDiff: 99 };
+        }
+        let totalDiff = 0;
+        let maxBlockDiff = 0;
+        const B = 8; // 8x8 in 2x-subsampled space == 16x16 in full space
+        for (let by = 0; by < sh; by += B) {
+            const yEnd = Math.min(sh, by + B);
+            for (let bx = 0; bx < sw; bx += B) {
+                const xEnd = Math.min(sw, bx + B);
+                let bSum = 0, bCnt = 0;
+                for (let y = by; y < yEnd; y++) {
+                    const rOff = y * sw;
+                    for (let x = bx; x < xEnd; x++) {
+                        bSum += Math.abs(curSub[rOff + x] - prevSubLums[rOff + x]);
+                        bCnt++;
+                    }
+                }
+                totalDiff += bSum;
+                if (bCnt >= 16) {
+                    const bm = bSum / bCnt;
+                    if (bm > maxBlockDiff) maxBlockDiff = bm;
+                }
+            }
+        }
+        return {
+            curSubLums: curSub,
+            meanDiff: totalDiff / Math.max(1, subLen),
+            maxBlockDiff
+        };
+    }
+
+    // -----------------------------------------------------------------------
+    // 2. Canonical Suit Templates & Raster Utilities
+    // -----------------------------------------------------------------------
+    function pixelLum(r, g, b) {
+        return 0.299 * r + 0.587 * g + 0.114 * b;
+    }
+
+    function isWhitePaper(r, g, b, lumMin, satMax) {
+        const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+        if (lum < lumMin) return false;
+        const mx = r > g ? (r > b ? r : b) : (g > b ? g : b);
+        const mn = r < g ? (r < b ? r : b) : (g < b ? g : b);
+        return (mx - mn) <= satMax;
+    }
+
+    function normalizeVec(arr) {
+        const n = arr.length;
+        let mean = 0;
+        for (let i = 0; i < n; i++) mean += arr[i];
+        mean /= Math.max(1, n);
+        let norm2 = 0;
+        const out = new Float32Array(n);
+        for (let i = 0; i < n; i++) {
+            const d = arr[i] - mean;
+            out[i] = d;
+            norm2 += d * d;
+        }
+        const inv = norm2 > 1e-8 ? 1 / Math.sqrt(norm2) : 0;
+        for (let i = 0; i < n; i++) out[i] *= inv;
+        return out;
+    }
+
+    function l2Normalize(arr) {
+        let s = 0;
+        for (let i = 0; i < arr.length; i++) s += arr[i] * arr[i];
+        const out = new Float32Array(arr.length);
+        const inv = s > 1e-8 ? 1 / Math.sqrt(s) : 0;
+        for (let i = 0; i < arr.length; i++) out[i] = arr[i] * inv;
+        return out;
+    }
+
+    function nccScore(a, b) {
+        if (!a || !b || a.length !== b.length) return 0;
+        let dot = 0;
+        for (let i = 0; i < a.length; i++) dot += a[i] * b[i];
+        return dot;
+    }
+
+    // Stretch-resize tight mask bbox to outW x outH (used for 16x16 suit pips)
+    function cropResizeStretch(mask, w, h, outW, outH) {
+        let x0 = w, y0 = h, x1 = -1, y1 = -1;
+        for (let y = 0; y < h; y++) {
+            for (let x = 0; x < w; x++) {
+                if (mask[y * w + x] > 0.22) {
+                    if (x < x0) x0 = x;
+                    if (x > x1) x1 = x;
+                    if (y < y0) y0 = y;
+                    if (y > y1) y1 = y;
+                }
+            }
+        }
+        const out = new Float32Array(outW * outH);
+        if (x1 < x0 || y1 < y0) return out;
+        const bw = x1 - x0 + 1;
+        const bh = y1 - y0 + 1;
+        for (let oy = 0; oy < outH; oy++) {
+            const sy = y0 + ((oy + 0.5) / outH) * bh - 0.5;
+            const iy = Math.max(y0, Math.min(y1, Math.floor(sy)));
+            const iy1 = Math.min(y1, iy + 1);
+            const fy = Math.max(0, sy - iy);
+            for (let ox = 0; ox < outW; ox++) {
+                const sx = x0 + ((ox + 0.5) / outW) * bw - 0.5;
+                const ix = Math.max(x0, Math.min(x1, Math.floor(sx)));
+                const ix1 = Math.min(x1, ix + 1);
+                const fx = Math.max(0, sx - ix);
+                const v00 = mask[iy * w + ix];
+                const v10 = mask[iy * w + ix1];
+                const v01 = mask[iy1 * w + ix];
+                const v11 = mask[iy1 * w + ix1];
+                out[oy * outW + ox] = (v00 * (1 - fx) + v10 * fx) * (1 - fy) +
+                                      (v01 * (1 - fx) + v11 * fx) * fy;
+            }
+        }
+        return out;
+    }
+
+    // Aspect-preserving resize into outW x outH with `pad` px margin (crucial for ranks: '1' vs '10' vs '8')
+    function cropResizePreserveAspect(mask, w, h, outW, outH, pad) {
+        let x0 = w, y0 = h, x1 = -1, y1 = -1;
+        for (let y = 0; y < h; y++) {
+            for (let x = 0; x < w; x++) {
+                if (mask[y * w + x] > 0.20) {
+                    if (x < x0) x0 = x;
+                    if (x > x1) x1 = x;
+                    if (y < y0) y0 = y;
+                    if (y > y1) y1 = y;
+                }
+            }
+        }
+        const out = new Float32Array(outW * outH);
+        if (x1 < x0 || y1 < y0) return out;
+        const bw = x1 - x0 + 1;
+        const bh = y1 - y0 + 1;
+        const m = typeof pad === 'number' ? pad : 2;
+        const availW = Math.max(4, outW - 2 * m);
+        const availH = Math.max(4, outH - 2 * m);
+        const scale = Math.min(availW / bw, availH / bh);
+        const dw = Math.max(1, bw * scale);
+        const dh = Math.max(1, bh * scale);
+        const offX = (outW - dw) * 0.5;
+        const offY = (outH - dh) * 0.5;
+
+        let maxVal = 0;
+        for (let oy = 0; oy < outH; oy++) {
+            const relY = (oy + 0.5 - offY) / dw * bw; // wait: use dh for Y!
+            void relY;
+        }
+        for (let oy = 0; oy < outH; oy++) {
+            const fyNorm = (oy + 0.5 - offY) / dh;
+            if (fyNorm < 0 || fyNorm > 1) continue;
+            const sy = y0 + fyNorm * bh - 0.5;
+            const iy = Math.max(y0, Math.min(y1, Math.floor(sy)));
+            const iy1 = Math.min(y1, iy + 1);
+            const fy = Math.max(0, sy - iy);
+            for (let ox = 0; ox < outW; ox++) {
+                const fxNorm = (ox + 0.5 - offX) / dw;
+                if (fxNorm < 0 || fxNorm > 1) continue;
+                const sx = x0 + fxNorm * bw - 0.5;
+                const ix = Math.max(x0, Math.min(x1, Math.floor(sx)));
+                const ix1 = Math.min(x1, ix + 1);
+                const fx = Math.max(0, sx - ix);
+                const v00 = mask[iy * w + ix];
+                const v10 = mask[iy * w + ix1];
+                const v01 = mask[iy1 * w + ix];
+                const v11 = mask[iy1 * w + ix1];
+                const val = (v00 * (1 - fx) + v10 * fx) * (1 - fy) +
+                            (v01 * (1 - fx) + v11 * fx) * fy;
+                out[oy * outW + ox] = val;
+                if (val > maxVal) maxVal = val;
+            }
+        }
+        if (maxVal > 1e-4) {
+            const inv = 1 / maxVal;
+            for (let i = 0; i < out.length; i++) out[i] = Math.min(1, out[i] * inv);
+        }
+        return out;
+    }
+
+    function buildCanonicalSuitTemplates() {
+        const N = 16;
+        const makeGrid = (fn) => {
+            const arr = new Float32Array(N * N);
+            for (let y = 0; y < N; y++) {
+                for (let x = 0; x < N; x++) {
+                    let sum = 0;
+                    for (let sy = 0; sy < 3; sy++) {
+                        for (let sx = 0; sx < 3; sx++) {
+                            const nx = ((x + (sx + 0.5) / 3) / N) * 2 - 1;
+                            const ny = ((y + (sy + 0.5) / 3) / N) * 2 - 1;
+                            if (fn(nx, ny)) sum += 1;
+                        }
+                    }
+                    arr[y * N + x] = sum / 9;
+                }
+            }
+            return normalizeVec(cropResizeStretch(arr, N, N, N, N));
+        };
+        const D = makeGrid((x, y) => Math.pow(Math.abs(x), 0.92) + Math.pow(Math.abs(y), 0.92) <= 0.98);
+        const H = makeGrid((x, y) => {
+            const ax = Math.abs(x);
+            const dx = ax - 0.46, dy = y + 0.44;
+            if (dx * dx + dy * dy <= 0.25) return true;
+            if (y >= -0.35 && y <= 0.98) {
+                const t = (0.98 - y) / 1.33;
+                const maxX = 0.95 * Math.pow(Math.max(0, t), 0.88);
+                if (y < -0.22 && ax < 0.16 * (-0.22 - y) / 0.13) return false;
+                return ax <= maxX;
+            }
+            return false;
+        });
+        const S = makeGrid((x, y) => {
+            const ax = Math.abs(x);
+            if (y >= 0.40 && y <= 0.98) {
+                const st = (y - 0.40) / 0.58;
+                if (ax <= 0.13 + 0.24 * st * st) return true;
+            }
+            const dx = ax - 0.45, dy = y - 0.22;
+            if (dx * dx + dy * dy <= 0.2116 && y <= 0.62) return true;
+            if (y >= -0.98 && y <= 0.22) {
+                const t = (y + 0.98) / 1.20;
+                return ax <= 0.91 * Math.pow(Math.max(0, t), 0.88);
+            }
+            return false;
+        });
+        const C = makeGrid((x, y) => {
+            const ax = Math.abs(x);
+            if (x * x + (y + 0.56) * (y + 0.56) <= 0.1156) return true;
+            if ((ax - 0.52) * (ax - 0.52) + (y - 0.14) * (y - 0.14) <= 0.1849) return true;
+            if (ax <= 0.20 && y >= -0.32 && y <= 0.36) return true;
+            if (y >= 0.32 && y <= 0.98) {
+                const st = (y - 0.32) / 0.66;
+                if (ax <= 0.12 + 0.22 * st * st) return true;
+            }
+            return false;
+        });
+        return { S, C, H, D };
+    }
+
+    const CANONICAL_SUITS = buildCanonicalSuitTemplates();
+
+    // Count enclosed background holes inside a binary component (0, 1, 2+)
+    function countComponentHoles(pixels, bx0, by0, bw, bh) {
+        const w = bw + 2, h = bh + 2;
+        const n = w * h;
+        const ext = new Uint8Array(n);
+        for (let k = 0; k < pixels.length; k += 2) {
+            ext[(pixels[k + 1] - by0 + 1) * w + (pixels[k] - bx0 + 1)] = 1;
+        }
+        const vis = new Uint8Array(n);
+        const q = new Int32Array(n);
+        let head = 0, tail = 0;
+        for (let x = 0; x < w; x++) {
+            vis[x] = 1; q[tail++] = x;
+            const bot = (h - 1) * w + x;
+            vis[bot] = 1; q[tail++] = bot;
+        }
+        for (let y = 1; y < h - 1; y++) {
+            const l = y * w, r = y * w + (w - 1);
+            vis[l] = 1; q[tail++] = l;
+            vis[r] = 1; q[tail++] = r;
+        }
+        const d4x = [-1, 1, 0, 0];
+        const d4y = [0, 0, -1, 1];
+        while (head < tail) {
+            const cur = q[head++];
+            const cx = cur % w, cy = (cur / w) | 0;
+            for (let d = 0; d < 4; d++) {
+                const nx = cx + d4x[d], ny = cy + d4y[d];
+                if (nx < 0 || nx >= w || ny < 0 || ny >= h) continue;
+                const ni = ny * w + nx;
+                if (!ext[ni] && !vis[ni]) {
+                    vis[ni] = 1;
+                    q[tail++] = ni;
+                }
+            }
+        }
+        // Count distinct unvisited background connected components with >= 3 pixels
+        const minHolePx = Math.max(2, Math.min(6, Math.floor((bw * bh) * 0.025)));
+        let holes = 0;
+        for (let s = 0; s < n; s++) {
+            if (ext[s] || vis[s]) continue;
+            let hHead = 0, hTail = 0;
+            q[hTail++] = s;
+            vis[s] = 1;
+            let hArea = 0;
+            while (hHead < hTail) {
+                const cur = q[hHead++];
+                hArea++;
+                const cx = cur % w, cy = (cur / w) | 0;
+                for (let d = 0; d < 4; d++) {
+                    const nx = cx + d4x[d], ny = cy + d4y[d];
+                    if (nx < 0 || nx >= w || ny < 0 || ny >= h) continue;
+                    const ni = ny * w + nx;
+                    if (!ext[ni] && !vis[ni]) {
+                        vis[ni] = 1;
+                        q[hTail++] = ni;
+                    }
+                }
+            }
+            if (hArea >= minHolePx) holes++;
+        }
+        return holes;
+    }
+
+    // Rotate RGBA patch around its center so tilted Classic seat cards become upright
+    function deskewRgbaPatch(rgba, imgW, imgH, box, angleRad) {
+        const bw = Math.max(8, Math.round(box.w));
+        const bh = Math.max(10, Math.round(box.h));
+        const cx = box.x + box.w * 0.5;
+        const cy = box.y + box.h * 0.5;
+        const cosA = Math.cos(angleRad);
+        const sinA = Math.sin(angleRad);
+        const out = new Uint8ClampedArray(bw * bh * 4);
+        for (let oy = 0; oy < bh; oy++) {
+            const dy = oy - bh * 0.5 + 0.5;
+            for (let ox = 0; ox < bw; ox++) {
+                const dx = ox - bw * 0.5 + 0.5;
+                const sx = cx + dx * cosA - dy * sinA;
+                const sy = cy + dx * sinA + dy * cosA;
+                const di = (oy * bw + ox) * 4;
+                if (sx >= 0 && sx <= imgW - 1 && sy >= 0 && sy <= imgH - 1) {
+                    const ix = Math.floor(sx), iy = Math.floor(sy);
+                    const ix1 = Math.min(imgW - 1, ix + 1), iy1 = Math.min(imgH - 1, iy + 1);
+                    const fx = sx - ix, fy = sy - iy;
+                    const i00 = (iy * imgW + ix) * 4;
+                    const i10 = (iy * imgW + ix1) * 4;
+                    const i01 = (iy1 * imgW + ix) * 4;
+                    const i11 = (iy1 * imgW + ix1) * 4;
+                    for (let c = 0; c < 3; c++) {
+                        const v = (rgba[i00 + c] * (1 - fx) + rgba[i10 + c] * fx) * (1 - fy) +
+                                  (rgba[i01 + c] * (1 - fx) + rgba[i11 + c] * fx) * fy;
+                        out[di + c] = Math.round(v);
+                    }
+                    out[di + 3] = 255;
+                } else {
+                    out[di] = 30; out[di + 1] = 60; out[di + 2] = 40; out[di + 3] = 255;
+                }
+            }
+        }
+        // Trim outer felt corners left by rotating an axis-aligned bounding box
+        let wx0 = bw, wy0 = bh, wx1 = -1, wy1 = -1;
+        for (let y = 0; y < bh; y++) {
+            for (let x = 0; x < bw; x++) {
+                const i = (y * bw + x) * 4;
+                if (isWhitePaper(out[i], out[i + 1], out[i + 2], 172, 46)) {
+                    if (x < wx0) wx0 = x;
+                    if (x > wx1) wx1 = x;
+                    if (y < wy0) wy0 = y;
+                    if (y > wy1) wy1 = y;
+                }
+            }
+        }
+        if (wx1 - wx0 >= 8 && wy1 - wy0 >= 10) {
+            const tw = wx1 - wx0 + 1, th = wy1 - wy0 + 1;
+            const trimmed = new Uint8ClampedArray(tw * th * 4);
+            for (let y = 0; y < th; y++) {
+                const srcOff = ((wy0 + y) * bw + wx0) * 4;
+                const dstOff = y * tw * 4;
+                trimmed.set(out.subarray(srcOff, srcOff + tw * 4), dstOff);
+            }
+            return { rgba: trimmed, w: tw, h: th };
+        }
+        return { rgba: out, w: bw, h: bh };
+    }
+
+    // -----------------------------------------------------------------------
+    // 3. Standardized Card Patch & Rank/Suit Feature Extractor
+    // -----------------------------------------------------------------------
+    function extractCardFeatures(rgba, imgW, imgH, box, opts) {
+        const o = opts || {};
+        const cfg = o.config || createDefaultConfig(o.modelType || 'infinite');
+        const cc = cfg.colorCalib || {};
+        const zoneKey = o.zoneKey || 'player';
+        const excludeBox = o.excludeBox || null;
+        const deskewAngle = typeof o.deskewAngle === 'number' ? o.deskewAngle : 0;
+
+        let localRgba = rgba;
+        let lw = imgW, lh = imgH;
+        let x0 = Math.max(0, Math.floor(box.x));
+        let y0 = Math.max(0, Math.floor(box.y));
+        let x1 = Math.min(imgW - 1, Math.ceil(box.x + box.w) - 1);
+        let y1 = Math.min(imgH - 1, Math.ceil(box.y + box.h) - 1);
+        let localExcl = excludeBox;
+
+        if (Math.abs(deskewAngle) >= 0.055) {
+            const rot = deskewRgbaPatch(rgba, imgW, imgH, box, deskewAngle);
+            localRgba = rot.rgba;
+            lw = rot.w;
+            lh = rot.h;
+            x0 = 0; y0 = 0; x1 = lw - 1; y1 = lh - 1;
+            localExcl = null;
+        }
+
+        const rw = x1 - x0 + 1;
+        const rh = y1 - y0 + 1;
+        if (rw < 6 || rh < 8) return null;
+        const area = rw * rh;
+
+        const paperLumMin = typeof cc.paperLumMin === 'number' ? cc.paperLumMin : 178;
+        const paperSatMax = typeof cc.paperSatMax === 'number' ? cc.paperSatMax : 44;
+        const feltGreenDelta = typeof cc.feltGreenDelta === 'number' ? cc.feltGreenDelta : 12;
+
+        const whiteMask = sharedScratch.u8('ef_white', area);
+        const inkMap = sharedScratch.f32('ef_ink', area);
+        const redChromaMap = sharedScratch.f32('ef_rchr', area);
+        const lums = sharedScratch.f32('ef_lums', area);
+        const intWhite = sharedScratch.i32('ef_intw', (rw + 1) * (rh + 1));
+        const neutHist = new Uint32Array(256);
+
+        let whiteCount = 0, brightSum = 0;
+        let borderWhite = 0, borderTot = 0;
+        let neutCount = 0;
+        const dimSatMax = Math.max(38, paperSatMax);
+
+        for (let ly = 0; ly < rh; ly++) {
+            const y = y0 + ly;
+            for (let lx = 0; lx < rw; lx++) {
+                const x = x0 + lx;
+                const p = ly * rw + lx;
+                if (localExcl &&
+                    x >= localExcl.x && x < localExcl.x + localExcl.w &&
+                    y >= localExcl.y && y < localExcl.y + localExcl.h) {
+                    lums[p] = 235;
+                    continue;
+                }
+                const idx = (y * lw + x) * 4;
+                const r = localRgba[idx], g = localRgba[idx + 1], b = localRgba[idx + 2];
+                const lum = pixelLum(r, g, b);
+                lums[p] = lum;
+                if (isWhitePaper(r, g, b, paperLumMin, paperSatMax)) {
+                    whiteMask[p] = 1;
+                    whiteCount++;
+                    brightSum += lum;
+                }
+                if (lum >= 112) {
+                    const mx = r > g ? (r > b ? r : b) : (g > b ? g : b);
+                    const mn = r < g ? (r < b ? r : b) : (g < b ? g : b);
+                    const isFelt = (g > r + feltGreenDelta && g > b + 6);
+                    const isSkin = (r > g + 16 && (r - b) > 30 && lum < 205);
+                    if ((mx - mn) <= dimSatMax && !isFelt && !isSkin) {
+                        const binL = Math.max(0, Math.min(255, Math.round(lum)));
+                        neutHist[binL]++;
+                        neutCount++;
+                    }
+                }
+                if (lx <= 1 || lx >= rw - 2 || ly <= 1 || ly >= rh - 2) {
+                    borderTot++;
+                    if (whiteMask[p]) borderWhite++;
+                }
+            }
+        }
+
+        // Adaptive local paper normalization for dimmed / sitting-out cards ("WAIT FOR NEXT GAME")
+        // where card paper is dimmed to lum ~140-176 instead of bright ~235 white.
+        let whiteFrac = whiteCount / Math.max(1, area);
+        if (whiteFrac < 0.24 && (neutCount / Math.max(1, area)) >= 0.22) {
+            const targetRank = Math.max(1, Math.floor(neutCount * 0.78));
+            let acc = 0, dimPaperLum = 0;
+            for (let b = 112; b < 256; b++) {
+                acc += neutHist[b];
+                if (acc >= targetRank) { dimPaperLum = b; break; }
+            }
+            if (dimPaperLum >= 124) {
+                const effPaperLumMin = Math.max(112, Math.round(dimPaperLum - 22));
+                whiteMask.fill(0, 0, area);
+                whiteCount = 0;
+                brightSum = 0;
+                borderWhite = 0;
+                for (let ly = 0; ly < rh; ly++) {
+                    const y = y0 + ly;
+                    for (let lx = 0; lx < rw; lx++) {
+                        const x = x0 + lx;
+                        const p = ly * rw + lx;
+                        if (localExcl &&
+                            x >= localExcl.x && x < localExcl.x + localExcl.w &&
+                            y >= localExcl.y && y < localExcl.y + localExcl.h) {
+                            continue;
+                        }
+                        const idx = (y * lw + x) * 4;
+                        const r = localRgba[idx], g = localRgba[idx + 1], b = localRgba[idx + 2];
+                        const lum = lums[p];
+                        const isFelt = (g > r + feltGreenDelta && g > b + 6);
+                        const isSkin = (r > g + 16 && (r - b) > 30 && lum < 205);
+                        if (!isFelt && !isSkin && isWhitePaper(r, g, b, effPaperLumMin, dimSatMax)) {
+                            whiteMask[p] = 1;
+                            whiteCount++;
+                            brightSum += lum;
+                        }
+                        if ((lx <= 1 || lx >= rw - 2 || ly <= 1 || ly >= rh - 2) && whiteMask[p]) {
+                            borderWhite++;
+                        }
+                    }
+                }
+                whiteFrac = whiteCount / Math.max(1, area);
+            }
+        }
+
+        if (!o.forceExtract) {
+            const minWPx = typeof o.minWhitePx === 'number' ? o.minWhitePx : 36;
+            const minWFrac = typeof o.minWhiteFrac === 'number' ? o.minWhiteFrac : 0.20;
+            if (whiteCount < minWPx || whiteFrac < minWFrac) return null;
+        }
+
+        const paperLum = whiteCount > 0 ? (brightSum / whiteCount) : 232;
+        const dimScale = Math.min(1.0, Math.max(0.55, paperLum / 225));
+        const blackLumOff = typeof cc.blackLumOffset === 'number' ? cc.blackLumOffset : 44;
+        const effBlackOff = Math.max(24, Math.round(blackLumOff * dimScale));
+        const inkLumCutoff = Math.min(196, paperLum - Math.max(20, Math.round((blackLumOff - 8) * dimScale)));
+        const darkInkCutoff = Math.min(154, paperLum - Math.max(32, Math.round((blackLumOff + 14) * dimScale)));
+        const baseRedMinR = typeof cc.redMinR === 'number' ? cc.redMinR : 100;
+        const baseRednessMin = typeof cc.rednessMin === 'number' ? cc.rednessMin : 28;
+        const redMinR = Math.max(66, Math.round(baseRedMinR * dimScale));
+        const rednessMin = Math.max(16, Math.round(baseRednessMin * dimScale));
+        const redSatMin = Math.max(0.16, (typeof cc.redSatMin === 'number' ? cc.redSatMin : 0.21) * Math.max(0.82, dimScale));
+        const redLumMax = paperLum - Math.max(11, Math.round(16 * dimScale));
+        const redNormDenom = Math.max(44, 80 * dimScale);
+
+        // O(1) integral-image white-paper enclosure check (replaces O(W*H*span) directional loops!)
+        buildIntegralU8(whiteMask, rw, rh, intWhite);
+        const cardInterior = sharedScratch.u8('ef_int', area);
+        const spanX = Math.min(12, Math.max(5, Math.round(rw * 0.44)));
+        const spanY = Math.min(14, Math.max(6, Math.round(rh * 0.38)));
+        let interiorCount = 0;
+
+        for (let ly = 0; ly < rh; ly++) {
+            for (let lx = 0; lx < rw; lx++) {
+                const p = ly * rw + lx;
+                if (whiteMask[p]) {
+                    cardInterior[p] = 1;
+                    interiorCount++;
+                    continue;
+                }
+                const wL = rectSumIntegral(intWhite, rw, rh, lx - spanX, ly, lx - 1, ly) > 0;
+                const wR = wL && rectSumIntegral(intWhite, rw, rh, lx + 1, ly, lx + spanX, ly) > 0;
+                if (wL && wR) {
+                    cardInterior[p] = 1;
+                    interiorCount++;
+                    continue;
+                }
+                const wU = rectSumIntegral(intWhite, rw, rh, lx, ly - spanY, lx, ly - 1) > 0;
+                const wD = wU && rectSumIntegral(intWhite, rw, rh, lx, ly + 1, lx, ly + spanY) > 0;
+                if (wU && wD) {
+                    cardInterior[p] = 1;
+                    interiorCount++;
+                }
+            }
+        }
+
+        // Measure ink & chroma
+        let redInk = 0, blackInk = 0, sumRedness = 0, sumSat = 0, inkPxCount = 0;
+        let edgeGradSum = 0;
+
+        for (let ly = 0; ly < rh; ly++) {
+            const y = y0 + ly;
+            for (let lx = 0; lx < rw; lx++) {
+                const p = ly * rw + lx;
+                if (lx > 0 && ly > 0) {
+                    edgeGradSum += Math.abs(lums[p] - lums[p - 1]) + Math.abs(lums[p] - lums[p - rw]);
+                }
+                if (!cardInterior[p]) continue;
+                const x = x0 + lx;
+                if (localExcl &&
+                    x >= localExcl.x && x < localExcl.x + localExcl.w &&
+                    y >= localExcl.y && y < localExcl.y + localExcl.h) {
+                    continue;
+                }
+                const idx = (y * lw + x) * 4;
+                const r = localRgba[idx], g = localRgba[idx + 1], b = localRgba[idx + 2];
+                const lum = lums[p];
+                if (g > r + feltGreenDelta && g > b + 6) continue;
+
+                const maxGB = g > b ? g : b;
+                const redness = r - maxGB;
+                const mx = r > maxGB ? r : maxGB;
+                const mn = r < g ? (r < b ? r : b) : (g < b ? g : b);
+                const sat = mx > 0 ? (mx - mn) / mx : 0;
+
+                const isRed = (r >= redMinR && redness >= rednessMin && sat >= redSatMin && lum < redLumMax);
+                const isBlk = (lum <= inkLumCutoff && redness < rednessMin - 4);
+
+                if (isRed) {
+                    const w = Math.min(1.0, Math.max(0.35, (redness - (rednessMin - 10)) / redNormDenom));
+                    redInk += w;
+                    inkMap[p] = w;
+                    redChromaMap[p] = Math.min(1.0, redness / Math.max(55, 95 * dimScale));
+                    sumRedness += redness;
+                    sumSat += sat;
+                    inkPxCount++;
+                } else if (isBlk) {
+                    const w = Math.min(1.0, Math.max(0.25, (paperLum - lum) / Math.max(36, paperLum - 28)));
+                    if (lum <= darkInkCutoff) blackInk += w;
+                    inkMap[p] = w;
+                    redChromaMap[p] = Math.max(-1.0, (redness - 10) / 50);
+                    sumRedness += redness;
+                    sumSat += sat;
+                    inkPxCount++;
+                }
+            }
+        }
+
+        const totalInk = redInk + blackInk;
+        const minInk = typeof o.minInk === 'number' ? o.minInk : 12.0;
+        if (!o.forceExtract && totalInk < minInk) return null;
+
+        const redRatio = totalInk > 1e-4 ? (redInk / totalInk) : 0;
+        const redThresh = typeof cc.redRatioRed === 'number' ? cc.redRatioRed : 0.38;
+        const blkThresh = typeof cc.redRatioBlack === 'number' ? cc.redRatioBlack : 0.24;
+        let color = null;
+        let colorConf = 0.5;
+        if (redRatio >= redThresh) {
+            color = 'R';
+            colorConf = Math.min(0.999, 0.58 + (redRatio - redThresh) / Math.max(0.15, 1 - redThresh) * 0.42);
+        } else if (redRatio <= blkThresh) {
+            color = 'B';
+            colorConf = Math.min(0.999, 0.58 + (blkThresh - redRatio) / Math.max(0.10, blkThresh) * 0.42);
+        } else if (o.forceExtract) {
+            color = redRatio >= 0.31 ? 'R' : 'B';
+            colorConf = 0.52;
+        } else {
+            return null;
+        }
+
+        // Binarize ink for connected-component glyph/pip isolation
+        const bin = sharedScratch.u8('ef_bin', area);
+        const binBlkCut = paperLum - Math.max(24, effBlackOff);
+        for (let ly = 0; ly < rh; ly++) {
+            const y = y0 + ly;
+            for (let lx = 0; lx < rw; lx++) {
+                const p = ly * rw + lx;
+                if (!cardInterior[p]) continue;
+                const x = x0 + lx;
+                if (localExcl &&
+                    x >= localExcl.x && x < localExcl.x + localExcl.w &&
+                    y >= localExcl.y && y < localExcl.y + localExcl.h) {
+                    continue;
+                }
+                const idx = (y * lw + x) * 4;
+                const r = localRgba[idx], g = localRgba[idx + 1], b = localRgba[idx + 2];
+                const lum = lums[p];
+                const redness = r - (g > b ? g : b);
+                if (color === 'R') {
+                    if (r >= redMinR && redness >= rednessMin && lum < redLumMax) bin[p] = 1;
+                } else {
+                    if (lum <= binBlkCut && redness < rednessMin) bin[p] = 1;
+                }
+            }
+        }
+
+        const vis = sharedScratch.u8('ef_vis', area);
+        const qx = sharedScratch.i32('ef_qx', area);
+        const qy = sharedScratch.i32('ef_qy', area);
+        const blobs = [];
+        const dx8 = [-1, 0, 1, -1, 1, -1, 0, 1];
+        const dy8 = [-1, -1, -1, 0, 0, 1, 1, 1];
+
+        for (let sy = 0; sy < rh; sy++) {
+            for (let sx = 0; sx < rw; sx++) {
+                const sIdx = sy * rw + sx;
+                if (!bin[sIdx] || vis[sIdx]) continue;
+                let head = 0, tail = 0;
+                qx[tail] = sx; qy[tail] = sy; tail++;
+                vis[sIdx] = 1;
+                let bx0 = sx, bx1 = sx, by0 = sy, by1 = sy, bArea = 0;
+                const pixels = [];
+                while (head < tail) {
+                    const cx = qx[head], cy = qy[head]; head++;
+                    bArea++;
+                    pixels.push(cx, cy);
+                    if (cx < bx0) bx0 = cx;
+                    if (cx > bx1) bx1 = cx;
+                    if (cy < by0) by0 = cy;
+                    if (cy > by1) by1 = cy;
+                    for (let d = 0; d < 8; d++) {
+                        const nx = cx + dx8[d], ny = cy + dy8[d];
+                        if (nx < 0 || nx >= rw || ny < 0 || ny >= rh) continue;
+                        const nIdx = ny * rw + nx;
+                        if (bin[nIdx] && !vis[nIdx]) {
+                            vis[nIdx] = 1;
+                            qx[tail] = nx; qy[tail] = ny; tail++;
+                        }
+                    }
+                }
+                const bw = bx1 - bx0 + 1;
+                const bh = by1 - by0 + 1;
+                if (bArea >= 5 && bw >= 2 && bh >= 4) {
+                    const holes = countComponentHoles(pixels, bx0, by0, bw, bh);
+                    blobs.push({ bx0, by0, bx1, by1, bw, bh, area: bArea, holes, pixels });
+                }
+            }
+        }
+
+        if (!o.forceExtract && blobs.length === 0) return null;
+
+        const zoneAnchor = o.customAnchors || (cfg.anchors && cfg.anchors[zoneKey]) || null;
+        const isNarrowStrip = (rw < rh * 0.58);
+
+        // Split fused Rank+Suit wide blobs (common on Evolution '10♠', '10♣', '10♥' where '0' and the
+        // top-right suit pip bridge via anti-aliasing, OR where bottom-left '♣' bridges into the
+        // bottom-right inverted '0' — including on narrow dealer strips and excludeBox-clipped cards!).
+        if (blobs.length > 0) {
+            const unsplit = [];
+            const makeBlobFromPixels = (pxList) => {
+                if (pxList.length < 10) return null; // 5 pixels * 2 coords
+                let bx0 = rw, by0 = rh, bx1 = -1, by1 = -1;
+                for (let k = 0; k < pxList.length; k += 2) {
+                    const cx = pxList[k], cy = pxList[k + 1];
+                    if (cx < bx0) bx0 = cx;
+                    if (cx > bx1) bx1 = cx;
+                    if (cy < by0) by0 = cy;
+                    if (cy > by1) by1 = cy;
+                }
+                const bw = bx1 - bx0 + 1, bh = by1 - by0 + 1;
+                if (bw < 2 || bh < 4) return null;
+                const holes = countComponentHoles(pxList, bx0, by0, bw, bh);
+                return { bx0, by0, bx1, by1, bw, bh, area: pxList.length >> 1, holes, pixels: pxList };
+            };
+            const evalValleyCol = (b, x, preferX) => {
+                let inkSum = 0, darkCnt = 0;
+                let firstInkY = -1, lastInkY = -1;
+                for (let y = b.by0; y <= b.by1; y++) {
+                    const p = y * rw + x;
+                    if (bin[p]) {
+                        inkSum += inkMap[p];
+                        if (lums[p] <= darkInkCutoff || (color === 'R' && inkMap[p] >= 0.72)) darkCnt++;
+                        if (firstInkY < 0) firstInkY = y;
+                        lastInkY = y;
+                    }
+                }
+                let whiteInside = 0;
+                if (firstInkY >= 0 && lastInkY > firstInkY + 1) {
+                    for (let y = firstInkY + 1; y < lastInkY; y++) {
+                        if (!bin[y * rw + x]) whiteInside++;
+                    }
+                }
+                // Strongly penalize cutting vertically through an enclosed digit loop (e.g. hollow middle of '0', '8', 'Q')
+                const nearTop = firstInkY >= 0 && firstInkY <= b.by0 + Math.max(2, Math.round(b.bh * 0.30));
+                const nearBot = lastInkY >= 0 && lastInkY >= b.by1 - Math.max(2, Math.round(b.bh * 0.30));
+                const cutsLoop = (whiteInside >= 2 && nearTop && nearBot);
+                const fullVertStroke = (firstInkY >= 0 && (lastInkY - firstInkY + 1) >= b.bh * 0.68 && whiteInside === 0);
+                const cost = inkSum * 10 + darkCnt * 6 + (cutsLoop ? 60 : 0) + (fullVertStroke ? 14 : 0) + Math.abs(x - preferX) * 0.20;
+                return { cost, darkCnt, cutsLoop };
+            };
+            for (const b of blobs) {
+                const inTop = (0.5 * (b.by0 + b.by1)) < rh * 0.50;
+                const isTopFused = (
+                    !isNarrowStrip && inTop &&
+                    b.bw > rw * 0.56 && b.bw >= b.bh * 1.48 &&
+                    b.bx0 < rw * 0.35 && b.bx1 > rw * 0.65 && b.bh <= rh * 0.65
+                );
+                const isBotFullFused = (
+                    !isNarrowStrip && !inTop &&
+                    b.bw > rw * 0.55 && b.bw >= b.bh * 1.38 &&
+                    b.bx0 < rw * 0.35 && b.bx1 > rw * 0.65 && b.bh <= rh * 0.55
+                );
+                // Partial bottom fusion: bottom-left pip (e.g. '♣') bridged into the left vertical arc of
+                // bottom-right '0' on excludeBox-clipped player cards (bw/bh >= 1.38) or narrow dealer strips.
+                // Requiring rb.bh >= 0.72 * b.bh below prevents ever slicing off a standalone '♣' right lobe!
+                const isBotPartialFused = (
+                    !isBotFullFused && !inTop &&
+                    b.by0 >= rh * 0.46 && b.bh >= 6 && b.bh <= rh * 0.50 &&
+                    b.bx0 < rw * 0.38 &&
+                    (b.bw >= b.bh * 1.38 || (isNarrowStrip && b.bx1 >= rw - 2 && b.bw >= b.bh * 1.15))
+                );
+
+                if (isTopFused || isBotFullFused || isBotPartialFused) {
+                    let srchLo, srchHi, preferX;
+                    if (isTopFused) {
+                        srchLo = Math.max(b.bx0 + Math.max(4, Math.round(b.bh * 0.45)), Math.round(rw * 0.42));
+                        srchHi = Math.min(b.bx1 - 2, Math.round(rw * 0.88));
+                        preferX = Math.min(rw * 0.60, Math.max(rw * 0.52, b.bx0 + b.bh * 1.15));
+                    } else if (isBotFullFused) {
+                        srchLo = Math.max(b.bx0 + Math.max(4, Math.round(b.bh * 0.55)), Math.round(rw * 0.28));
+                        srchHi = Math.min(b.bx1 - 3, Math.round(rw * 0.65));
+                        preferX = Math.min(rw * 0.46, b.bx0 + b.bh * 0.92);
+                    } else {
+                        srchLo = Math.max(b.bx0 + Math.round(b.bh * 0.68), b.bx0 + 5);
+                        srchHi = Math.min(b.bx1 - 2, Math.round(b.bx0 + b.bh * 1.22));
+                        preferX = b.bx0 + b.bh * 0.92;
+                    }
+                    if (srchLo <= srchHi) {
+                        let bestX = Math.round(preferX);
+                        let bestEval = { cost: 1e18, darkCnt: 999, cutsLoop: true };
+                        for (let x = srchLo; x <= srchHi; x++) {
+                            const ev = evalValleyCol(b, x, preferX);
+                            if (ev.cost < bestEval.cost) {
+                                bestEval = ev;
+                                bestX = x;
+                            }
+                        }
+                        // For partial bottom fusion, require a genuine thin bridge (not a solid single glyph!)
+                        const partialOk = !isBotPartialFused || (!bestEval.cutsLoop && bestEval.darkCnt <= Math.max(3, Math.floor(b.bh * 0.52)));
+                        if (partialOk) {
+                            const leftPx = [], rightPx = [];
+                            for (let k = 0; k < b.pixels.length; k += 2) {
+                                const cx = b.pixels[k], cy = b.pixels[k + 1];
+                                if (cx < bestX) { leftPx.push(cx, cy); }
+                                else if (cx > bestX) { rightPx.push(cx, cy); }
+                            }
+                            const lb = makeBlobFromPixels(leftPx);
+                            const rb = makeBlobFromPixels(rightPx);
+                            // For partial bottom fusion, ensure the right half is a tall intruding digit stroke (e.g. '0'),
+                            // NOT the short middle right lobe of a standalone '♣'!
+                            const partialRbOk = !isBotPartialFused || (rb && rb.bh >= Math.round(b.bh * 0.60) && rb.by0 <= b.by0 + Math.max(2, Math.round(b.bh * 0.28)));
+                            if (lb && rb && partialRbOk) {
+                                unsplit.push(lb, rb);
+                                continue;
+                            } else if (lb && isTopFused &&
+                                       lb.bw >= Math.max(4, Math.round(b.bh * 0.65)) && b.bx1 >= rw - 2) {
+                                // Cleanly shed a tiny 1-2px right-edge intruder sliver fused to the right edge
+                                unsplit.push(lb);
+                                continue;
+                            }
+                        }
+                    }
+                }
+                unsplit.push(b);
+            }
+            blobs.length = 0;
+            for (const b of unsplit) blobs.push(b);
+        }
+        blobs.sort((a, b) => (a.by0 - b.by0) || (a.bx0 - b.bx0));
+
+        // Helper used only when an explicit user/zone anchor box covers edge-touching ink
+        // that cardInterior clipped off (e.g., top-edge rank digits or bottom-edge stacked pips).
+        const sampleExplicitPixel = (lx, ly, allowAnyInk) => {
+            const p = ly * rw + lx;
+            if (cardInterior[p]) {
+                return {
+                    ink: bin[p] ? Math.max(0.70, inkMap[p]) : (inkMap[p] * 0.40),
+                    chr: redChromaMap[p]
+                };
+            }
+            const x = x0 + lx, y = y0 + ly;
+            const idx = (y * lw + x) * 4;
+            const r = localRgba[idx], g = localRgba[idx + 1], b = localRgba[idx + 2];
+            const lum = lums[p];
+            if (g > r + feltGreenDelta && g > b + 6) return { ink: 0, chr: 0 };
+            const maxGB = g > b ? g : b;
+            const redness = r - maxGB;
+            const mx = r > maxGB ? r : maxGB;
+            const mn = r < g ? (r < b ? r : b) : (g < b ? g : b);
+            const sat = mx > 0 ? (mx - mn) / mx : 0;
+            const isRedPx = (r >= redMinR && redness >= rednessMin && sat >= redSatMin && lum < redLumMax);
+            const isBlkPx = (lum <= inkLumCutoff && redness < rednessMin);
+            if ((color === 'R' || allowAnyInk) && isRedPx) {
+                return {
+                    ink: Math.min(1.0, Math.max(0.65, (redness - (rednessMin - 10)) / redNormDenom)),
+                    chr: Math.min(1.0, redness / Math.max(55, 95 * dimScale))
+                };
+            }
+            if ((color === 'B' || allowAnyInk) && isBlkPx) {
+                const w = Math.min(1.0, Math.max(0.25, (paperLum - lum) / Math.max(36, paperLum - 28)));
+                const strong = lum <= binBlkCut;
+                return {
+                    ink: strong ? Math.max(0.70, w) : (w * 0.45),
+                    chr: Math.max(-1.0, (redness - 10) / 50)
+                };
+            }
+            return { ink: 0, chr: color === 'R' ? Math.min(1.0, redness / Math.max(55, 95 * dimScale)) : Math.max(-1.0, (redness - 10) / 50) };
+        };
+
+        // --- A. Locate Rank Sub-Box & Extract 20x24 Rank Features ---
+        let rankBox = null;
+        let usedExplicitRankAnchor = false;
+        let rankBlobCount = 0;
+        let rankHoleCount = 0;
+
+        if (zoneAnchor && Array.isArray(zoneAnchor.rank) && zoneAnchor.rank.length === 4) {
+            const ar = zoneAnchor.rank;
+            const rx0 = Math.max(0, Math.min(rw - 2, Math.floor(ar[0] * rw)));
+            const ry0 = Math.max(0, Math.min(rh - 2, Math.floor(ar[1] * rh)));
+            const rx1 = Math.min(rw - 1, Math.max(rx0 + 1, Math.ceil((ar[0] + ar[2]) * rw) - 1));
+            const ry1 = Math.min(rh - 1, Math.max(ry0 + 1, Math.ceil((ar[1] + ar[3]) * rh) - 1));
+            if (rx1 > rx0 && ry1 > ry0) {
+                rankBox = { x0: rx0, y0: ry0, x1: rx1, y1: ry1 };
+                usedExplicitRankAnchor = true;
+                for (const b of blobs) {
+                    const cx = 0.5 * (b.bx0 + b.bx1), cy = 0.5 * (b.by0 + b.by1);
+                    if (cx >= rx0 && cx <= rx1 && cy >= ry0 && cy <= ry1) {
+                        rankBlobCount++;
+                        rankHoleCount += b.holes;
+                    }
+                }
+            }
+        }
+
+        if (!rankBox && blobs.length > 0) {
+            // Find primary top-left rank glyph blob (allowing narrow '1' of '10' with bw >= 2!)
+            let primary = null;
+            let bestScore = -1e9;
+            for (const b of blobs) {
+                if (b.by0 > rh * 0.48) continue;
+                if (!isNarrowStrip && b.bx0 > rw * 0.52) continue;
+                if (b.bh < Math.max(5, rh * 0.12) || b.bh > rh * 0.68) continue;
+                const sc = -b.by0 * 1.8 - b.bx0 * 1.3 + Math.min(18, b.bh) * 0.9;
+                if (sc > bestScore) {
+                    bestScore = sc;
+                    primary = b;
+                }
+            }
+            if (!primary && !isNarrowStrip) {
+                // Top-left is covered (e.g., card buried under a hit/bust card above-left):
+                // fall back to the bottom-right 180°-rotated rank corner before picking a top-right suit pip!
+                let brScore = -1e9;
+                for (const b of blobs) {
+                    const cx = 0.5 * (b.bx0 + b.bx1), cy = 0.5 * (b.by0 + b.by1);
+                    if (cx < rw * 0.45 || cy < rh * 0.48) continue;
+                    if (b.bh < Math.max(5, rh * 0.12) || b.bh > rh * 0.68) continue;
+                    const sc = b.by1 * 1.5 + b.bx1 * 1.2 + Math.min(18, b.bh) * 0.9;
+                    if (sc > brScore) {
+                        brScore = sc;
+                        primary = b;
+                    }
+                }
+            }
+            if (!primary) primary = blobs[0];
+            let rx0 = primary.bx0, ry0 = primary.by0, rx1 = primary.bx1, ry1 = primary.by1;
+            rankBlobCount = 1;
+            rankHoleCount = primary.holes;
+
+            // Group adjacent second digit for '10' (either immediately right for upright '10',
+            // or left if primary landed on '0' or bottom-right inverted '10'), while refusing
+            // to merge with the top-right / bottom-left suit pip!
+            const primaryInTopHalf = (0.5 * (primary.by0 + primary.by1)) < rh * 0.50;
+            for (const nb of blobs) {
+                if (nb === primary) continue;
+                const topAlign = Math.abs(nb.by0 - primary.by0) <= Math.max(4, primary.bh * 0.32);
+                const botAlign = Math.abs(nb.by1 - primary.by1) <= Math.max(4, primary.bh * 0.32);
+                const hMatch = Math.abs(nb.bh - primary.bh) <= Math.max(5, primary.bh * 0.40);
+                if (!(topAlign || botAlign) || !hMatch) continue;
+
+                const gapRight = nb.bx0 - rx1;
+                const gapLeft = rx0 - nb.bx1;
+                const maxGap = Math.max(5, Math.round(primary.bh * 0.40));
+                const isRight = (gapRight >= -1 && gapRight <= maxGap);
+                const isLeft = (gapLeft >= -1 && gapLeft <= maxGap);
+                if (!isRight && !isLeft) continue;
+
+                // Never merge a top-left rank with the top-right suit pip (which sits past 68% width)
+                // or a bottom-right inverted rank with the bottom-left suit pip (before 32% width)
+                if (!isNarrowStrip) {
+                    if (primaryInTopHalf && isRight && nb.bx1 > rw * 0.68) continue;
+                    if (!primaryInTopHalf && isLeft && nb.bx0 < rw * 0.32) continue;
+                }
+
+                const totalW = Math.max(rx1, nb.bx1) - Math.min(rx0, nb.bx0) + 1;
+                const refH = Math.max(primary.bh, nb.bh);
+                if (totalW <= refH * 2.15) {
+                    rx0 = Math.min(rx0, nb.bx0);
+                    ry0 = Math.min(ry0, nb.by0);
+                    rx1 = Math.max(rx1, nb.bx1);
+                    ry1 = Math.max(ry1, nb.by1);
+                    rankBlobCount++;
+                    rankHoleCount += nb.holes;
+                    break;
+                }
+            }
+            rankBox = { x0: rx0, y0: ry0, x1: rx1, y1: ry1 };
+        }
+
+        const rank20x24 = new Float32Array(RANK_PIXELS);
+        const rankFeat = new Float32Array(RANK_FEAT_DIM);
+        let rankInverted = false;
+        if (rankBox) {
+            const rCx = 0.5 * (rankBox.x0 + rankBox.x1);
+            const rCy = 0.5 * (rankBox.y0 + rankBox.y1);
+            if (typeof o.rankFlip180 === 'boolean') {
+                rankInverted = o.rankFlip180;
+            } else {
+                rankInverted = !o.noBottomFlip && !isNarrowStrip && (rCx >= rw * 0.48) && (rCy >= rh * 0.50);
+            }
+            const pad = usedExplicitRankAnchor ? 0 : 1;
+            const sx0 = Math.max(0, rankBox.x0 - pad);
+            const sy0 = Math.max(0, rankBox.y0 - pad);
+            const sx1 = Math.min(rw - 1, rankBox.x1 + pad);
+            const sy1 = Math.min(rh - 1, rankBox.y1 + pad);
+            const gw = sx1 - sx0 + 1, gh = sy1 - sy0 + 1;
+            const sub = new Float32Array(gw * gh);
+            let subMass = 0;
+            for (let yy = 0; yy < gh; yy++) {
+                for (let xx = 0; xx < gw; xx++) {
+                    const lx = sx0 + xx, ly = sy0 + yy;
+                    const p = ly * rw + lx;
+                    const val = usedExplicitRankAnchor
+                        ? sampleExplicitPixel(lx, ly, false).ink
+                        : (bin[p] ? Math.max(0.70, inkMap[p]) : (inkMap[p] * 0.40));
+                    sub[yy * gw + xx] = val;
+                    subMass += val;
+                }
+            }
+            if (usedExplicitRankAnchor && subMass < 2.0) {
+                for (let yy = 0; yy < gh; yy++) {
+                    for (let xx = 0; xx < gw; xx++) {
+                        sub[yy * gw + xx] = sampleExplicitPixel(sx0 + xx, sy0 + yy, true).ink;
+                    }
+                }
+            }
+            let resized = cropResizePreserveAspect(sub, gw, gh, RANK_W, RANK_H, 2);
+            if (rankInverted) {
+                const flip = new Float32Array(RANK_PIXELS);
+                for (let y = 0; y < RANK_H; y++) {
+                    for (let x = 0; x < RANK_W; x++) {
+                        flip[y * RANK_W + x] = resized[(RANK_H - 1 - y) * RANK_W + (RANK_W - 1 - x)];
+                    }
+                }
+                resized = flip;
+            }
+            rank20x24.set(resized);
+            const normR = normalizeVec(resized);
+            rankFeat.set(normR, 0);
+
+            // Compute 10 topological & geometric rank descriptors
+            let topM = 0, leftM = 0, midM = 0, totM = 0, symDiff = 0;
+            for (let y = 0; y < RANK_H; y++) {
+                for (let x = 0; x < RANK_W; x++) {
+                    const v = rank20x24[y * RANK_W + x];
+                    totM += v;
+                    if (y < (RANK_H >> 1)) topM += v;
+                    if (x < (RANK_W >> 1)) leftM += v;
+                    if (y >= 9 && y <= 14) midM += v;
+                    if (x < (RANK_W >> 1)) {
+                        symDiff += Math.abs(v - rank20x24[y * RANK_W + (RANK_W - 1 - x)]);
+                    }
+                }
+            }
+            const rawW = rankBox.x1 - rankBox.x0 + 1;
+            const rawH = Math.max(1, rankBox.y1 - rankBox.y0 + 1);
+            const off = RANK_PIXELS;
+            const auxScale = 0.14; // Balanced with unit-norm 480-px glyph vector
+            rankFeat[off + 0] = (Math.min(2.2, rawW / rawH) / 2.2) * auxScale;
+            rankFeat[off + 1] = (rankBlobCount >= 2 ? 1.0 : 0.0) * auxScale * 0.6;
+            rankFeat[off + 2] = (rankHoleCount === 1 ? 1.0 : 0.0) * auxScale;
+            rankFeat[off + 3] = (rankHoleCount >= 2 ? 1.0 : 0.0) * auxScale;
+            rankFeat[off + 4] = (rankHoleCount === 0 ? 1.0 : 0.0) * auxScale;
+            rankFeat[off + 5] = (totM > 1e-4 ? (topM / totM) : 0.5) * auxScale;
+            rankFeat[off + 6] = (totM > 1e-4 ? (leftM / totM) : 0.5) * auxScale;
+            rankFeat[off + 7] = (totM > 1e-4 ? (midM / totM) : 0.25) * auxScale;
+            rankFeat[off + 8] = (totM / RANK_PIXELS) * auxScale;
+            rankFeat[off + 9] = (totM > 1e-4 ? Math.max(0, 1 - symDiff / totM) : 0.5) * auxScale;
+        }
+
+        // --- B. Locate Suit Pip Sub-Box & Extract 16x16 Suit + Chroma Features ---
+        // Supports ALL card layouts:
+        //   1. Below-rank pip (Classic physical cards + Infinite narrow Dealer strips)
+        //   2. Top-right upright pip (Infinite full 2D overlay cards)
+        //   3. Bottom-left / bottom-half 180°-inverted pip (covered top corners)
+        let suitBox = null;
+        let usedExplicitSuitAnchor = false;
+        let suitInverted = false;
+        const minPipPx = typeof o.minPipPx === 'number' ? o.minPipPx : 5;
+
+        if (zoneAnchor && Array.isArray(zoneAnchor.suit) && zoneAnchor.suit.length === 4) {
+            const as = zoneAnchor.suit;
+            const sx0 = Math.max(0, Math.min(rw - 2, Math.floor(as[0] * rw)));
+            const sy0 = Math.max(0, Math.min(rh - 2, Math.floor(as[1] * rh)));
+            const sx1 = Math.min(rw - 1, Math.max(sx0 + 1, Math.ceil((as[0] + as[2]) * rw) - 1));
+            const sy1 = Math.min(rh - 1, Math.max(sy0 + 1, Math.ceil((as[1] + as[3]) * rh) - 1));
+            if (sx1 > sx0 && sy1 > sy0) {
+                suitBox = { x0: sx0, y0: sy0, x1: sx1, y1: sy1 };
+                usedExplicitSuitAnchor = true;
+                suitInverted = !o.noBottomFlip && (((sy0 + sy1) * 0.5) >= rh * 0.56);
+            }
+        }
+
+        if (!suitBox && blobs.length > 0) {
+            let bestPip = null;
+            let bestPipScore = -1e9;
+            for (const b of blobs) {
+                if (b.bw < minPipPx || b.bh < minPipPx) continue;
+                // Skip blobs that belong to the extracted rankBox!
+                if (rankBox) {
+                    const cx = 0.5 * (b.bx0 + b.bx1), cy = 0.5 * (b.by0 + b.by1);
+                    if (cx >= rankBox.x0 - 1 && cx <= rankBox.x1 + 1 &&
+                        cy >= rankBox.y0 - 1 && cy <= rankBox.y1 + 1) {
+                        continue;
+                    }
+                }
+                const aspect = b.bw / b.bh;
+                if (aspect < 0.52 || aspect > 1.65) continue;
+                const fill = b.area / (b.bw * b.bh);
+                if (fill < 0.30 || fill > 0.94) continue;
+                if (b.holes >= 2) continue;
+
+                let posScore = -10;
+                const rankInTopHalf = rankBox && (0.5 * (rankBox.y0 + rankBox.y1) < rh * 0.50);
+                // Case 1: Directly below rankBox (Classic index corner OR Infinite narrow strip!)
+                if (rankBox && b.by0 >= rankBox.y1 - 2 && b.by0 <= Math.min(rh * 0.72, rankBox.y1 + rankBox.y1 - rankBox.y0 + 18) &&
+                    Math.abs(0.5 * (b.bx0 + b.bx1) - 0.5 * (rankBox.x0 + rankBox.x1)) <= Math.max(8, rw * 0.28)) {
+                    posScore = 2.6;
+                } else if (isNarrowStrip && b.by0 >= rh * 0.38) {
+                    posScore = 2.4;
+                } else if (!isNarrowStrip && b.bx0 >= rw * 0.42 && b.by0 <= rh * 0.20 &&
+                           (!rankInTopHalf || Math.abs(b.by0 - rankBox.y0) <= Math.max(5, rh * 0.16))) {
+                    // Case 2a: True top-right upright corner pip (aligned with top-left rank)
+                    posScore = 2.4;
+                } else if (!isNarrowStrip && b.bx0 <= rw * 0.48 && b.by0 >= rh * 0.46) {
+                    // Case 3: Bottom-left inverted pip (preferred over mid-right intruder from overlapping Card #2!)
+                    posScore = 2.1;
+                } else if (!isNarrowStrip && b.bx0 >= rw * 0.34 && b.by0 <= rh * 0.44) {
+                    // Case 2b: Mid-right fallback pip (only if no top-right or bottom-left pip exists)
+                    posScore = 1.4;
+                }
+                if (posScore < 0) continue;
+
+                const holePen = b.holes === 1 ? -0.6 : 0;
+                const sqScore = 1.0 - Math.abs(aspect - 0.96);
+                const sc = posScore + sqScore + Math.min(0.6, b.area / 110) + holePen;
+                if (sc > bestPipScore) {
+                    bestPipScore = sc;
+                    bestPip = b;
+                }
+            }
+            if (bestPip) {
+                suitBox = { x0: bestPip.bx0, y0: bestPip.by0, x1: bestPip.bx1, y1: bestPip.by1 };
+                // Bottom-half pip (not immediately under top-left rank) is 180° inverted
+                const isDirectlyUnderRank = rankBox && bestPip.by0 <= (rankBox.y1 + Math.max(10, (rankBox.y1 - rankBox.y0) * 1.15)) && bestPip.by0 < rh * 0.55;
+                suitInverted = !o.noBottomFlip && !isDirectlyUnderRank && (bestPip.by0 >= rh * 0.48);
+            }
+        }
+
+        let suit16x16 = new Float32Array(SUIT_PIXELS);
+        const chroma8x8 = new Float32Array(CHROMA_PIXELS);
+        const suitFeat = new Float32Array(SUIT_FEAT_DIM);
+
+        if (suitBox) {
+            const pad = usedExplicitSuitAnchor ? 0 : 1;
+            const sx0 = Math.max(0, suitBox.x0 - pad);
+            const sy0 = Math.max(0, suitBox.y0 - pad);
+            const sx1 = Math.min(rw - 1, suitBox.x1 + pad);
+            const sy1 = Math.min(rh - 1, suitBox.y1 + pad);
+            const sw = sx1 - sx0 + 1, sh = sy1 - sy0 + 1;
+            const sub = new Float32Array(sw * sh);
+            const subChr = new Float32Array(sw * sh);
+            let suitSubMass = 0;
+            for (let yy = 0; yy < sh; yy++) {
+                for (let xx = 0; xx < sw; xx++) {
+                    const lx = sx0 + xx, ly = sy0 + yy;
+                    const p = ly * rw + lx;
+                    if (usedExplicitSuitAnchor) {
+                        const sp = sampleExplicitPixel(lx, ly, false);
+                        sub[yy * sw + xx] = sp.ink;
+                        subChr[yy * sw + xx] = sp.chr;
+                        suitSubMass += sp.ink;
+                    } else {
+                        const val = bin[p] ? Math.max(0.65, inkMap[p]) : (inkMap[p] * 0.45);
+                        sub[yy * sw + xx] = val;
+                        subChr[yy * sw + xx] = redChromaMap[p];
+                        suitSubMass += val;
+                    }
+                }
+            }
+            if (usedExplicitSuitAnchor && suitSubMass < 1.5) {
+                for (let yy = 0; yy < sh; yy++) {
+                    for (let xx = 0; xx < sw; xx++) {
+                        const sp = sampleExplicitPixel(sx0 + xx, sy0 + yy, true);
+                        sub[yy * sw + xx] = sp.ink;
+                        subChr[yy * sw + xx] = sp.chr;
+                    }
+                }
+            }
+            if (suitBox && typeof o.suitFlip180 === 'boolean') {
+                suitInverted = o.suitFlip180;
+            }
+            suit16x16 = cropResizeStretch(sub, sw, sh, SUIT_N, SUIT_N);
+            if (suitInverted) {
+                const flip = new Float32Array(SUIT_PIXELS);
+                for (let y = 0; y < SUIT_N; y++) {
+                    for (let x = 0; x < SUIT_N; x++) {
+                        flip[y * SUIT_N + x] = suit16x16[(SUIT_N - 1 - y) * SUIT_N + (SUIT_N - 1 - x)];
+                    }
+                }
+                suit16x16 = flip;
+            }
+            for (let cy = 0; cy < CHROMA_N; cy++) {
+                const sy = Math.min(sh - 1, Math.floor(((cy + 0.5) / CHROMA_N) * sh));
+                for (let cx = 0; cx < CHROMA_N; cx++) {
+                    const sx = Math.min(sw - 1, Math.floor(((cx + 0.5) / CHROMA_N) * sw));
+                    chroma8x8[cy * CHROMA_N + cx] = subChr[sy * sw + sx] * 0.08;
+                }
+            }
+        }
+
+        // Compute geometric suit features on suit16x16
+        const rowW = new Float32Array(16);
+        let topMass = 0, suitMass = 0;
+        for (let y = 0; y < 16; y++) {
+            let left = 16, right = -1;
+            for (let x = 0; x < 16; x++) {
+                const v = suit16x16[y * 16 + x];
+                suitMass += v;
+                if (y < 8) topMass += v;
+                if (v >= 0.38) {
+                    if (x < left) left = x;
+                    if (x > right) right = x;
+                }
+            }
+            rowW[y] = right >= left ? (right - left + 1) : 0;
+        }
+        const maxRW = Math.max(8, rowW[7], rowW[8], rowW[9], rowW[10]);
+        const topW = (rowW[1] + rowW[2] + rowW[3]) / 48;
+        const topFrac = suitMass > 1e-4 ? (topMass / suitMass) : 0.5;
+        let midTop = 0, lobeTop = 0;
+        for (let y = 0; y < 3; y++) {
+            midTop += (suit16x16[y * 16 + 7] + suit16x16[y * 16 + 8]) * 0.5;
+            lobeTop += (suit16x16[y * 16 + 3] + suit16x16[y * 16 + 4] +
+                        suit16x16[y * 16 + 11] + suit16x16[y * 16 + 12]) * 0.25;
+        }
+        const cleftAdv = (lobeTop - midTop) / 3;
+        const neckW = ((rowW[3] + rowW[4] + rowW[5]) / 3) / maxRW;
+        const flareJump = (Math.max(rowW[8], rowW[9], rowW[10]) - (rowW[4] + rowW[5]) * 0.5) / maxRW;
+        const apexW = ((rowW[0] + rowW[1]) * 0.5) / maxRW;
+
+        suitFeat.set(normalizeVec(suit16x16), 0);
+        suitFeat.set(chroma8x8, SUIT_PIXELS);
+        const sOff = SUIT_PIXELS + CHROMA_PIXELS;
+        const pipW = suitBox ? (suitBox.x1 - suitBox.x0 + 1) : 0;
+        const pipH = suitBox ? Math.max(1, suitBox.y1 - suitBox.y0 + 1) : 1;
+        const sAux = 0.16;
+        suitFeat[sOff + 0] = redRatio * sAux * 1.5;
+        suitFeat[sOff + 1] = (inkPxCount > 0 ? Math.max(-1, Math.min(1, (sumRedness / inkPxCount) / 80)) : 0) * sAux;
+        suitFeat[sOff + 2] = (inkPxCount > 0 ? Math.min(1, sumSat / inkPxCount) : 0) * sAux;
+        suitFeat[sOff + 3] = (suitBox ? Math.min(2, pipW / pipH) * 0.5 : 0.5) * sAux;
+        suitFeat[sOff + 4] = (suitMass / 256) * sAux;
+        suitFeat[sOff + 5] = topW * sAux;
+        suitFeat[sOff + 6] = topFrac * sAux;
+        suitFeat[sOff + 7] = cleftAdv * sAux;
+        suitFeat[sOff + 8] = neckW * sAux;
+        suitFeat[sOff + 9] = flareJump * sAux;
+        suitFeat[sOff + 10] = apexW * sAux;
+        suitFeat[sOff + 11] = (suitBox ? 1.0 : 0.0) * sAux;
+
+        // --- C. Card Validator Vector (268 dims) & 12x12 Appearance Fingerprint ---
+        const validFeat = new Float32Array(VALID_FEAT_DIM);
+        const validPatch = new Float32Array(VALID_PIXELS);
+        for (let vy = 0; vy < VALID_N; vy++) {
+            const sy = Math.min(rh - 1, Math.floor(((vy + 0.5) / VALID_N) * rh));
+            for (let vx = 0; vx < VALID_N; vx++) {
+                const sx = Math.min(rw - 1, Math.floor(((vx + 0.5) / VALID_N) * rw));
+                validPatch[vy * VALID_N + vx] = (paperLum - lums[sy * rw + sx]) / 255;
+            }
+        }
+        validFeat.set(normalizeVec(validPatch), 0);
+        const vOff = VALID_PIXELS;
+        validFeat[vOff + 0] = whiteFrac;
+        validFeat[vOff + 1] = interiorCount / Math.max(1, area);
+        validFeat[vOff + 2] = Math.min(1, totalInk / Math.max(20, area * 0.25));
+        validFeat[vOff + 3] = redRatio;
+        validFeat[vOff + 4] = Math.min(1, paperLum / 255);
+        validFeat[vOff + 5] = Math.min(2, rw / Math.max(1, rh)) * 0.5;
+        validFeat[vOff + 6] = Math.min(1, blobs.length / 8);
+        validFeat[vOff + 7] = rankBox ? 1.0 : 0.0;
+        validFeat[vOff + 8] = suitBox ? 1.0 : 0.0;
+        validFeat[vOff + 9] = borderTot > 0 ? (borderWhite / borderTot) : 0;
+        validFeat[vOff + 10] = Math.min(1, rh / 120);
+        validFeat[vOff + 11] = Math.min(1, (edgeGradSum / Math.max(1, area)) / 60);
+
+        const app12 = new Float32Array(144);
+        const cornerH = Math.max(8, Math.min(rh, Math.round(rh * 0.65)));
+        const cornerW = Math.max(6, Math.min(rw, Math.round(rw * 0.75)));
+        for (let ty = 0; ty < 12; ty++) {
+            const sy = Math.min(rh - 1, Math.floor(((ty + 0.5) / 12) * cornerH));
+            for (let tx = 0; tx < 12; tx++) {
+                const sx = Math.min(rw - 1, Math.floor(((tx + 0.5) / 12) * cornerW));
+                app12[ty * 12 + tx] = inkMap[sy * rw + sx] * 180 + (255 - lums[sy * rw + sx]) * 0.35;
+            }
+        }
+        const appearanceHash = normalizeVec(app12);
+
+        return {
+            rw,
+            rh,
+            color,
+            colorConf,
+            redInk,
+            blackInk,
+            redRatio,
+            whiteFrac,
+            rankBox: rankBox ? {
+                x: rankBox.x0 / rw,
+                y: rankBox.y0 / rh,
+                w: (rankBox.x1 - rankBox.x0 + 1) / rw,
+                h: (rankBox.y1 - rankBox.y0 + 1) / rh
+            } : null,
+            suitBox: suitBox ? {
+                x: suitBox.x0 / rw,
+                y: suitBox.y0 / rh,
+                w: (suitBox.x1 - suitBox.x0 + 1) / rw,
+                h: (suitBox.y1 - suitBox.y0 + 1) / rh
+            } : null,
+            rankBlobCount,
+            rankHoleCount,
+            rankInverted,
+            suitInverted,
+            rank20x24,
+            suit16x16,
+            rankFeat,
+            suitFeat,
+            validFeat,
+            appearanceHash
+        };
+    }
+
+    // Canonical fallback suit classifier (used before a model is trained or blended at very low sample count)
+    function classifySuitCanonical(suit16x16, color) {
+        const norm = normalizeVec(suit16x16);
+        const rowW = new Float32Array(16);
+        let topMass = 0, totalMass = 0;
+        for (let y = 0; y < 16; y++) {
+            let left = 16, right = -1;
+            for (let x = 0; x < 16; x++) {
+                const v = suit16x16[y * 16 + x];
+                totalMass += v;
+                if (y < 8) topMass += v;
+                if (v >= 0.38) {
+                    if (x < left) left = x;
+                    if (x > right) right = x;
+                }
+            }
+            rowW[y] = right >= left ? (right - left + 1) : 0;
+        }
+        if (totalMass < 16) return { suit: color, conf: 0.40 };
+
+        if (color === 'R') {
+            const sH = nccScore(norm, CANONICAL_SUITS.H);
+            const sD = nccScore(norm, CANONICAL_SUITS.D);
+            const nccDiff = sH - sD;
+            const topW = (rowW[1] + rowW[2] + rowW[3]) / 48;
+            const topFrac = topMass / totalMass;
+            let midTop = 0, lobeTop = 0;
+            for (let y = 0; y < 3; y++) {
+                midTop += (suit16x16[y * 16 + 7] + suit16x16[y * 16 + 8]) * 0.5;
+                lobeTop += (suit16x16[y * 16 + 3] + suit16x16[y * 16 + 4] +
+                            suit16x16[y * 16 + 11] + suit16x16[y * 16 + 12]) * 0.25;
+            }
+            const cleftAdv = (lobeTop - midTop) / 3;
+            const geo = (topW - 0.54) * 1.8 + (topFrac - 0.535) * 3.2 + cleftAdv * 1.1;
+            const comb = nccDiff * 1.5 + geo;
+            const suit = comb >= 0 ? 'H' : 'D';
+            const agree = (nccDiff >= -0.03 && geo >= 0) || (nccDiff <= 0.03 && geo < 0);
+            const conf = Math.min(0.99, 0.55 + Math.abs(comb) * 0.42 * (agree ? 1.0 : 0.55));
+            return { suit, conf };
+        } else {
+            const sS = nccScore(norm, CANONICAL_SUITS.S);
+            const sC = nccScore(norm, CANONICAL_SUITS.C);
+            const nccDiff = sS - sC;
+            const maxRW = Math.max(8, rowW[7], rowW[8], rowW[9], rowW[10]);
+            const neckW = ((rowW[3] + rowW[4] + rowW[5]) / 3) / maxRW;
+            const flareJump = (Math.max(rowW[8], rowW[9], rowW[10]) - (rowW[4] + rowW[5]) * 0.5) / maxRW;
+            const apexW = ((rowW[0] + rowW[1]) * 0.5) / maxRW;
+            const geo = (neckW - 0.58) * 2.6 + (0.36 - flareJump) * 2.2 + (0.31 - apexW) * 0.8;
+            const comb = nccDiff * 1.4 + geo;
+            const suit = comb >= 0 ? 'S' : 'C';
+            const agree = (nccDiff >= -0.05 && geo >= -0.04) || (nccDiff <= 0.05 && geo <= 0.04);
+            const conf = Math.min(0.99, 0.56 + Math.abs(comb) * 0.45 * (agree ? 1.0 : 0.60));
+            return { suit, conf };
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // 4. Compact Pure-JS MLP + Multi-Prototype Ensemble (Inference & Training)
+    // -----------------------------------------------------------------------
+    function createPrng(seed) {
+        let s = (seed >>> 0) || 0x9e3779b9;
+        return function () {
+            s ^= s << 13; s >>>= 0;
+            s ^= s >>> 17;
+            s ^= s << 5; s >>>= 0;
+            return s / 4294967296;
+        };
+    }
+
+    function createMlp(inDim, hidDim, outDim, rng) {
+        const rand = rng || createPrng(1337);
+        const s1 = Math.sqrt(2.0 / inDim);
+        const s2 = Math.sqrt(2.0 / hidDim);
+        const w1 = new Float32Array(hidDim * inDim);
+        const b1 = new Float32Array(hidDim);
+        const w2 = new Float32Array(outDim * hidDim);
+        const b2 = new Float32Array(outDim);
+        for (let i = 0; i < w1.length; i++) w1[i] = (rand() * 2 - 1) * s1;
+        for (let i = 0; i < w2.length; i++) w2[i] = (rand() * 2 - 1) * s2;
+        return { inDim, hidDim, outDim, w1, b1, w2, b2 };
+    }
+
+    function mlpForward(mlp, x, hidBuf) {
+        const { inDim, hidDim, outDim, w1, b1, w2, b2 } = mlp;
+        const h = hidBuf || new Float32Array(hidDim);
+        for (let j = 0; j < hidDim; j++) {
+            let sum = b1[j];
+            const off = j * inDim;
+            for (let i = 0; i < inDim; i++) sum += w1[off + i] * x[i];
+            h[j] = sum > 0 ? sum : 0.1 * sum; // LeakyReLU
+        }
+        const probs = new Float32Array(outDim);
+        let maxLogit = -1e30;
+        for (let k = 0; k < outDim; k++) {
+            let sum = b2[k];
+            const off = k * hidDim;
+            for (let j = 0; j < hidDim; j++) sum += w2[off + j] * h[j];
+            probs[k] = sum;
+            if (sum > maxLogit) maxLogit = sum;
+        }
+        let denom = 0;
+        for (let k = 0; k < outDim; k++) {
+            const e = Math.exp(Math.max(-40, probs[k] - maxLogit));
+            probs[k] = e;
+            denom += e;
+        }
+        const inv = denom > 0 ? 1 / denom : 1 / outDim;
+        for (let k = 0; k < outDim; k++) probs[k] *= inv;
+        return probs;
+    }
+
+    function serializeMlp(mlp) {
+        const roundArr = (a) => Array.from(a, v => Math.round(v * 100000) / 100000);
+        return {
+            inDim: mlp.inDim,
+            hidDim: mlp.hidDim,
+            outDim: mlp.outDim,
+            w1: roundArr(mlp.w1),
+            b1: roundArr(mlp.b1),
+            w2: roundArr(mlp.w2),
+            b2: roundArr(mlp.b2)
+        };
+    }
+
+    function deserializeMlp(obj) {
+        if (!obj || !Array.isArray(obj.w1)) return null;
+        return {
+            inDim: obj.inDim,
+            hidDim: obj.hidDim,
+            outDim: obj.outDim,
+            w1: new Float32Array(obj.w1),
+            b1: new Float32Array(obj.b1),
+            w2: new Float32Array(obj.w2),
+            b2: new Float32Array(obj.b2)
+        };
+    }
+
+    function hydrateModel(raw) {
+        if (!raw || !raw.trained) return null;
+        const m = Object.assign({}, raw);
+        m.validatorMlp = deserializeMlp(raw.validatorMlp);
+        m.suitMlp = deserializeMlp(raw.suitMlp);
+        m.rankMlp = deserializeMlp(raw.rankMlp);
+        m._suitProtos = {};
+        if (raw.suitPrototypes) {
+            for (const k of Object.keys(raw.suitPrototypes)) {
+                m._suitProtos[k] = raw.suitPrototypes[k].map(a => new Float32Array(a));
+            }
+        }
+        m._rankProtos = {};
+        if (raw.rankPrototypes) {
+            for (const k of Object.keys(raw.rankPrototypes)) {
+                m._rankProtos[k] = raw.rankPrototypes[k].map(a => new Float32Array(a));
+            }
+        }
+        return m;
+    }
+
+    function protoSoftmax(feat, protoMap, classes, temp) {
+        const normX = l2Normalize(feat);
+        const logits = new Float32Array(classes.length);
+        let any = false;
+        let maxL = -1e30;
+        for (let c = 0; c < classes.length; c++) {
+            const list = protoMap && protoMap[classes[c]];
+            if (!list || list.length === 0) {
+                logits[c] = -6.0;
+                continue;
+            }
+            any = true;
+            let bestSim = -1;
+            for (let p = 0; p < list.length; p++) {
+                const sim = nccScore(normX, list[p]);
+                if (sim > bestSim) bestSim = sim;
+            }
+            logits[c] = bestSim * temp;
+            if (logits[c] > maxL) maxL = logits[c];
+        }
+        if (!any) return null;
+        const out = new Float32Array(classes.length);
+        let sum = 0;
+        for (let c = 0; c < classes.length; c++) {
+            const e = Math.exp(Math.max(-30, logits[c] - maxL));
+            out[c] = e;
+            sum += e;
+        }
+        for (let c = 0; c < classes.length; c++) out[c] /= Math.max(1e-9, sum);
+        return out;
+    }
+
+    // Run full inference on extracted card features
+    function classifyCardFeatures(feats, model, config, opts) {
+        if (!feats) return null;
+        const o = opts || {};
+        const cfg = config || createDefaultConfig('infinite');
+        const tr = cfg.tracker || {};
+        const m = (model && model.trained && !model._rankProtos) ? hydrateModel(model) : model;
+
+        // 1. Card Validator
+        let cardProb = 0.92;
+        if (m && m.trained && m.validatorMlp && m.hasNegativeSamples) {
+            const vp = mlpForward(m.validatorMlp, feats.validFeat);
+            cardProb = vp[1];
+            const minCardConf = typeof o.cardConfMin === 'number' ? o.cardConfMin : (tr.cardConfMin || 0.50);
+            if (!o.ignoreValidator && cardProb < minCardConf) {
+                return {
+                    rejected: true,
+                    cardProb,
+                    color: feats.color,
+                    suit: feats.color,
+                    rank: '',
+                    rankConf: 0,
+                    suitConf: 0
+                };
+            }
+        }
+
+        if (o.colorOnly) {
+            return {
+                rejected: false,
+                cardProb,
+                color: feats.color,
+                colorConf: feats.colorConf,
+                suit: feats.color,
+                suitConf: feats.colorConf,
+                rank: '',
+                rankConf: 0,
+                appearanceHash: feats.appearanceHash
+            };
+        }
+
+        // 2. 4-Suit Classification (Ensemble: MLP + Multi-Prototype + Canonical Prior + Color Guard)
+        const canRes = classifySuitCanonical(feats.suit16x16, feats.color);
+        let suit = canRes.suit;
+        let suitConf = canRes.conf;
+        let rawSuitGuess = canRes.suit;
+
+        if (m && m.trained && (m.suitMlp || m._suitProtos)) {
+            const mlpP = m.suitMlp ? mlpForward(m.suitMlp, feats.suitFeat) : null;
+            const prP = protoSoftmax(feats.suitFeat, m._suitProtos, SUITS, 9.0);
+            const totalSuitSamples = (m.stats && m.stats.suitSamples) || 0;
+            const wMlp = (mlpP && totalSuitSamples >= 8) ? Math.min(0.80, totalSuitSamples / 40) : 0.0;
+            const wProto = prP ? (1.0 - wMlp) * 0.85 : 0.0;
+            const wCan = Math.max(0.05, 1.0 - wMlp - wProto);
+
+            const comb = new Float32Array(4);
+            for (let c = 0; c < 4; c++) {
+                let p = 0;
+                if (mlpP) p += wMlp * mlpP[c];
+                if (prP) p += wProto * prP[c];
+                const isCanMatch = SUITS[c] === canRes.suit;
+                const sameCol = (feats.color === 'R') ? (c >= 2) : (c < 2);
+                p += wCan * (isCanMatch ? canRes.conf : (sameCol ? (1 - canRes.conf) : 0.01));
+                // Strong color guard when ink color is unambiguous
+                if (feats.colorConf >= 0.82 && !sameCol) p *= 0.05;
+                comb[c] = p;
+            }
+            let sum = comb[0] + comb[1] + comb[2] + comb[3];
+            let bestC = 0;
+            for (let c = 0; c < 4; c++) {
+                comb[c] /= Math.max(1e-8, sum);
+                if (comb[c] > comb[bestC]) bestC = c;
+            }
+            rawSuitGuess = SUITS[bestC];
+            suitConf = comb[bestC];
+            const suitThresh = typeof o.suitConfThreshold === 'number'
+                ? o.suitConfThreshold
+                : (typeof tr.suitConfMin === 'number' ? tr.suitConfMin : 0.65);
+            suit = suitConf >= suitThresh ? rawSuitGuess : feats.color;
+        } else {
+            const suitThresh = typeof o.suitConfThreshold === 'number'
+                ? o.suitConfThreshold
+                : (typeof tr.suitConfMin === 'number' ? tr.suitConfMin : 0.68);
+            suit = canRes.conf >= suitThresh ? canRes.suit : feats.color;
+        }
+
+        // 3. 13-Rank Classification (MLP + Multi-Prototype)
+        let rank = '';
+        let rawRankGuess = '';
+        let rankConf = 0;
+        let top2Rank = '';
+        let top2Conf = 0;
+
+        if (m && m.trained && (m.rankMlp || m._rankProtos) && feats.rankBox) {
+            const mlpR = m.rankMlp ? mlpForward(m.rankMlp, feats.rankFeat) : null;
+            const prR = protoSoftmax(feats.rankFeat, m._rankProtos, RANKS, 11.0);
+            const totalRankSamples = (m.stats && m.stats.rankSamples) || 0;
+            const wMlp = (mlpR && totalRankSamples >= 16) ? Math.min(0.82, totalRankSamples / 65) : 0.0;
+            const wProto = prR ? (1.0 - wMlp) : 0.0;
+
+            const comb = new Float32Array(RANKS.length);
+            let sum = 0;
+            for (let c = 0; c < RANKS.length; c++) {
+                let p = 0;
+                if (mlpR) p += wMlp * mlpR[c];
+                if (prR) p += wProto * prR[c];
+                comb[c] = p;
+                sum += p;
+            }
+            if (sum > 1e-8) {
+                let best1 = 0, best2 = 1;
+                for (let c = 0; c < RANKS.length; c++) comb[c] /= sum;
+                if (comb[1] > comb[0]) { best1 = 1; best2 = 0; }
+                for (let c = 2; c < RANKS.length; c++) {
+                    if (comb[c] > comb[best1]) { best2 = best1; best1 = c; }
+                    else if (comb[c] > comb[best2]) { best2 = c; }
+                }
+                rawRankGuess = RANKS[best1];
+                rankConf = comb[best1];
+                top2Rank = RANKS[best2];
+                top2Conf = comb[best2];
+                const rankThresh = typeof o.rankConfThreshold === 'number'
+                    ? o.rankConfThreshold
+                    : (typeof tr.rankConfMin === 'number' ? tr.rankConfMin : 0.45);
+                rank = (o.rawRank || rankConf >= rankThresh) ? rawRankGuess : '';
+            }
+        }
+
+        return {
+            rejected: false,
+            cardProb,
+            color: feats.color,
+            colorConf: feats.colorConf,
+            suit,
+            rawSuitGuess,
+            suitConf: SUITS.includes(suit) ? suitConf : feats.colorConf,
+            pipConf: suitConf,
+            rank,
+            rawRankGuess,
+            rankConf,
+            top2Rank,
+            top2Conf,
+            redInk: feats.redInk,
+            blackInk: feats.blackInk,
+            rankBox: feats.rankBox,
+            suitBox: feats.suitBox,
+            rank20x24: feats.rank20x24,
+            suit16x16: feats.suit16x16,
+            appearanceHash: feats.appearanceHash
+        };
+    }
+
+    // -----------------------------------------------------------------------
+    // 5. Data Augmentation & Adam Neural/Prototype Trainer
+    // -----------------------------------------------------------------------
+    function shiftScaleRotateGrid(src, w, h, dx, dy, scale, angleRad, noiseAmp, contrast, rng) {
+        const out = new Float32Array(w * h);
+        const cx = (w - 1) * 0.5, cy = (h - 1) * 0.5;
+        const cosA = Math.cos(angleRad) / scale;
+        const sinA = Math.sin(angleRad) / scale;
+        for (let oy = 0; oy < h; oy++) {
+            const ry = oy - cy - dy;
+            for (let ox = 0; ox < w; ox++) {
+                const rx = ox - cx - dx;
+                const sx = cx + rx * cosA + ry * sinA;
+                const sy = cy - rx * sinA + ry * cosA;
+                let val = 0;
+                if (sx >= 0 && sx <= w - 1 && sy >= 0 && sy <= h - 1) {
+                    const ix = Math.floor(sx), iy = Math.floor(sy);
+                    const ix1 = Math.min(w - 1, ix + 1), iy1 = Math.min(h - 1, iy + 1);
+                    const fx = sx - ix, fy = sy - iy;
+                    val = (src[iy * w + ix] * (1 - fx) + src[iy * w + ix1] * fx) * (1 - fy) +
+                          (src[iy1 * w + ix] * (1 - fx) + src[iy1 * w + ix1] * fx) * fy;
+                }
+                val = val * contrast + (rng() * 2 - 1) * noiseAmp;
+                out[oy * w + ox] = Math.max(0, Math.min(1, val));
+            }
+        }
+        return out;
+    }
+
+    function augmentRankFeat(baseRank20x24, baseRankFeat, isClassic, rng) {
+        const dx = (rng() * 2 - 1) * (isClassic ? 1.6 : 1.1);
+        const dy = (rng() * 2 - 1) * (isClassic ? 1.6 : 1.1);
+        const scale = 1.0 + (rng() * 2 - 1) * (isClassic ? 0.11 : 0.07);
+        const rot = (rng() * 2 - 1) * (isClassic ? 0.24 : 0.07);
+        const contrast = 0.85 + rng() * 0.30;
+        const grid = shiftScaleRotateGrid(baseRank20x24, RANK_W, RANK_H, dx, dy, scale, rot, 0.035, contrast, rng);
+        const out = new Float32Array(RANK_FEAT_DIM);
+        out.set(normalizeVec(grid), 0);
+        for (let k = RANK_PIXELS; k < RANK_FEAT_DIM; k++) {
+            const jitter = (k === RANK_PIXELS + 1 || k === RANK_PIXELS + 2 || k === RANK_PIXELS + 3 || k === RANK_PIXELS + 4)
+                ? 0 // keep discrete topological flags stable
+                : (rng() * 2 - 1) * 0.004;
+            out[k] = Math.max(0, baseRankFeat[k] + jitter);
+        }
+        return out;
+    }
+
+    function augmentSuitFeat(baseSuit16x16, baseSuitFeat, isClassic, rng) {
+        const dx = (rng() * 2 - 1) * (isClassic ? 1.4 : 1.0);
+        const dy = (rng() * 2 - 1) * (isClassic ? 1.4 : 1.0);
+        const scale = 1.0 + (rng() * 2 - 1) * (isClassic ? 0.12 : 0.07);
+        const rot = (rng() * 2 - 1) * (isClassic ? 0.26 : 0.08);
+        const contrast = 0.85 + rng() * 0.30;
+        const grid = shiftScaleRotateGrid(baseSuit16x16, SUIT_N, SUIT_N, dx, dy, scale, rot, 0.035, contrast, rng);
+        const out = new Float32Array(SUIT_FEAT_DIM);
+        out.set(normalizeVec(grid), 0);
+        for (let k = SUIT_PIXELS; k < SUIT_FEAT_DIM; k++) {
+            out[k] = baseSuitFeat[k] + (rng() * 2 - 1) * 0.004;
+        }
+        return out;
+    }
+
+    function buildClassPrototypes(vectorsByClass, maxK) {
+        const result = {};
+        for (const cls of Object.keys(vectorsByClass)) {
+            const list = vectorsByClass[cls];
+            if (!list || list.length === 0) continue;
+            const normList = list.map(l2Normalize);
+            const k = Math.min(maxK || 4, normList.length);
+            if (normList.length <= k) {
+                result[cls] = normList.map(v => Array.from(v, x => Math.round(x * 10000) / 10000));
+                continue;
+            }
+            // Farthest-first seeding + 6 iterations spherical k-means
+            const centers = [normList[0]];
+            while (centers.length < k) {
+                let worstIdx = 0, worstSim = 2;
+                for (let i = 0; i < normList.length; i++) {
+                    let bestSim = -2;
+                    for (const c of centers) {
+                        const s = nccScore(normList[i], c);
+                        if (s > bestSim) bestSim = s;
+                    }
+                    if (bestSim < worstSim) {
+                        worstSim = bestSim;
+                        worstIdx = i;
+                    }
+                }
+                centers.push(normList[worstIdx]);
+            }
+            const dim = normList[0].length;
+            for (let it = 0; it < 6; it++) {
+                const sums = centers.map(() => new Float32Array(dim));
+                const cnts = new Int32Array(k);
+                for (const v of normList) {
+                    let bestC = 0, bestS = -2;
+                    for (let c = 0; c < k; c++) {
+                        const s = nccScore(v, centers[c]);
+                        if (s > bestS) { bestS = s; bestC = c; }
+                    }
+                    cnts[bestC]++;
+                    const acc = sums[bestC];
+                    for (let d = 0; d < dim; d++) acc[d] += v[d];
+                }
+                for (let c = 0; c < k; c++) {
+                    if (cnts[c] > 0) centers[c] = l2Normalize(sums[c]);
+                }
+            }
+            result[cls] = centers.map(v => Array.from(v, x => Math.round(x * 10000) / 10000));
+        }
+        return result;
+    }
+
+    function trainMlpHead(trainItems, inDim, hidDim, outDim, opts) {
+        const epochs = opts.epochs || 45;
+        const lrInit = opts.lr || 0.0035;
+        const wd = opts.weightDecay || 1e-4;
+        const rng = opts.rng || createPrng(42);
+        const mlp = createMlp(inDim, hidDim, outDim, rng);
+
+        if (trainItems.length === 0) return { mlp, lossHistory: [] };
+
+        // Adam moment buffers
+        const mW1 = new Float32Array(mlp.w1.length), vW1 = new Float32Array(mlp.w1.length);
+        const mB1 = new Float32Array(mlp.b1.length), vB1 = new Float32Array(mlp.b1.length);
+        const mW2 = new Float32Array(mlp.w2.length), vW2 = new Float32Array(mlp.w2.length);
+        const mB2 = new Float32Array(mlp.b2.length), vB2 = new Float32Array(mlp.b2.length);
+
+        const gW1 = new Float32Array(mlp.w1.length);
+        const gB1 = new Float32Array(mlp.b1.length);
+        const gW2 = new Float32Array(mlp.w2.length);
+        const gB2 = new Float32Array(mlp.b2.length);
+        const hBuf = new Float32Array(hidDim);
+        const dH = new Float32Array(hidDim);
+        const dOut = new Float32Array(outDim);
+
+        const order = new Int32Array(trainItems.length);
+        for (let i = 0; i < order.length; i++) order[i] = i;
+
+        const batchSize = Math.min(32, Math.max(8, Math.floor(trainItems.length / 6)));
+        let stepNum = 0;
+        const beta1 = 0.9, beta2 = 0.999, eps = 1e-8;
+        const lossHistory = [];
+
+        function adamUpdate(param, grad, m, v, lr, decay) {
+            const bc1 = 1 - Math.pow(beta1, stepNum);
+            const bc2 = 1 - Math.pow(beta2, stepNum);
+            const stepLr = lr * Math.sqrt(bc2) / bc1;
+            for (let i = 0; i < param.length; i++) {
+                const g = grad[i] + (decay ? decay * param[i] : 0);
+                m[i] = beta1 * m[i] + (1 - beta1) * g;
+                v[i] = beta2 * v[i] + (1 - beta2) * g * g;
+                param[i] -= stepLr * m[i] / (Math.sqrt(v[i]) + eps);
+            }
+        }
+
+        for (let ep = 0; ep < epochs; ep++) {
+            // Shuffle
+            for (let i = order.length - 1; i > 0; i--) {
+                const j = Math.floor(rng() * (i + 1));
+                const tmp = order[i]; order[i] = order[j]; order[j] = tmp;
+            }
+            const cosScale = 0.15 + 0.85 * 0.5 * (1 + Math.cos(Math.PI * ep / epochs));
+            const lr = lrInit * cosScale;
+            let epLoss = 0;
+
+            for (let bStart = 0; bStart < order.length; bStart += batchSize) {
+                const bEnd = Math.min(order.length, bStart + batchSize);
+                const invB = 1.0 / (bEnd - bStart);
+                gW1.fill(0); gB1.fill(0); gW2.fill(0); gB2.fill(0);
+
+                for (let bi = bStart; bi < bEnd; bi++) {
+                    const item = trainItems[order[bi]];
+                    const x = item.x;
+                    const y = item.y;
+                    const probs = mlpForward(mlp, x, hBuf);
+                    epLoss += -Math.log(Math.max(1e-7, probs[y]));
+
+                    // Label smoothing 0.03
+                    for (let k = 0; k < outDim; k++) {
+                        const target = (k === y) ? 0.97 : (0.03 / Math.max(1, outDim - 1));
+                        dOut[k] = (probs[k] - target) * invB;
+                    }
+                    for (let j = 0; j < hidDim; j++) dH[j] = 0;
+                    for (let k = 0; k < outDim; k++) {
+                        const dk = dOut[k];
+                        gB2[k] += dk;
+                        const off = k * hidDim;
+                        for (let j = 0; j < hidDim; j++) {
+                            gW2[off + j] += dk * hBuf[j];
+                            dH[j] += dk * mlp.w2[off + j];
+                        }
+                    }
+                    for (let j = 0; j < hidDim; j++) {
+                        const dj = dH[j] * (hBuf[j] > 0 ? 1.0 : 0.1);
+                        gB1[j] += dj;
+                        const off = j * inDim;
+                        for (let i = 0; i < inDim; i++) {
+                            gW1[off + i] += dj * x[i];
+                        }
+                    }
+                }
+                stepNum++;
+                adamUpdate(mlp.w1, gW1, mW1, vW1, lr, wd);
+                adamUpdate(mlp.b1, gB1, mB1, vB1, lr, 0);
+                adamUpdate(mlp.w2, gW2, mW2, vW2, lr, wd);
+                adamUpdate(mlp.b2, gB2, mB2, vB2, lr, 0);
+            }
+            lossHistory.push(epLoss / order.length);
+            if (opts.onEpoch) opts.onEpoch(ep + 1, epochs, lossHistory[lossHistory.length - 1]);
+        }
+
+        return { mlp, lossHistory };
+    }
+
+    // Train full Scanner Model (`infinite` or `classic`) from labeled sample records
+    // Each sample in `samples`:
+    //   { id, isNegative, rank, suit, zone, rank20x24, suit16x16, rankFeat, suitFeat, validFeat }
+    function trainScannerModel(samples, options, onProgress) {
+        const opts = options || {};
+        const modelType = opts.modelType === 'classic' ? 'classic' : 'infinite';
+        const isClassic = modelType === 'classic';
+        const preset = opts.preset || 'balanced'; // 'fast' | 'balanced' | 'thorough'
+        const epochs = preset === 'fast' ? 28 : (preset === 'thorough' ? 70 : 45);
+        const augPerSample = preset === 'fast' ? 4 : (preset === 'thorough' ? 12 : 7);
+        const rng = createPrng(opts.seed || 20261202);
+
+        const posSamples = [];
+        const negSamples = [];
+        for (const s of (samples || [])) {
+            if (!s) continue;
+            const rf = s.rankFeat ? new Float32Array(s.rankFeat) : null;
+            const sf = s.suitFeat ? new Float32Array(s.suitFeat) : null;
+            const vf = s.validFeat ? new Float32Array(s.validFeat) : null;
+            const r20 = s.rank20x24 ? new Float32Array(s.rank20x24) : null;
+            const s16 = s.suit16x16 ? new Float32Array(s.suit16x16) : null;
+            const item = { id: s.id, isNegative: !!s.isNegative, rank: s.rank || '', suit: s.suit || '', zone: s.zone || '', rf, sf, vf, r20, s16 };
+            if (item.isNegative) negSamples.push(item);
+            else posSamples.push(item);
+        }
+
+        // Stratified 80/20 train/val split (when class has >= 4 samples; otherwise include in train AND val for diagnostics)
+        function splitByClass(items, getKey) {
+            const byCls = {};
+            for (const it of items) {
+                const k = getKey(it);
+                if (!k) continue;
+                if (!byCls[k]) byCls[k] = [];
+                byCls[k].push(it);
+            }
+            const train = [], val = [];
+            for (const k of Object.keys(byCls)) {
+                const arr = byCls[k].slice();
+                for (let i = arr.length - 1; i > 0; i--) {
+                    const j = Math.floor(rng() * (i + 1));
+                    const t = arr[i]; arr[i] = arr[j]; arr[j] = t;
+                }
+                if (arr.length >= 4) {
+                    const nVal = Math.max(1, Math.round(arr.length * 0.2));
+                    for (let i = 0; i < arr.length - nVal; i++) train.push(arr[i]);
+                    for (let i = arr.length - nVal; i < arr.length; i++) val.push(arr[i]);
+                } else {
+                    for (const x of arr) { train.push(x); val.push(x); }
+                }
+            }
+            return { train, val, byCls };
+        }
+
+        const rankLabeled = posSamples.filter(s => RANKS.includes(s.rank) && s.rf && s.rf.length === RANK_FEAT_DIM);
+        const suitLabeled = posSamples.filter(s => SUITS.includes(s.suit) && s.sf && s.sf.length === SUIT_FEAT_DIM);
+        const validPos = posSamples.filter(s => s.vf && s.vf.length === VALID_FEAT_DIM);
+        const validNeg = negSamples.filter(s => s.vf && s.vf.length === VALID_FEAT_DIM);
+
+        const rankSplit = splitByClass(rankLabeled, s => s.rank);
+        const suitSplit = splitByClass(suitLabeled, s => s.suit);
+
+        // Build Multi-Prototypes on ALL clean labeled vectors per class
+        const rankVecMap = {};
+        for (const s of rankLabeled) {
+            if (!rankVecMap[s.rank]) rankVecMap[s.rank] = [];
+            rankVecMap[s.rank].push(s.rf);
+        }
+        const suitVecMap = {};
+        for (const s of suitLabeled) {
+            if (!suitVecMap[s.suit]) suitVecMap[s.suit] = [];
+            suitVecMap[s.suit].push(s.sf);
+        }
+        const rankPrototypes = buildClassPrototypes(rankVecMap, 5);
+        const suitPrototypes = buildClassPrototypes(suitVecMap, 5);
+
+        // Class-balanced augmented training arrays
+        const rankTrainAug = [];
+        const maxRankCls = Math.max(1, ...Object.values(rankSplit.byCls).map(a => a.length));
+        for (const r of RANKS) {
+            const clsTrain = rankSplit.train.filter(s => s.rank === r);
+            if (clsTrain.length === 0) continue;
+            const clsIdx = RANKS.indexOf(r);
+            const targetCount = Math.max(clsTrain.length * (augPerSample + 1), Math.min(maxRankCls * (augPerSample + 1), 90));
+            for (const s of clsTrain) rankTrainAug.push({ x: s.rf, y: clsIdx });
+            while (rankTrainAug.filter(z => z.y === clsIdx).length < targetCount) {
+                const src = clsTrain[Math.floor(rng() * clsTrain.length)];
+                const ax = src.r20 ? augmentRankFeat(src.r20, src.rf, isClassic, rng) : src.rf;
+                rankTrainAug.push({ x: ax, y: clsIdx });
+            }
+        }
+
+        const suitTrainAug = [];
+        const maxSuitCls = Math.max(1, ...Object.values(suitSplit.byCls).map(a => a.length));
+        for (const su of SUITS) {
+            const clsTrain = suitSplit.train.filter(s => s.suit === su);
+            if (clsTrain.length === 0) continue;
+            const clsIdx = SUITS.indexOf(su);
+            const targetCount = Math.max(clsTrain.length * (augPerSample + 1), Math.min(maxSuitCls * (augPerSample + 1), 90));
+            for (const s of clsTrain) suitTrainAug.push({ x: s.sf, y: clsIdx });
+            while (suitTrainAug.filter(z => z.y === clsIdx).length < targetCount) {
+                const src = clsTrain[Math.floor(rng() * clsTrain.length)];
+                const ax = src.s16 ? augmentSuitFeat(src.s16, src.sf, isClassic, rng) : src.sf;
+                suitTrainAug.push({ x: ax, y: clsIdx });
+            }
+        }
+
+        const validTrainAug = [];
+        const hasNegativeSamples = validNeg.length > 0 && validPos.length > 0;
+        if (hasNegativeSamples) {
+            const nTarget = Math.max(validPos.length, validNeg.length) * 3;
+            for (let i = 0; i < nTarget; i++) {
+                const p = validPos[i % validPos.length];
+                const n = validNeg[i % validNeg.length];
+                const px = new Float32Array(p.vf);
+                const nx = new Float32Array(n.vf);
+                if (i >= validPos.length) {
+                    for (let d = 0; d < px.length; d++) px[d] += (rng() * 2 - 1) * 0.03;
+                }
+                if (i >= validNeg.length) {
+                    for (let d = 0; d < nx.length; d++) nx[d] += (rng() * 2 - 1) * 0.03;
+                }
+                validTrainAug.push({ x: px, y: 1 });
+                validTrainAug.push({ x: nx, y: 0 });
+            }
+        }
+
+        const history = { rankLoss: [], suitLoss: [], validLoss: [] };
+
+        if (onProgress) onProgress({ stage: 'validator', pct: 5 });
+        const validTrained = hasNegativeSamples
+            ? trainMlpHead(validTrainAug, VALID_FEAT_DIM, 32, 2, {
+                epochs: Math.max(20, Math.round(epochs * 0.75)),
+                lr: 0.004,
+                rng
+            })
+            : null;
+        if (validTrained) history.validLoss = validTrained.lossHistory;
+
+        if (onProgress) onProgress({ stage: 'suit', pct: 25 });
+        const suitTrained = suitTrainAug.length > 0
+            ? trainMlpHead(suitTrainAug, SUIT_FEAT_DIM, 48, 4, {
+                epochs,
+                lr: 0.0035,
+                rng,
+                onEpoch: (ep, tot, loss) => {
+                    if (onProgress && (ep % 5 === 0 || ep === tot)) {
+                        onProgress({ stage: 'suit', pct: 25 + Math.round((ep / tot) * 30), epoch: ep, totalEpochs: tot, loss });
+                    }
+                }
+            })
+            : null;
+        if (suitTrained) history.suitLoss = suitTrained.lossHistory;
+
+        if (onProgress) onProgress({ stage: 'rank', pct: 55 });
+        const rankTrained = rankTrainAug.length > 0
+            ? trainMlpHead(rankTrainAug, RANK_FEAT_DIM, 64, 13, {
+                epochs,
+                lr: 0.0032,
+                rng,
+                onEpoch: (ep, tot, loss) => {
+                    if (onProgress && (ep % 5 === 0 || ep === tot)) {
+                        onProgress({ stage: 'rank', pct: 55 + Math.round((ep / tot) * 40), epoch: ep, totalEpochs: tot, loss });
+                    }
+                }
+            })
+            : null;
+        if (rankTrained) history.rankLoss = rankTrained.lossHistory;
+
+        // Assemble serializable model object
+        const modelObj = {
+            version: 2,
+            trained: true,
+            modelType,
+            trainedAt: new Date().toISOString(),
+            hasNegativeSamples,
+            stats: {
+                totalSamples: samples ? samples.length : 0,
+                positiveSamples: posSamples.length,
+                negativeSamples: negSamples.length,
+                rankSamples: rankLabeled.length,
+                suitSamples: suitLabeled.length,
+                rankCounts: Object.fromEntries(RANKS.map(r => [r, (rankVecMap[r] || []).length])),
+                suitCounts: Object.fromEntries(SUITS.map(s => [s, (suitVecMap[s] || []).length]))
+            },
+            validatorMlp: validTrained ? serializeMlp(validTrained.mlp) : null,
+            suitMlp: suitTrained ? serializeMlp(suitTrained.mlp) : null,
+            rankMlp: rankTrained ? serializeMlp(rankTrained.mlp) : null,
+            suitPrototypes,
+            rankPrototypes,
+            history: {
+                rankLoss: history.rankLoss.map(v => Math.round(v * 10000) / 10000),
+                suitLoss: history.suitLoss.map(v => Math.round(v * 10000) / 10000),
+                validLoss: history.validLoss.map(v => Math.round(v * 10000) / 10000)
+            }
+        };
+
+        // Evaluate Validation Accuracy & Confusion Matrices using exact runtime ensemble!
+        const hydrated = hydrateModel(modelObj);
+        const evalCfg = createDefaultConfig(modelType);
+        evalCfg.tracker.suitConfMin = 0.0; // Evaluate raw top-1 4-suit accuracy in confusion matrix
+
+        const rankConfMat = Array.from({ length: 13 }, () => new Array(13).fill(0));
+        let rankCorrect = 0, rankEvalTotal = 0;
+        const misclassifiedIds = [];
+
+        for (const s of rankSplit.val) {
+            const fakeFeats = {
+                color: (s.suit === 'H' || s.suit === 'D') ? 'R' : 'B',
+                colorConf: 0.95,
+                rankBox: { x: 0, y: 0, w: 1, h: 1 },
+                suit16x16: s.s16 || new Float32Array(256),
+                rank20x24: s.r20 || new Float32Array(480),
+                rankFeat: s.rf,
+                suitFeat: s.sf || new Float32Array(SUIT_FEAT_DIM),
+                validFeat: s.vf || new Float32Array(VALID_FEAT_DIM),
+                appearanceHash: new Float32Array(144)
+            };
+            const pred = classifyCardFeatures(fakeFeats, hydrated, evalCfg, { ignoreValidator: true });
+            const trueIdx = RANKS.indexOf(s.rank);
+            const predIdx = RANKS.indexOf(pred.rank);
+            if (trueIdx >= 0 && predIdx >= 0) {
+                rankConfMat[trueIdx][predIdx]++;
+                rankEvalTotal++;
+                if (trueIdx === predIdx) rankCorrect++;
+                else if (s.id) misclassifiedIds.push(s.id);
+            }
+        }
+
+        const suitConfMat = Array.from({ length: 4 }, () => new Array(4).fill(0));
+        let suitCorrect = 0, suitEvalTotal = 0;
+        for (const s of suitSplit.val) {
+            const fakeFeats = {
+                color: (s.suit === 'H' || s.suit === 'D') ? 'R' : 'B',
+                colorConf: 0.95,
+                rankBox: null,
+                suit16x16: s.s16 || new Float32Array(256),
+                rank20x24: new Float32Array(480),
+                rankFeat: new Float32Array(RANK_FEAT_DIM),
+                suitFeat: s.sf,
+                validFeat: s.vf || new Float32Array(VALID_FEAT_DIM),
+                appearanceHash: new Float32Array(144)
+            };
+            const pred = classifyCardFeatures(fakeFeats, hydrated, evalCfg, { ignoreValidator: true });
+            const trueIdx = SUITS.indexOf(s.suit);
+            const predIdx = SUITS.indexOf(pred.rawSuitGuess || pred.suit);
+            if (trueIdx >= 0 && predIdx >= 0) {
+                suitConfMat[trueIdx][predIdx]++;
+                suitEvalTotal++;
+                if (trueIdx === predIdx) suitCorrect++;
+                else if (s.id && !misclassifiedIds.includes(s.id)) misclassifiedIds.push(s.id);
+            }
+        }
+
+        let validCorrect = 0, validEvalTotal = 0;
+        if (hasNegativeSamples && hydrated.validatorMlp) {
+            for (const s of validPos) {
+                const p = mlpForward(hydrated.validatorMlp, s.vf)[1];
+                validEvalTotal++;
+                if (p >= 0.5) validCorrect++;
+            }
+            for (const s of validNeg) {
+                const p = mlpForward(hydrated.validatorMlp, s.vf)[1];
+                validEvalTotal++;
+                if (p < 0.5) validCorrect++;
+            }
+        }
+
+        modelObj.metrics = {
+            rankValAcc: rankEvalTotal > 0 ? Number((rankCorrect / rankEvalTotal).toFixed(4)) : null,
+            suitValAcc: suitEvalTotal > 0 ? Number((suitCorrect / suitEvalTotal).toFixed(4)) : null,
+            validAcc: validEvalTotal > 0 ? Number((validCorrect / validEvalTotal).toFixed(4)) : null,
+            rankEvalTotal,
+            suitEvalTotal,
+            validEvalTotal,
+            rankConfusion: rankConfMat,
+            suitConfusion: suitConfMat,
+            misclassifiedIds
+        };
+
+        if (onProgress) onProgress({ stage: 'done', pct: 100 });
+        return modelObj;
+    }
+
+    // -----------------------------------------------------------------------
+    // 6. Zone Candidate Segmentation (Infinite 2D Overlays + Classic 7-Seat Felt)
+    // -----------------------------------------------------------------------
+    function boxIoU(a, b) {
+        const x0 = Math.max(a.x, b.x);
+        const y0 = Math.max(a.y, b.y);
+        const x1 = Math.min(a.x + a.w, b.x + b.w);
+        const y1 = Math.min(a.y + a.h, b.y + b.h);
+        if (x1 <= x0 || y1 <= y0) return 0;
+        const inter = (x1 - x0) * (y1 - y0);
+        const union = a.w * a.h + b.w * b.h - inter;
+        return union > 0 ? (inter / union) : 0;
+    }
+
+    function findWhiteComponents(rgba, w, h, lumMin, satMax, minCardH, minArea) {
+        const areaTot = w * h;
+        const mask = sharedScratch.u8('fwc_mask', areaTot);
+        for (let y = 0; y < h; y++) {
+            for (let x = 0; x < w; x++) {
+                const i = (y * w + x) * 4;
+                if (isWhitePaper(rgba[i], rgba[i + 1], rgba[i + 2], lumMin, satMax)) {
+                    mask[y * w + x] = 1;
+                }
+            }
+        }
+        const vis = sharedScratch.u8('fwc_vis', areaTot);
+        const q = sharedScratch.i32('fwc_q', areaTot);
+        const comps = [];
+        for (let sy = 0; sy < h; sy++) {
+            for (let sx = 0; sx < w; sx++) {
+                const s = sy * w + sx;
+                if (!mask[s] || vis[s]) continue;
+                let head = 0, tail = 0;
+                q[tail++] = s; vis[s] = 1;
+                let x0 = sx, x1 = sx, y0 = sy, y1 = sy, area = 0;
+                while (head < tail) {
+                    const cur = q[head++];
+                    const cx = cur % w, cy = (cur / w) | 0;
+                    area++;
+                    if (cx < x0) x0 = cx;
+                    if (cx > x1) x1 = cx;
+                    if (cy < y0) y0 = cy;
+                    if (cy > y1) y1 = cy;
+                    if (cx > 0 && mask[cur - 1] && !vis[cur - 1]) { vis[cur - 1] = 1; q[tail++] = cur - 1; }
+                    if (cx < w - 1 && mask[cur + 1] && !vis[cur + 1]) { vis[cur + 1] = 1; q[tail++] = cur + 1; }
+                    if (cy > 0 && mask[cur - w] && !vis[cur - w]) { vis[cur - w] = 1; q[tail++] = cur - w; }
+                    if (cy < h - 1 && mask[cur + w] && !vis[cur + w]) { vis[cur + w] = 1; q[tail++] = cur + w; }
+                }
+                const cw = x1 - x0 + 1, ch = y1 - y0 + 1;
+                if (ch >= minCardH && cw >= Math.max(11, minCardH * 0.24) && area >= minArea) {
+                    comps.push({ x0, y0, x1, y1, w: cw, h: ch, area });
+                }
+            }
+        }
+        comps.sort((a, b) => a.x0 - b.x0);
+        return comps;
+    }
+
+    function detectInfiniteDealerZone(rgba, w, h, refGameW, refGameH, model, config, opts) {
+        const cfg = config || createDefaultConfig('infinite');
+        const geo = cfg.geometry || {};
+        const cc = cfg.colorCalib || {};
+        const gH = refGameH || h * 7.5;
+        // Tolerate both tightly cropped 16:9 game frames AND full-window ("Full Frame") YouTube captures
+        const minCardH = Math.max(15, Math.round(gH * 0.028));
+        const maxBadgeH = Math.max(13, Math.round(gH * 0.025));
+        const baseLum = typeof cc.paperLumMin === 'number' ? cc.paperLumMin : 178;
+        const baseSat = typeof cc.paperSatMax === 'number' ? cc.paperSatMax : 42;
+        let comps = findWhiteComponents(rgba, w, h, baseLum, baseSat, minCardH, minCardH * 6);
+        // Automatic dimmed-card fallback when sitting out ("WAIT FOR NEXT GAME")
+        if (baseLum <= 195 && !comps.some(c => c.h > maxBadgeH)) {
+            const dimLum = Math.max(122, baseLum - 46);
+            comps = findWhiteComponents(rgba, w, h, dimLum, Math.min(34, baseSat), minCardH, minCardH * 6);
+        }
+        const maxCompH = comps.reduce((m, c) => (c.h > m ? c.h : m), 0);
+        const cards = [];
+
+        for (const rawComp of comps) {
+            if (rawComp.h <= maxBadgeH) continue;
+            // Reject small wide score oval (e.g. "16") whether standalone or sitting below real dealer cards
+            if (rawComp.h < Math.round(gH * 0.032) && rawComp.w > rawComp.h * 1.40) continue;
+            if (maxCompH >= 20 && rawComp.h < maxCompH * 0.65) continue;
+
+            // Measure component's own peak paper brightness so dimmed cards aren't falsely trimmed
+            const rawW = rawComp.w;
+            let peakLum = 180;
+            {
+                const hist = new Uint32Array(256);
+                let nCnt = 0;
+                for (let y = rawComp.y0 + 2; y <= rawComp.y1 - 2; y++) {
+                    for (let x = rawComp.x0; x <= rawComp.x1; x++) {
+                        const i = (y * w + x) * 4;
+                        const r = rgba[i], g = rgba[i + 1], b = rgba[i + 2];
+                        const sat = Math.max(r, g, b) - Math.min(r, g, b);
+                        if (sat <= 36) {
+                            const l = Math.max(0, Math.min(255, Math.round(pixelLum(r, g, b))));
+                            hist[l]++;
+                            nCnt++;
+                        }
+                    }
+                }
+                if (nCnt > 0) {
+                    const tgt = Math.max(1, Math.floor(nCnt * 0.85));
+                    let acc = 0;
+                    for (let l = 0; l < 256; l++) {
+                        acc += hist[l];
+                        if (acc >= tgt) { peakLum = l; break; }
+                    }
+                }
+            }
+            const colBrightCut = Math.max(132, Math.min(206, Math.round(peakLum * 0.86)));
+            const compDimScale = Math.min(1.0, Math.max(0.58, peakLum / 225));
+
+            // Trim face-down grey hole card on right
+            const colBrightFrac = new Float32Array(rawW);
+            for (let lx = 0; lx < rawW; lx++) {
+                const x = rawComp.x0 + lx;
+                let bwCnt = 0, tot = 0;
+                for (let y = rawComp.y0 + 3; y <= rawComp.y1 - 3; y++) {
+                    const i = (y * w + x) * 4;
+                    const lum = pixelLum(rgba[i], rgba[i + 1], rgba[i + 2]);
+                    const sat = Math.max(rgba[i], rgba[i + 1], rgba[i + 2]) - Math.min(rgba[i], rgba[i + 1], rgba[i + 2]);
+                    tot++;
+                    if (lum >= colBrightCut && sat <= 36) bwCnt++;
+                }
+                colBrightFrac[lx] = tot > 0 ? (bwCnt / tot) : 0;
+            }
+
+            let trimW = rawW;
+            const approxHoleW = Math.max(14, Math.round(rawComp.h * 0.62));
+            if (rawW >= Math.round(rawComp.h * 1.15)) {
+                const hi = Math.max(1, rawW - 2);
+                const lo = Math.max(0, hi - approxHoleW + 2);
+                let sumF = 0;
+                for (let lx = lo; lx < hi; lx++) sumF += colBrightFrac[lx];
+                if ((sumF / Math.max(1, hi - lo)) < 0.34) {
+                    let cutLx = lo;
+                    for (let lx = Math.min(rawW - 3, lo + 6); lx >= Math.round(rawComp.h * 0.45); lx--) {
+                        if (colBrightFrac[lx - 1] >= 0.52 && colBrightFrac[lx + 1] < 0.36) {
+                            cutLx = lx;
+                            break;
+                        }
+                    }
+                    trimW = cutLx;
+                }
+            }
+
+            const cw = trimW, ch = rawComp.h;
+            if (cw < Math.round(ch * 0.42)) continue;
+            const expFullW = ch * (geo.dealerFullAspect || 0.68);
+            const expStripW = ch * (geo.dealerStripAspect || 0.385);
+
+            const evalBox = (box) => {
+                const feats = extractCardFeatures(rgba, w, h, box, Object.assign({}, opts, {
+                    config: cfg,
+                    zoneKey: 'dealer',
+                    minPipPx: 5
+                }));
+                if (!feats) return;
+                const cls = classifyCardFeatures(feats, model, cfg, opts);
+                if (cls && !cls.rejected) cards.push(Object.assign({ box, feats }, cls));
+            };
+
+            if (cw <= expFullW * 1.28) {
+                evalBox({ x: rawComp.x0, y: rawComp.y0, w: cw, h: ch });
+                continue;
+            }
+
+            const colMidLum = new Float32Array(cw);
+            const colHasInk = new Uint8Array(cw);
+            const colInkLumCut = Math.min(150, Math.round(peakLum * 0.66));
+            const colRedCut = Math.max(20, Math.round(36 * compDimScale));
+            const colRedRMin = Math.max(80, Math.round(120 * compDimScale));
+            for (let lx = 0; lx < cw; lx++) {
+                const x = rawComp.x0 + lx;
+                let sumMid = 0, cntMid = 0, inkPx = 0;
+                for (let y = rawComp.y0 + 2; y <= rawComp.y1 - 2; y++) {
+                    const idx = (y * w + x) * 4;
+                    const r = rgba[idx], g = rgba[idx + 1], b = rgba[idx + 2];
+                    const lum = pixelLum(r, g, b);
+                    const relY = (y - rawComp.y0) / ch;
+                    if (relY >= 0.42 && relY <= 0.64) { sumMid += lum; cntMid++; }
+                    if (lum < colInkLumCut || (r > colRedRMin && (r - Math.max(g, b)) > colRedCut)) inkPx++;
+                }
+                colMidLum[lx] = cntMid > 0 ? sumMid / cntMid : 255;
+                if (inkPx >= 2) colHasInk[lx] = 1;
+            }
+
+            const minStep = Math.max(9, Math.round(expStripW * 0.74));
+            const maxStep = Math.round(expStripW * 1.34);
+            const cuts = [0];
+            let curX = 0;
+            while (cw - curX > expFullW * 1.18) {
+                const searchLo = curX + minStep;
+                const searchHi = Math.min(cw - Math.round(expFullW * 0.72), curX + maxStep);
+                if (searchLo > searchHi) break;
+                let bestX = Math.round(curX + expStripW);
+                let bestScore = -1e9;
+                for (let lx = searchLo; lx <= searchHi; lx++) {
+                    const dip = 0.5 * (colMidLum[Math.max(0, lx - 2)] + colMidLum[Math.min(cw - 1, lx + 2)]) - colMidLum[lx];
+                    const sc = dip * 2.5 + (colHasInk[lx] ? -10.0 : 6.0) - Math.abs((lx - curX) - expStripW) * 0.75;
+                    if (sc > bestScore) { bestScore = sc; bestX = lx; }
+                }
+                cuts.push(bestX);
+                curX = bestX;
+            }
+            cuts.push(cw);
+
+            for (let i = 0; i < cuts.length - 1; i++) {
+                evalBox({ x: rawComp.x0 + cuts[i], y: rawComp.y0, w: cuts[i + 1] - cuts[i], h: ch });
+            }
+        }
+        return cards;
+    }
+
+    function estimateComponentShearSlope(maskBuf, bw, comp) {
+        // Estimate horizontal shear slope (dx / dy) by splitting both outer edges (left & right)
+        // at any horizontal step jump (|dx| >= 4 between adjacent rows) so every card's own
+        // straight edge is measured cleanly with zero staircase-step contamination!
+        // Left Split Hand leans '/' (slope < 0, ~-0.18..-0.24); Right Split Hand leans '\' (slope > 0).
+        const extractStraightRuns = (isRight) => {
+            const yPad = Math.max(2, Math.round(comp.h * 0.05));
+            const y0 = comp.y0 + yPad, y1 = comp.y1 - yPad;
+            const runs = [];
+            let curY = [], curX = [];
+            const flushRun = () => {
+                const n = curY.length;
+                if (n >= 7) {
+                    // Reject runs clipped flat against zone boundary (x <= 1 or x >= bw - 2)
+                    let clipped = 0;
+                    for (let i = 0; i < n; i++) {
+                        if ((!isRight && curX[i] <= 1) || (isRight && curX[i] >= bw - 2)) clipped++;
+                    }
+                    if (clipped <= n * 0.40) {
+                        // Trim 1px at each end of the run to ignore rounded card corners
+                        const iLo = n >= 10 ? 1 : 0;
+                        const iHi = n >= 10 ? n - 1 : n;
+                        const slopes = [];
+                        const step = Math.max(2, Math.floor((iHi - iLo) / 4));
+                        for (let i = iLo; i < iHi - step; i++) {
+                            for (let j = i + step; j < iHi; j++) {
+                                const dy = curY[j] - curY[i];
+                                if (dy >= 4) slopes.push((curX[j] - curX[i]) / dy);
+                            }
+                        }
+                        if (slopes.length > 0) {
+                            slopes.sort((a, b) => a - b);
+                            const med = slopes[slopes.length >> 1];
+                            const mid = (iLo + iHi) >> 1;
+                            const res = [];
+                            for (let i = iLo; i < iHi; i++) {
+                                res.push(Math.abs(curX[i] - (curX[mid] + med * (curY[i] - curY[mid]))));
+                            }
+                            res.sort((a, b) => a - b);
+                            const mad = res[res.length >> 1];
+                            if (mad <= 1.25) runs.push({ slope: med, mad, n: iHi - iLo });
+                        }
+                    }
+                }
+                curY = []; curX = [];
+            };
+
+            let prevX = -1;
+            for (let y = y0; y <= y1; y++) {
+                const rowOff = y * bw;
+                let found = -1;
+                if (!isRight) {
+                    for (let x = comp.x0; x <= comp.x1; x++) {
+                        if (maskBuf[rowOff + x]) { found = x; break; }
+                    }
+                } else {
+                    for (let x = comp.x1; x >= comp.x0; x--) {
+                        if (maskBuf[rowOff + x]) { found = x; break; }
+                    }
+                }
+                if (found < 0 || (prevX >= 0 && Math.abs(found - prevX) >= 4)) {
+                    flushRun();
+                }
+                if (found >= 0) {
+                    curY.push(y);
+                    curX.push(found);
+                }
+                prevX = found;
+            }
+            flushRun();
+            return runs;
+        };
+
+        const segs = extractStraightRuns(false).concat(extractStraightRuns(true));
+        if (segs.length < 2) return 0;
+
+        const weightedMedian = (arr) => {
+            const sorted = arr.slice().sort((a, b) => a.slope - b.slope);
+            let totW = 0;
+            for (const s of sorted) totW += s.n;
+            let acc = 0;
+            for (const s of sorted) {
+                acc += s.n;
+                if (acc >= totW * 0.5) return s.slope;
+            }
+            return sorted[sorted.length >> 1].slope;
+        };
+
+        const neg = segs.filter(s => s.slope <= -0.07);
+        const pos = segs.filter(s => s.slope >= 0.07);
+        const flat = segs.filter(s => Math.abs(s.slope) < 0.07);
+
+        // Require at least 2 agreeing slanted edges with no contradicting opposite-sign edges
+        if (neg.length >= 2 && pos.length === 0 && neg.length >= flat.length) {
+            const med = weightedMedian(neg);
+            return Math.abs(med) >= 0.09 ? Math.max(-0.26, med) : 0;
+        }
+        if (pos.length >= 2 && neg.length === 0 && pos.length >= flat.length) {
+            const med = weightedMedian(pos);
+            return Math.abs(med) >= 0.09 ? Math.min(0.26, med) : 0;
+        }
+        return 0;
+    }
+
+    function unshearComponentPatch(srcRgba, srcMask, sw, sh, comp, slope) {
+        const pad = 4;
+        const yMid = 0.5 * (comp.y0 + comp.y1);
+        const cornersX = [
+            comp.x0 - slope * (comp.y0 - yMid),
+            comp.x1 - slope * (comp.y0 - yMid),
+            comp.x0 - slope * (comp.y1 - yMid),
+            comp.x1 - slope * (comp.y1 - yMid)
+        ];
+        let uMinX = cornersX[0], uMaxX = cornersX[0];
+        for (let k = 1; k < 4; k++) {
+            if (cornersX[k] < uMinX) uMinX = cornersX[k];
+            if (cornersX[k] > uMaxX) uMaxX = cornersX[k];
+        }
+        const uOriginX = Math.floor(uMinX) - pad;
+        const uW = Math.max(16, Math.ceil(uMaxX) - uOriginX + pad + 1);
+        const uH = Math.max(16, comp.h + pad * 2);
+        const uRgba = new Uint8ClampedArray(uW * uH * 4);
+        const uMask = new Uint8Array(uW * uH);
+
+        let ux0 = uW, uy0 = uH, ux1 = -1, uy1 = -1, uArea = 0;
+        for (let uy = 0; uy < uH; uy++) {
+            const srcY = comp.y0 + uy - pad;
+            const syInt = Math.round(srcY);
+            const inY = (syInt >= 0 && syInt < sh);
+            const inCompY = (syInt >= comp.y0 && syInt <= comp.y1);
+            const shearDx = slope * (srcY - yMid);
+            for (let ux = 0; ux < uW; ux++) {
+                const srcX = uOriginX + ux + shearDx;
+                const di = (uy * uW + ux) * 4;
+                if (inY && srcX >= 0 && srcX <= sw - 1) {
+                    const ix = Math.floor(srcX);
+                    const ix1 = Math.min(sw - 1, ix + 1);
+                    const fx = srcX - ix;
+                    const i0 = (syInt * sw + ix) * 4;
+                    const i1 = (syInt * sw + ix1) * 4;
+                    uRgba[di]     = Math.round(srcRgba[i0]     * (1 - fx) + srcRgba[i1]     * fx);
+                    uRgba[di + 1] = Math.round(srcRgba[i0 + 1] * (1 - fx) + srcRgba[i1 + 1] * fx);
+                    uRgba[di + 2] = Math.round(srcRgba[i0 + 2] * (1 - fx) + srcRgba[i1 + 2] * fx);
+                    uRgba[di + 3] = 255;
+                    const sxNear = Math.round(srcX);
+                    if (inCompY && sxNear >= comp.x0 && sxNear <= comp.x1 && srcMask[syInt * sw + sxNear]) {
+                        uMask[uy * uW + ux] = 1;
+                        uArea++;
+                        if (ux < ux0) ux0 = ux;
+                        if (ux > ux1) ux1 = ux;
+                        if (uy < uy0) uy0 = uy;
+                        if (uy > uy1) uy1 = uy;
+                    }
+                } else {
+                    uRgba[di] = 24; uRgba[di + 1] = 26; uRgba[di + 2] = 28; uRgba[di + 3] = 255;
+                }
+            }
+        }
+        if (uArea < 20 || ux1 <= ux0 || uy1 <= uy0) return null;
+        const uComp = { x0: ux0, y0: uy0, x1: ux1, y1: uy1, w: ux1 - ux0 + 1, h: uy1 - uy0 + 1, area: uArea };
+        const mapBoxBack = (uBox) => {
+            const boxCenterY = comp.y0 + (uBox.y + uBox.h * 0.5) - pad;
+            const origCx = uOriginX + (uBox.x + uBox.w * 0.5) + slope * (boxCenterY - yMid);
+            return {
+                x: Math.max(0, Math.min(sw - 4, Math.round(origCx - uBox.w * 0.5))),
+                y: Math.max(0, Math.min(sh - 4, Math.round(comp.y0 + uBox.y - pad))),
+                w: Math.min(sw, uBox.w),
+                h: Math.min(sh, uBox.h)
+            };
+        };
+        return { rgba: uRgba, mask: uMask, w: uW, h: uH, comp: uComp, mapBoxBack };
+    }
+
+    function detectInfinitePlayerZone(rgba, w, h, refGameW, refGameH, model, config, opts) {
+        const cfg = config || createDefaultConfig('infinite');
+        const geo = cfg.geometry || {};
+        const cc = cfg.colorCalib || {};
+        const minCardH = Math.max(16, Math.round((refGameH || h * 5.0) * 0.030));
+        const areaTot = w * h;
+        const seed = sharedScratch.u8('ip_seed', areaTot);
+        const grow = sharedScratch.u8('ip_grow', areaTot);
+        const vis = sharedScratch.u8('ip_vis', areaTot);
+        const mask = sharedScratch.u8('ip_mask', areaTot);
+        const q = sharedScratch.i32('ip_q', areaTot);
+
+        const collectPlayerComps = (seedLum, seedSat, growLum, growSat, strictNeutral, targetMask) => {
+            const dstMask = targetMask || mask;
+            seed.fill(0, 0, areaTot);
+            grow.fill(0, 0, areaTot);
+            vis.fill(0, 0, areaTot);
+            dstMask.fill(0, 0, areaTot);
+            for (let p = 0; p < areaTot; p++) {
+                const i = p * 4;
+                const r = rgba[i], g = rgba[i + 1], b = rgba[i + 2];
+                if (strictNeutral) {
+                    if (g > r + 12 && g > b + 6) continue;
+                    if (r > g + 16 && (r - b) > 28 && pixelLum(r, g, b) < 205) continue;
+                }
+                if (isWhitePaper(r, g, b, seedLum, seedSat)) {
+                    seed[p] = 1; grow[p] = 1;
+                } else if (isWhitePaper(r, g, b, growLum, growSat)) {
+                    grow[p] = 1;
+                }
+            }
+            const out = [];
+            for (let sy = 0; sy < h; sy++) {
+                for (let sx = 0; sx < w; sx++) {
+                    const s = sy * w + sx;
+                    if (!seed[s] || vis[s]) continue;
+                    let head = 0, tail = 0;
+                    q[tail++] = s; vis[s] = 1;
+                    let x0 = sx, x1 = sx, y0 = sy, y1 = sy, area = 0, brightArea = 0;
+                    while (head < tail) {
+                        const cur = q[head++];
+                        const cx = cur % w, cy = (cur / w) | 0;
+                        area++;
+                        if (seed[cur]) brightArea++;
+                        if (cx < x0) x0 = cx;
+                        if (cx > x1) x1 = cx;
+                        if (cy < y0) y0 = cy;
+                        if (cy > y1) y1 = cy;
+                        if (cx > 0 && grow[cur - 1] && !vis[cur - 1]) { vis[cur - 1] = 1; q[tail++] = cur - 1; }
+                        if (cx < w - 1 && grow[cur + 1] && !vis[cur + 1]) { vis[cur + 1] = 1; q[tail++] = cur + 1; }
+                        if (cy > 0 && grow[cur - w] && !vis[cur - w]) { vis[cur - w] = 1; q[tail++] = cur - w; }
+                        if (cy < h - 1 && grow[cur + w] && !vis[cur + w]) { vis[cur + w] = 1; q[tail++] = cur + w; }
+                    }
+                    const cw = x1 - x0 + 1, ch = y1 - y0 + 1;
+                    if (ch >= minCardH && cw >= Math.round(minCardH * 0.62) && brightArea >= minCardH * 6) {
+                        for (let k = 0; k < tail; k++) dstMask[q[k]] = 1;
+                        out.push({ x0, y0, x1, y1, w: cw, h: ch, area });
+                    }
+                }
+            }
+            return out;
+        };
+
+        const baseLum = typeof cc.paperLumMin === 'number' ? cc.paperLumMin : 178;
+        const brightSeed = Math.max(176, Math.min(206, baseLum + 20));
+        let comps = collectPlayerComps(brightSeed, 36, Math.max(142, brightSeed - 48), 34, false, mask);
+        // Automatic dimmed-card fallback when sitting out ("WAIT FOR NEXT GAME") OR during a split
+        // when one split hand is active (bright) and the waiting split hand is dimmed!
+        if (baseLum <= 195 && comps.length === 0) {
+            const dimSeed = Math.max(126, baseLum - 44);
+            comps = collectPlayerComps(dimSeed, 30, Math.max(114, dimSeed - 16), 32, true, mask);
+        } else if (baseLum <= 195 && comps.length === 1) {
+            const dimSeed = Math.max(126, baseLum - 44);
+            const dimMask = new Uint8Array(areaTot);
+            const dimComps = collectPlayerComps(dimSeed, 30, Math.max(114, dimSeed - 16), 32, true, dimMask);
+            const c0 = comps[0];
+            for (const dc of dimComps) {
+                const horizGap = Math.max(dc.x0 - c0.x1, c0.x0 - dc.x1);
+                const yOverlap = Math.min(c0.y1, dc.y1) - Math.max(c0.y0, dc.y0);
+                const minH = Math.min(c0.h, dc.h);
+                if (horizGap >= Math.max(8, Math.round(w * 0.05)) &&
+                    yOverlap >= minH * 0.45 &&
+                    dc.h >= Math.round(c0.h * 0.62) &&
+                    dc.w >= Math.round(c0.w * 0.50)) {
+                    for (let y = dc.y0; y <= dc.y1; y++) {
+                        const rowOff = y * w;
+                        for (let x = dc.x0; x <= dc.x1; x++) {
+                            if (dimMask[rowOff + x]) mask[rowOff + x] = 1;
+                        }
+                    }
+                    comps.push(dc);
+                }
+            }
+        }
+        comps.sort((a, b) => a.x0 - b.x0);
+
+        // Detect Evolution Split layout: two horizontally separated card clusters at similar vertical band
+        let isSplitLayout = false;
+        if (comps.length >= 2) {
+            for (let a = 0; a < comps.length && !isSplitLayout; a++) {
+                for (let b = a + 1; b < comps.length; b++) {
+                    const ca = comps[a], cb = comps[b];
+                    const horizGap = cb.x0 - ca.x1;
+                    const yOverlap = Math.min(ca.y1, cb.y1) - Math.max(ca.y0, cb.y0);
+                    const minH = Math.min(ca.h, cb.h);
+                    if (horizGap >= Math.max(8, Math.round(w * 0.05)) && yOverlap >= minH * 0.45) {
+                        isSplitLayout = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        const cards = [];
+        const singleCardH = Math.max(26, Math.round((refGameH || h * 5.0) * (geo.playerCardRelH || 0.066)));
+        const singleCardW = Math.round(singleCardH * (geo.playerCardAspect || 0.90));
+        const seamWhiteLum = Math.max(120, Math.min(185, baseLum - 12));
+
+        const findHorizontalSeamY = (bufRgba, bw, bh, xStart, xEnd, yGuess, yMin, yMax) => {
+            const lo = Math.max(0, yMin);
+            const hi = Math.min(bh - 1, yMax);
+            if (lo > hi) return yGuess;
+            let bestY = Math.max(lo, Math.min(hi, yGuess));
+            let bestScore = -1e9;
+            const spanW = Math.max(1, xEnd - xStart + 1);
+            for (let y = lo; y <= hi; y++) {
+                let sumLum = 0, wCnt = 0;
+                for (let x = xStart; x <= xEnd; x++) {
+                    const i = (y * bw + x) * 4;
+                    const r = bufRgba[i], g = bufRgba[i + 1], b = bufRgba[i + 2];
+                    const lum = pixelLum(r, g, b);
+                    sumLum += lum;
+                    if (isWhitePaper(r, g, b, seamWhiteLum, 42)) wCnt++;
+                }
+                const meanLum = sumLum / spanW;
+                const wFrac = wCnt / spanW;
+                const sc = (1.0 - wFrac) * 55 + (225 - meanLum) * 0.35 - Math.abs(y - yGuess) * 1.4;
+                if (sc > bestScore) {
+                    bestScore = sc;
+                    bestY = y;
+                }
+            }
+            return bestY;
+        };
+
+        const compSlopes = comps.map(rc => estimateComponentShearSlope(mask, w, rc));
+        // On a 2-hand Split layout, left & right hands sit symmetrically toward the table vanishing point:
+        // if the active (bright) hand gives a clean shear slope while the dimmed waiting hand returns 0, mirror it!
+        if (isSplitLayout && comps.length === 2) {
+            if (compSlopes[0] <= -0.10 && compSlopes[1] === 0) compSlopes[1] = -compSlopes[0];
+            else if (compSlopes[1] >= 0.10 && compSlopes[0] === 0) compSlopes[0] = -compSlopes[1];
+        }
+
+        for (let compIdx = 0; compIdx < comps.length; compIdx++) {
+            const rawComp = comps[compIdx];
+            const slope = compSlopes[compIdx];
+            const isSlantedSplit = isSplitLayout || Math.abs(slope) >= 0.10;
+            const effCardH = isSlantedSplit ? Math.max(18, Math.round(singleCardH * 0.76)) : singleCardH;
+            const effCardW = isSlantedSplit ? Math.max(16, Math.round(singleCardW * 0.76)) : singleCardW;
+
+            let cRgba = rgba, cMask = mask, cW = w, cH = h, comp = rawComp;
+            let mapBoxBack = (b) => b;
+            if (Math.abs(slope) >= 0.085) {
+                const rect = unshearComponentPatch(rgba, mask, w, h, rawComp, slope);
+                if (rect) {
+                    cRgba = rect.rgba;
+                    cMask = rect.mask;
+                    cW = rect.w;
+                    cH = rect.h;
+                    comp = rect.comp;
+                    mapBoxBack = rect.mapBoxBack;
+                }
+            }
+
+            const evalBox = (box, excludeBox) => {
+                const feats = extractCardFeatures(cRgba, cW, cH, box, Object.assign({}, opts, {
+                    config: cfg,
+                    zoneKey: 'player',
+                    excludeBox,
+                    minPipPx: isSlantedSplit ? 4 : 5
+                }));
+                if (!feats) return;
+                const cls = classifyCardFeatures(feats, model, cfg, opts);
+                if (cls && !cls.rejected) {
+                    cards.push(Object.assign({ box: mapBoxBack(box), feats, shearSlope: slope }, cls));
+                }
+            };
+
+            if (comp.w <= effCardW * 1.22 && comp.h <= effCardH * 1.22) {
+                evalBox({ x: comp.x0, y: comp.y0, w: comp.w, h: comp.h }, null);
+                continue;
+            }
+
+            const rawTopY = new Int16Array(comp.w);
+            for (let lx = 0; lx < comp.w; lx++) {
+                const x = comp.x0 + lx;
+                let ty = comp.y1;
+                for (let y = comp.y0; y <= comp.y1; y++) {
+                    if (cMask[y * cW + x]) { ty = y; break; }
+                }
+                rawTopY[lx] = ty;
+            }
+            const topY = new Int16Array(comp.w);
+            for (let lx = 0; lx < comp.w; lx++) {
+                let best = rawTopY[lx];
+                for (let d = -3; d <= 3; d++) {
+                    const k = Math.max(0, Math.min(comp.w - 1, lx + d));
+                    if (rawTopY[k] < best) best = rawTopY[k];
+                }
+                topY[lx] = best;
+            }
+
+            let initTop = comp.y1;
+            for (let k = 2; k <= Math.min(comp.w - 1, 8); k++) {
+                if (rawTopY[k] < initTop) initTop = rawTopY[k];
+            }
+            const corners = [{ x: comp.x0, y: initTop }];
+            const minStepDx = Math.max(9, Math.round(effCardW * 0.34));
+            const minDropUp = Math.max(9, Math.round(effCardH * 0.26));
+            let lastCornerLx = 0;
+
+            for (let lx = minStepDx; lx < comp.w - Math.round(effCardW * 0.52); lx++) {
+                if (lx - lastCornerLx < minStepDx) continue;
+                const lastCornerY = corners[corners.length - 1].y;
+                const nextY = topY[Math.min(comp.w - 1, lx + 3)];
+                const localTransition = topY[Math.max(0, lx - 3)] - nextY;
+                if (lastCornerY - nextY >= minDropUp && localTransition >= Math.floor(minDropUp * 0.45)) {
+                    // Find true flat top plateau of this stepped card (prevents clipping rounded top edges)
+                    const platEnd = Math.min(comp.w - 1, lx + Math.max(8, Math.round(effCardW * 0.55)));
+                    let plateauY = nextY;
+                    for (let k = lx; k <= platEnd; k++) {
+                        if (rawTopY[k] < plateauY) plateauY = rawTopY[k];
+                    }
+                    let stepLx = lx;
+                    for (let k = Math.max(lastCornerLx + minStepDx, lx - 3); k <= Math.min(comp.w - 3, lx + 6); k++) {
+                        if (rawTopY[k] <= plateauY + 4) { stepLx = k; break; }
+                    }
+                    corners.push({ x: comp.x0 + stepLx, y: plateauY });
+                    lastCornerLx = stepLx;
+                }
+            }
+
+            // Case A: 2-row stacked Player hand (3+ cards where the newest hit/bust card sits at
+            // top-left above Card #1 and overlaps Card #2's top-left corner, e.g. K♣ over 3♥ + A♦).
+            let dropLx = -1;
+            if (corners.length === 1 && initTop <= comp.y0 + Math.max(7, Math.round(effCardH * 0.24))) {
+                const minDropDown = Math.max(8, Math.round(effCardH * 0.22));
+                const srchStart = Math.max(10, Math.round(effCardW * 0.58));
+                const srchEnd = Math.min(comp.w - 4, Math.round(Math.max(effCardW * 1.35, comp.w * 0.80)));
+                for (let lx = srchStart; lx <= srchEnd; lx++) {
+                    if (rawTopY[lx] - initTop >= minDropDown &&
+                        rawTopY[Math.min(comp.w - 1, lx + 2)] - initTop >= minDropDown) {
+                        dropLx = lx;
+                        break;
+                    }
+                }
+            }
+            const isVerticalPillar = (
+                corners.length === 1 &&
+                dropLx < 0 &&
+                comp.h >= Math.round(comp.w * 1.48) &&
+                comp.h >= Math.round(effCardH * 1.55)
+            );
+            const isTopLeftStack = (dropLx > 0 && comp.h >= Math.round(dropLx * 1.32)) || isVerticalPillar;
+
+            if (isTopLeftStack) {
+                const topW = dropLx > 0 ? dropLx : comp.w;
+                // Infer true single-card height directly from measured topW (zoom-invariant!)
+                const estCardH = Math.max(
+                    Math.round(effCardH * 0.82),
+                    Math.min(Math.round(comp.h * 0.68), Math.round(topW * 1.08))
+                );
+                const seamY = findHorizontalSeamY(
+                    cRgba, cW, cH,
+                    comp.x0 + 2,
+                    Math.min(comp.x1 - 2, comp.x0 + topW - 2),
+                    initTop + estCardH,
+                    initTop + Math.round(estCardH * 0.78),
+                    Math.min(comp.y1 - 8, initTop + Math.round(estCardH * 1.18))
+                );
+                const topBox = {
+                    x: comp.x0,
+                    y: initTop,
+                    w: Math.max(12, topW),
+                    h: Math.max(16, seamY - initTop)
+                };
+                evalBox(topBox, null);
+
+                // Exposed middle-right card (Card #2, e.g. A♦ with top-left covered by K♣)
+                let midRightBox = null;
+                if (dropLx > 0 && (comp.x1 + 1 - (comp.x0 + topW)) >= Math.round(topW * 0.22)) {
+                    let droppedTopY = comp.y1;
+                    for (let k = Math.min(comp.w - 1, topW + 2); k <= Math.min(comp.w - 1, topW + 10); k++) {
+                        if (rawTopY[k] < droppedTopY) droppedTopY = rawTopY[k];
+                    }
+                    if (droppedTopY >= comp.y1 - 6) droppedTopY = initTop;
+                    const ax0 = Math.max(comp.x0, (comp.x1 + 1) - Math.min(comp.w, Math.round(topW * 1.04)));
+                    const aw = (comp.x1 + 1) - ax0;
+                    const ah = Math.min((comp.y1 + 1) - droppedTopY, Math.round(estCardH * 1.08));
+                    if (aw >= 14 && ah >= 16) {
+                        midRightBox = { x: ax0, y: droppedTopY, w: aw, h: ah };
+                        evalBox(midRightBox, {
+                            x: topBox.x - 1,
+                            y: topBox.y - 1,
+                            w: topBox.w + 2,
+                            h: topBox.h + 2
+                        });
+                    }
+                }
+
+                // Lower-left card (Card #1, e.g. 3♥ directly underneath K♣)
+                const lowH = (comp.y1 + 1) - seamY;
+                if (lowH >= Math.round(estCardH * 0.55)) {
+                    const lowW = Math.min(comp.w, topW);
+                    const lowBox = {
+                        x: comp.x0,
+                        y: seamY,
+                        w: Math.max(12, lowW),
+                        h: Math.min(lowH, Math.round(estCardH * 1.18))
+                    };
+                    const lowExcl = midRightBox ? {
+                        x: midRightBox.x - 1,
+                        y: midRightBox.y - 1,
+                        w: midRightBox.w + 2,
+                        h: midRightBox.h + 2
+                    } : null;
+                    evalBox(lowBox, lowExcl);
+                }
+                continue;
+            }
+
+            // Case B: Single card (if comp is a normal card rectangle), or Diagonal UP-and-RIGHT staircase fan
+            if (corners.length === 1) {
+                if (comp.w >= Math.round(comp.h * 1.28) && comp.w >= Math.round(effCardW * 1.45)) {
+                    // Wide flat side-by-side 2-card pair (same top Y)
+                    const halfW = Math.round(comp.w * 0.52);
+                    evalBox({ x: comp.x0, y: comp.y0, w: halfW, h: comp.h }, null);
+                    evalBox({ x: comp.x0 + comp.w - halfW, y: comp.y0, w: halfW, h: comp.h }, null);
+                } else {
+                    evalBox({ x: comp.x0, y: comp.y0, w: comp.w, h: comp.h }, null);
+                }
+                continue;
+            }
+
+            const estW = Math.max(effCardW, (comp.x1 + 1) - corners[corners.length - 1].x);
+            const estH = Math.max(effCardH, Math.min(Math.round(estW * 1.35), (comp.y1 + 1) - corners[0].y));
+            for (let i = 0; i < corners.length; i++) {
+                const c = corners[i];
+                const isTopCard = (i === corners.length - 1);
+                const cardRight = isTopCard ? (comp.x1 + 1) : Math.min(comp.x1 + 1, c.x + estW);
+                const cardBot = (i === 0) ? Math.min(comp.y1 + 1, c.y + Math.round(estH * 1.15)) : Math.min(comp.y1 + 1, c.y + estH + 2);
+                const box = {
+                    x: c.x,
+                    y: c.y,
+                    w: Math.max(12, cardRight - c.x),
+                    h: Math.max(16, cardBot - c.y)
+                };
+                const exclPad = Math.max(2, Math.round(estW * 0.04));
+                const exclX = !isTopCard ? (corners[i + 1].x + exclPad) : comp.x1;
+                const excludeBox = (!isTopCard && exclX < comp.x1) ? {
+                    x: exclX,
+                    y: corners[i + 1].y - 1,
+                    w: comp.x1 - exclX + 2,
+                    h: Math.max(12, estH - 1)
+                } : null;
+                evalBox(box, excludeBox);
+            }
+
+            // 4-card 2-row stack where Row 2 itself fanned UP-and-RIGHT above a Row 1 card underneath corners[0]
+            if ((comp.y1 + 1) - (corners[0].y + estH) >= Math.round(estH * 0.55)) {
+                const seamY = findHorizontalSeamY(
+                    cRgba, cW, cH,
+                    comp.x0 + 2,
+                    Math.min(comp.x1 - 2, comp.x0 + estW - 2),
+                    corners[0].y + estH,
+                    corners[0].y + Math.round(estH * 0.78),
+                    Math.min(comp.y1 - 8, corners[0].y + Math.round(estH * 1.18))
+                );
+                evalBox({
+                    x: comp.x0,
+                    y: seamY,
+                    w: Math.min(comp.w, estW),
+                    h: Math.min((comp.y1 + 1) - seamY, Math.round(estH * 1.18))
+                }, null);
+            }
+        }
+        return cards;
+    }
+
+    // Detect Evolution Infinite Blackjack's "PLACE YOUR BETS" / "LAST BETS" countdown progress bar
+    // inside the configurable `bets` zone so Hole detection pauses while the dealer scoops cards.
+    // Uses background-invariant local vertical darkening for the semi-transparent dark track so
+    // bright moving dealer arms behind the bar never break tracking!
+    function detectInfiniteBettingPhase(rgba, w, h, config) {
+        if (!rgba || w < 24 || h < 12) {
+            return { active: false, barColor: 'none', barFrac: 0, confidence: 0, barRowY: -1, barH: 0 };
+        }
+
+        const area = w * h;
+        const lumBuf = new Float32Array(area);
+        const satBuf = new Uint8Array(area);
+        for (let p = 0; p < area; p++) {
+            const i = p * 4;
+            const r = rgba[i], g = rgba[i + 1], b = rgba[i + 2];
+            lumBuf[p] = pixelLum(r, g, b);
+            const mx = r > g ? (r > b ? r : b) : (g > b ? g : b);
+            const mn = r < g ? (r < b ? r : b) : (g < b ? g : b);
+            satBuf[p] = mx - mn;
+        }
+
+        // Offset (in rows) to sample background directly above & below the thin horizontal track
+        const vertOff = Math.max(4, Math.min(14, Math.round(h * 0.11)));
+
+        const rowG = new Uint16Array(h);
+        const rowY = new Uint16Array(h);
+        const rowR = new Uint16Array(h);
+        const rowDark = new Uint16Array(h);
+        const rowWhite = new Uint16Array(h);
+        const rowMeanLum = new Float32Array(h);
+        const rowDomCol = new Uint8Array(h); // 0=none, 1=green, 2=yellow, 3=red
+        const rowDomCnt = new Uint16Array(h);
+        const rowDomRun = new Uint16Array(h);
+        const rowBarSpan = new Uint16Array(h);
+        const rowType = new Uint8Array(w); // 0=bg, 1=G, 2=Y, 3=R, 4=track, 5=white
+
+        for (let y = 0; y < h; y++) {
+            let gCnt = 0, yCnt = 0, rCnt = 0, dCnt = 0, wCnt = 0, lumSum = 0;
+            const rowOff = y * w;
+            const yUp = y >= vertOff ? (y - vertOff) : -1;
+            const yDn = (y + vertOff < h) ? (y + vertOff) : -1;
+            for (let x = 0; x < w; x++) {
+                const p = rowOff + x;
+                const i = p * 4;
+                const r = rgba[i], g = rgba[i + 1], b = rgba[i + 2];
+                const lum = lumBuf[p];
+                const sat = satBuf[p];
+                lumSum += lum;
+
+                // Saturated progress-bar fill colors (tolerates stream compression & semi-transparent edges,
+                // while still rejecting warm dealer skin where g-b <= 24 and b >= 115)
+                const isGreen = (
+                    (g >= 102 && (g - r) >= 12 && (g - b) >= 24) ||
+                    (g >= 118 && r >= 92 && (g - b) >= 38 && (r - b) >= 18 && (g - r) >= -10)
+                );
+                const isYellow = !isGreen && (
+                    r >= 122 && g >= 104 && b <= 116 &&
+                    (r - b) >= 34 && (g - b) >= 26 && Math.abs(r - g) <= 58
+                );
+                const isRed = !isGreen && !isYellow && (
+                    r >= 138 && (r - g) >= 46 && (r - b) >= 54 && g <= 112 && b <= 108
+                );
+
+                // Background-invariant semi-transparent dark bar track:
+                // either dark neutral (over wood/hair) OR locally darkened vs pixels directly above & below
+                // (stays unbroken even when bright warm dealer arms move right behind the bar!)
+                let isRelDark = false;
+                if (yUp >= 0 && yDn >= 0 && lum <= 165) {
+                    const upLum = lumBuf[yUp * w + x];
+                    const dnLum = lumBuf[yDn * w + x];
+                    if ((upLum - lum) >= 20 && (dnLum - lum) >= 18) {
+                        isRelDark = true;
+                    }
+                }
+                const isAbsDark = (lum >= 10 && lum <= 116 && sat <= 34);
+                const isTrack = !isGreen && !isYellow && !isRed && (isAbsDark || isRelDark);
+                const isWhite = !isGreen && !isYellow && !isRed && !isTrack && (lum >= 182 && sat <= 36);
+
+                if (isGreen) { gCnt++; rowType[x] = 1; }
+                else if (isYellow) { yCnt++; rowType[x] = 2; }
+                else if (isRed) { rCnt++; rowType[x] = 3; }
+                else if (isTrack) { dCnt++; rowType[x] = 4; }
+                else if (isWhite) { wCnt++; rowType[x] = 5; }
+                else { rowType[x] = 0; }
+            }
+            rowG[y] = gCnt;
+            rowY[y] = yCnt;
+            rowR[y] = rCnt;
+            rowDark[y] = dCnt;
+            rowWhite[y] = wCnt;
+            rowMeanLum[y] = lumSum / w;
+
+            let dom = 0, domC = 0;
+            if (gCnt >= yCnt && gCnt >= rCnt && gCnt > 0) { dom = 1; domC = gCnt; }
+            else if (yCnt >= rCnt && yCnt > 0) { dom = 2; domC = yCnt; }
+            else if (rCnt > 0) { dom = 3; domC = rCnt; }
+            rowDomCol[y] = dom;
+            rowDomCnt[y] = domC;
+
+            // Measure longest contiguous bar-color run and full bar+digit+track span (small gap tolerance)
+            let bestDomRun = 0, curDomRun = 0, domGap = 0;
+            let curSpan = 0, spanGap = 0;
+            let spanHasDom = false, bestSpanWithDom = 0;
+            const maxSpanGap = Math.max(3, Math.round(w * 0.022));
+            for (let x = 0; x < w; x++) {
+                const t = rowType[x];
+                if (dom > 0 && t === dom) {
+                    curDomRun += (curDomRun > 0 ? domGap : 0) + 1;
+                    domGap = 0;
+                    if (curDomRun > bestDomRun) bestDomRun = curDomRun;
+                } else {
+                    domGap++;
+                    if (domGap > 2) { curDomRun = 0; domGap = 0; }
+                }
+
+                const onBar = (dom > 0 && t === dom) || t === 4 || t === 5;
+                if (onBar) {
+                    if (dom > 0 && t === dom) spanHasDom = true;
+                    curSpan += (curSpan > 0 ? spanGap : 0) + 1;
+                    spanGap = 0;
+                    if (spanHasDom && curSpan > bestSpanWithDom) bestSpanWithDom = curSpan;
+                } else {
+                    spanGap++;
+                    if (spanGap > maxSpanGap) { curSpan = 0; spanGap = 0; spanHasDom = false; }
+                }
+            }
+            rowDomRun[y] = bestDomRun;
+            rowBarSpan[y] = bestSpanWithDom;
+        }
+
+        // Tolerate both wide user-drawn boxes and short low-countdown bars (3, 2, 1s left!)
+        const minDomRun = Math.max(4, Math.round(w * 0.025));
+        const minDomCnt = Math.max(5, Math.round(w * 0.028));
+        const minBarSpan = Math.max(22, Math.round(w * 0.30));
+        const minBandH = h >= 64 ? 2 : 1;
+        const maxBandH = Math.max(14, Math.round(h * 0.25));
+
+        const colNames = ['none', 'green', 'yellow', 'red'];
+        let bestBand = null;
+
+        let y = 1;
+        while (y < h - 1) {
+            const dom = rowDomCol[y];
+            const okRow = dom > 0 &&
+                rowDomRun[y] >= minDomRun &&
+                rowDomCnt[y] >= minDomCnt &&
+                rowBarSpan[y] >= minBarSpan;
+            if (!okRow) { y++; continue; }
+
+            const y0 = y;
+            while (y < h - 1 && rowDomCol[y] === dom &&
+                   rowDomRun[y] >= Math.max(3, Math.floor(minDomRun * 0.70)) &&
+                   rowBarSpan[y] >= Math.floor(minBarSpan * 0.82)) {
+                y++;
+            }
+            const y1 = y - 1;
+            const bandH = y1 - y0 + 1;
+
+            if (bandH >= minBandH && bandH <= maxBandH) {
+                let sumDom = 0, sumSpan = 0, sumDark = 0, sumLumIn = 0;
+                for (let ry = y0; ry <= y1; ry++) {
+                    sumDom += rowDomCnt[ry];
+                    sumSpan += rowBarSpan[ry];
+                    sumDark += rowDark[ry];
+                    sumLumIn += rowMeanLum[ry];
+                }
+                const inDomFrac = sumDom / (bandH * w);
+                const inSpanFrac = sumSpan / (bandH * w);
+                const inDarkFrac = sumDark / (bandH * w);
+
+                // Sharp vertical isolation check: bar color must drop sharply 2..5px above & below the bar
+                let outDomSum = 0, outRows = 0, outLumSum = 0;
+                const checkRow = (ry) => {
+                    if (ry < 0 || ry >= h) return;
+                    const c = dom === 1 ? rowG[ry] : (dom === 2 ? rowY[ry] : rowR[ry]);
+                    outDomSum += c / w;
+                    outLumSum += rowMeanLum[ry];
+                    outRows++;
+                };
+                for (let d = 2; d <= 5; d++) { checkRow(y0 - d); checkRow(y1 + d); }
+                const outDomFrac = outRows > 0 ? (outDomSum / outRows) : 0;
+
+                if (outDomFrac <= Math.max(0.015, inDomFrac * 0.38) && outDomFrac <= 0.065) {
+                    // Count bright white UI text ("PLACE YOUR BETS" / "LAST BETS" / timer digit) above & on bar
+                    const textTop = Math.max(0, y0 - Math.round(h * 0.62));
+                    let whiteTextPx = 0;
+                    for (let ry = textTop; ry <= y1; ry++) whiteTextPx += rowWhite[ry];
+                    const whiteTextFrac = whiteTextPx / Math.max(1, (y1 - textTop + 1) * w);
+
+                    const hasStrongFill = inDomFrac >= 0.16;
+                    const hasTrackContrast = inDarkFrac >= 0.14 && inSpanFrac >= 0.34 && (outRows === 0 || (sumLumIn / bandH) < (outLumSum / outRows) + 22);
+                    const hasWhiteUiText = whiteTextFrac >= 0.009 && whiteTextPx >= 10;
+
+                    if (hasStrongFill || (hasTrackContrast && hasWhiteUiText) || (inDomFrac >= 0.07 && inSpanFrac >= 0.45 && (hasTrackContrast || hasWhiteUiText))) {
+                        const barFrac = Math.min(1.0, Math.max(0.03, inDomFrac / Math.max(0.30, inSpanFrac)));
+                        const conf = Math.min(0.99,
+                            0.55 +
+                            Math.min(0.22, inSpanFrac * 0.30) +
+                            Math.min(0.14, inDomFrac * 0.30) +
+                            (hasWhiteUiText ? 0.09 : 0)
+                        );
+                        if (!bestBand || conf > bestBand.confidence) {
+                            bestBand = {
+                                active: true,
+                                barColor: colNames[dom],
+                                barFrac: Number(barFrac.toFixed(3)),
+                                confidence: Number(conf.toFixed(3)),
+                                barRowY: y0,
+                                barH: bandH
+                            };
+                        }
+                    }
+                }
+            }
+        }
+
+        return bestBand || { active: false, barColor: 'none', barFrac: 0, confidence: 0, barRowY: -1, barH: 0 };
+    }
+
+    function detectInfiniteHoleZone(rgba, w, h, model, config, opts) {
+        const cfg = config || createDefaultConfig('infinite');
+        const cc = cfg.colorCalib || {};
+        const areaTot = w * h;
+        const mask = sharedScratch.u8('ih_mask', areaTot);
+        for (let y = 1; y < h - 1; y++) {
+            for (let x = 1; x < w - 1; x++) {
+                const i = (y * w + x) * 4;
+                const r = rgba[i], g = rgba[i + 1], b = rgba[i + 2];
+                const lum = pixelLum(r, g, b);
+                if (r > g && (r - b) > 28 && lum < 208) continue;
+                if (isWhitePaper(r, g, b, cc.paperLumMin || 178, cc.paperSatMax || 40)) {
+                    mask[y * w + x] = 1;
+                }
+            }
+        }
+        const vis = sharedScratch.u8('ih_vis', areaTot);
+        const q = sharedScratch.i32('ih_q', areaTot);
+        let bestComp = null;
+        for (let sy = 1; sy < h - 1; sy++) {
+            for (let sx = 1; sx < w - 1; sx++) {
+                const s = sy * w + sx;
+                if (!mask[s] || vis[s]) continue;
+                let head = 0, tail = 0;
+                q[tail++] = s; vis[s] = 1;
+                let x0 = sx, x1 = sx, y0 = sy, y1 = sy, area = 0;
+                while (head < tail) {
+                    const cur = q[head++];
+                    const cx = cur % w, cy = (cur / w) | 0;
+                    area++;
+                    if (cx < x0) x0 = cx;
+                    if (cx > x1) x1 = cx;
+                    if (cy < y0) y0 = cy;
+                    if (cy > y1) y1 = cy;
+                    if (cx > 0 && mask[cur - 1] && !vis[cur - 1]) { vis[cur - 1] = 1; q[tail++] = cur - 1; }
+                    if (cx < w - 1 && mask[cur + 1] && !vis[cur + 1]) { vis[cur + 1] = 1; q[tail++] = cur + 1; }
+                    if (cy > 0 && mask[cur - w] && !vis[cur - w]) { vis[cur - w] = 1; q[tail++] = cur - w; }
+                    if (cy < h - 1 && mask[cur + w] && !vis[cur + w]) { vis[cur + w] = 1; q[tail++] = cur + w; }
+                }
+                const cw = x1 - x0 + 1, ch = y1 - y0 + 1;
+                const aspect = cw / Math.max(1, ch);
+                if (area >= 140 && cw >= 15 && ch >= 15 && aspect >= 0.45 && aspect <= 2.25 &&
+                    (!bestComp || area > bestComp.area)) {
+                    bestComp = { x: x0, y: y0, w: cw, h: ch, area };
+                }
+            }
+        }
+        const whiteFrac = bestComp ? (bestComp.area / Math.max(1, (w - 2) * (h - 2))) : 0;
+        if (!bestComp || whiteFrac < 0.072) return { present: false, whiteFrac, card: null };
+        const box = {
+            x: Math.max(1, bestComp.x - 2),
+            y: Math.max(1, bestComp.y - 3),
+            w: Math.min(w - 2, bestComp.w + 4),
+            h: Math.min(h - 2, bestComp.h + 5)
+        };
+        const feats = extractCardFeatures(rgba, w, h, box, Object.assign({}, opts, {
+            config: cfg,
+            zoneKey: 'hole',
+            minWhitePx: 95,
+            minWhiteFrac: 0.26,
+            minInk: 22.0
+        }));
+        if (!feats) return { present: whiteFrac >= 0.11, whiteFrac, card: null, box };
+        const cls = classifyCardFeatures(feats, model, cfg, opts);
+        if (!cls || cls.rejected) return { present: false, whiteFrac, card: null, box };
+        return {
+            present: true,
+            whiteFrac,
+            box,
+            card: Object.assign({ box, feats, clarity: bestComp.area * (feats.redInk + feats.blackInk) }, cls)
+        };
+    }
+
+    // Classic 7-Seat Felt Solid Mask using O(1) Integral Image 5x5 density opening
+    function buildClassicFeltSolidMask(rgba, w, h, bgRgba, config) {
+        const cfg = config || createDefaultConfig('classic');
+        const cc = cfg.colorCalib || {};
+        const lumMin = typeof cc.paperLumMin === 'number' ? cc.paperLumMin : 186;
+        const satMax = typeof cc.paperSatMax === 'number' ? cc.paperSatMax : 38;
+        const greenDelta = typeof cc.feltGreenDelta === 'number' ? cc.feltGreenDelta : 10;
+        const skinDelta = typeof cc.skinWarmDelta === 'number' ? cc.skinWarmDelta : 14;
+
+        const n = w * h;
+        const rawWhite = sharedScratch.u8('cf_raw', n);
+        const intRaw = sharedScratch.i32('cf_int', (w + 1) * (h + 1));
+
+        for (let p = 0; p < n; p++) {
+            const i = p * 4;
+            const r = rgba[i], g = rgba[i + 1], b = rgba[i + 2];
+            if (g > r + greenDelta && g > b + 6) continue;
+            const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+            if (r > g + skinDelta && r > b + (skinDelta - 2) && lum < 218) continue;
+            const mx = r > g ? (r > b ? r : b) : (g > b ? g : b);
+            const mn = r < g ? (r < b ? r : b) : (g < b ? g : b);
+            if (lum < lumMin || (mx - mn) > satMax) continue;
+            if (bgRgba && bgRgba.length === rgba.length) {
+                const bgLum = 0.299 * bgRgba[i] + 0.587 * bgRgba[i + 1] + 0.114 * bgRgba[i + 2];
+                if (bgLum >= 165 && Math.abs(lum - bgLum) < 28) continue;
+            }
+            rawWhite[p] = 1;
+        }
+
+        buildIntegralU8(rawWhite, w, h, intRaw);
+        const coreWhite = sharedScratch.u8('cf_core', n);
+        for (let y = 2; y < h - 2; y++) {
+            for (let x = 2; x < w - 2; x++) {
+                if (!rawWhite[y * w + x]) continue;
+                if (rectSumIntegral(intRaw, w, h, x - 2, y - 2, x + 2, y + 2) >= 13) {
+                    coreWhite[y * w + x] = 1;
+                }
+            }
+        }
+
+        buildIntegralU8(coreWhite, w, h, intRaw);
+        const solid = new Uint8Array(n);
+        let solidCount = 0;
+        for (let y = 1; y < h - 1; y++) {
+            for (let x = 1; x < w - 1; x++) {
+                if (!rawWhite[y * w + x]) continue;
+                if (rectSumIntegral(intRaw, w, h, x - 2, y - 2, x + 2, y + 2) > 0) {
+                    solid[y * w + x] = 1;
+                    solidCount++;
+                }
+            }
+        }
+        return { solid, solidCount };
+    }
+
+    function estimateMaskOrientation(mask, w, comp) {
+        let sumX = 0, sumY = 0, n = 0;
+        for (let y = comp.y0; y <= comp.y1; y++) {
+            for (let x = comp.x0; x <= comp.x1; x++) {
+                if (mask[y * w + x]) { sumX += x; sumY += y; n++; }
+            }
+        }
+        if (n < 25) return 0;
+        const mx = sumX / n, my = sumY / n;
+        let u20 = 0, u02 = 0, u11 = 0;
+        for (let y = comp.y0; y <= comp.y1; y++) {
+            for (let x = comp.x0; x <= comp.x1; x++) {
+                if (mask[y * w + x]) {
+                    const dx = x - mx, dy = y - my;
+                    u20 += dx * dx; u02 += dy * dy; u11 += dx * dy;
+                }
+            }
+        }
+        const theta = 0.5 * Math.atan2(2 * u11, u20 - u02);
+        let dev = theta - (theta >= 0 ? Math.PI * 0.5 : -Math.PI * 0.5);
+        if (dev > Math.PI * 0.5) dev -= Math.PI;
+        if (dev < -Math.PI * 0.5) dev += Math.PI;
+        return Math.max(-0.85, Math.min(0.85, dev));
+    }
+
+    function mapArcXToSeat(normX) {
+        const idx = Math.max(0, Math.min(6, Math.floor(normX * 7)));
+        return 7 - idx;
+    }
+
+    function seatNominalAngleRad(seatNum, config) {
+        if (config && Array.isArray(config.seats)) {
+            const found = config.seats.find(s => s.seat === seatNum);
+            if (found && typeof found.angleDeg === 'number') {
+                return (found.angleDeg * Math.PI) / 180;
+            }
+        }
+        const deg = (seatNum - 4) * 8.5;
+        return (deg * Math.PI) / 180;
+    }
+
+    // Resolution-invariant Classic Felt card detector
+    function detectClassicFeltZone(rgba, w, h, refGameW, refGameH, solidMask, model, config, opts) {
+        const cfg = config || createDefaultConfig('classic');
+        const o = opts || {};
+        const isDealer = !!o.isDealerFelt;
+        const geo = cfg.geometry || {};
+        const gH = refGameH || (isDealer ? h * 13.0 : h * 4.3);
+        const expCardH = Math.max(20, gH * (isDealer ? (geo.dealerCardRelH || 0.056) : (geo.seatCardRelH || 0.068)));
+        const expCardW = Math.max(14, expCardH * (geo.cardAspect || 0.70));
+        const singleCardRefArea = Math.max(240, expCardW * expCardH * 0.82);
+        const minArea = Math.max(90, Math.round(singleCardRefArea * 0.18));
+
+        const n = w * h;
+        const vis = sharedScratch.u8('dcf_vis', n);
+        const q = sharedScratch.i32('dcf_q', n);
+        const rawComps = [];
+
+        for (let sy = 0; sy < h; sy++) {
+            for (let sx = 0; sx < w; sx++) {
+                const s = sy * w + sx;
+                if (!solidMask[s] || vis[s]) continue;
+                let head = 0, tail = 0;
+                q[tail++] = s; vis[s] = 1;
+                let x0 = sx, x1 = sx, y0 = sy, y1 = sy, area = 0;
+                while (head < tail) {
+                    const cur = q[head++];
+                    const cx = cur % w, cy = (cur / w) | 0;
+                    area++;
+                    if (cx < x0) x0 = cx;
+                    if (cx > x1) x1 = cx;
+                    if (cy < y0) y0 = cy;
+                    if (cy > y1) y1 = cy;
+                    if (cx > 0 && solidMask[cur - 1] && !vis[cur - 1]) { vis[cur - 1] = 1; q[tail++] = cur - 1; }
+                    if (cx < w - 1 && solidMask[cur + 1] && !vis[cur + 1]) { vis[cur + 1] = 1; q[tail++] = cur + 1; }
+                    if (cy > 0 && solidMask[cur - w] && !vis[cur - w]) { vis[cur - w] = 1; q[tail++] = cur - w; }
+                    if (cy < h - 1 && solidMask[cur + w] && !vis[cur + w]) { vis[cur + w] = 1; q[tail++] = cur + w; }
+                }
+                const cw = x1 - x0 + 1, ch = y1 - y0 + 1;
+                if (area >= minArea && cw >= 11 && ch >= 12) {
+                    rawComps.push({ x0, y0, x1, y1, w: cw, h: ch, area });
+                }
+            }
+        }
+        rawComps.sort((a, b) => (a.x0 - b.x0) || (a.y1 - b.y1));
+
+        const zoneKey = isDealer ? 'dealerFelt' : 'seat';
+        const cards = [];
+
+        const evalSub = (box, pcaAngle, seatEst) => {
+            const nomAngle = isDealer ? 0 : (typeof o.fixedAngleRad === 'number' ? o.fixedAngleRad : seatNominalAngleRad(seatEst, cfg));
+            const deskewAngle = Math.abs(pcaAngle) > 0.06 ? pcaAngle : nomAngle;
+            const feats = extractCardFeatures(rgba, w, h, box, Object.assign({}, o, {
+                config: cfg,
+                modelType: 'classic',
+                zoneKey,
+                deskewAngle,
+                minPipPx: 5
+            }));
+            if (!feats) return;
+            const cls = classifyCardFeatures(feats, model, cfg, o);
+            if (cls && !cls.rejected) {
+                cards.push(Object.assign({
+                    box,
+                    feats,
+                    seatEstimate: isDealer ? null : seatEst
+                }, cls));
+            }
+        };
+
+        for (const comp of rawComps) {
+            const seatEst = o.fixedSeat || mapArcXToSeat((comp.x0 + comp.x1) * 0.5 / w);
+            const estCards = Math.max(1, Math.min(5, Math.round(comp.area / singleCardRefArea)));
+            const compAspect = comp.w / Math.max(1, comp.h);
+            const rectFill = comp.area / Math.max(1, comp.w * comp.h);
+            const looksLikeSingleCardRect = (compAspect >= 0.56 && compAspect <= 0.96 && rectFill >= 0.74 && comp.area <= singleCardRefArea * 3.4);
+            const isWideDealerFan = isDealer && comp.w >= expCardW * 1.65 && compAspect >= 1.18;
+            const allowSplit = !looksLikeSingleCardRect && (
+                isWideDealerFan ||
+                (estCards >= 2 && comp.area >= singleCardRefArea * 1.55 &&
+                 (comp.w >= expCardW * 1.55 || comp.h >= expCardH * 1.55))
+            );
+
+            if (!allowSplit) {
+                const angle = estimateMaskOrientation(solidMask, w, comp);
+                evalSub({ x: comp.x0, y: comp.y0, w: comp.w, h: comp.h }, angle, seatEst);
+                continue;
+            }
+
+            const splitHorizontal = isDealer || (comp.w >= comp.h * 1.15);
+            if (splitHorizontal) {
+                const nSlices = Math.max(2, Math.min(5, Math.round(comp.w / Math.max(14, expCardW * 0.85))));
+                for (let k = 0; k < nSlices; k++) {
+                    const sx0 = comp.x0 + Math.round((k / nSlices) * comp.w);
+                    const sx1 = comp.x0 + Math.round(((k + 1) / nSlices) * comp.w);
+                    const sSeat = o.fixedSeat || mapArcXToSeat((sx0 + sx1) * 0.5 / w);
+                    evalSub({ x: sx0, y: comp.y0, w: Math.max(12, sx1 - sx0), h: comp.h }, 0, sSeat);
+                }
+            } else {
+                const nSlices = Math.max(2, Math.min(4, estCards));
+                for (let k = 0; k < nSlices; k++) {
+                    const invK = nSlices - 1 - k;
+                    const sy0 = comp.y0 + Math.round((invK / nSlices) * comp.h);
+                    const sy1 = comp.y0 + Math.round(((invK + 1) / nSlices) * comp.h);
+                    const subBox = { x: comp.x0, y: sy0, w: comp.w, h: Math.max(14, sy1 - sy0) };
+                    const angle = estimateMaskOrientation(solidMask, w, {
+                        x0: subBox.x, y0: subBox.y, x1: subBox.x + subBox.w - 1, y1: subBox.y + subBox.h - 1
+                    });
+                    evalSub(subBox, angle, seatEst);
+                }
+            }
+        }
+        return cards;
+    }
+
+    // -----------------------------------------------------------------------
+    // 7. Anti-Duplicate Persistent Temporal Trackers (Infinite & Classic)
+    // -----------------------------------------------------------------------
+    function aggregateVoteDistribution(votesObj, fallbackKey, fallbackConf) {
+        let bestK = fallbackKey || '';
+        let bestW = -1;
+        let totW = 0;
+        for (const k of Object.keys(votesObj)) {
+            const w = votesObj[k];
+            totW += w;
+            if (w > bestW) { bestW = w; bestK = k; }
+        }
+        const conf = totW > 0 ? Math.min(0.99, bestW / totW) : (fallbackConf || 0);
+        return { key: bestK, conf };
+    }
+
+    function createInfiniteSlotTracker(getConfig, getModel) {
+        const zoneState = {
+            dealer: { slots: [], prevSubLums: null, stableFrames: 0, emptySince: 0, recentCommitted: [] },
+            player: { slots: [], prevSubLums: null, stableFrames: 0, emptySince: 0, recentCommitted: [] }
+        };
+        const holeState = {
+            active: false,
+            committed: false,
+            firstSeenMs: 0,
+            validFrames: 0,
+            absentFrames: 0,
+            prevSubLums: null,
+            rankVotes: {},
+            suitVotes: {},
+            colorVotes: { R: 0, B: 0 },
+            bestCard: null,
+            lastCommitMs: -1e9,
+            lastCommitHash: null,
+            lastCommitColor: null
+        };
+        let pendingHoleEmits = [];
+        let recentPlayerCommits = [];
+        let holeSuppressUntilMs = 0;
+        let bettingActive = false;
+        let bettingOnStreak = 0;
+        let bettingOffStreak = 0;
+        let bettingLastInfo = { active: false, barColor: 'none', barFrac: 0, confidence: 0 };
+
+        function clearHoleState() {
+            holeState.active = false;
+            holeState.committed = false;
+            holeState.validFrames = 0;
+            holeState.absentFrames = 0;
+            holeState.rankVotes = {};
+            holeState.suitVotes = {};
+            holeState.colorVotes = { R: 0, B: 0 };
+            holeState.bestCard = null;
+        }
+
+        function reset() {
+            for (const k of ['dealer', 'player']) {
+                zoneState[k] = { slots: [], prevSubLums: null, stableFrames: 0, emptySince: 0, recentCommitted: [] };
+            }
+            clearHoleState();
+            holeState.prevSubLums = null;
+            holeState.lastCommitMs = -1e9;
+            holeState.lastCommitHash = null;
+            holeState.lastCommitColor = null;
+            pendingHoleEmits = [];
+            recentPlayerCommits = [];
+            holeSuppressUntilMs = 0;
+            bettingActive = false;
+            bettingOnStreak = 0;
+            bettingOffStreak = 0;
+            bettingLastInfo = { active: false, barColor: 'none', barFrac: 0, confidence: 0 };
+        }
+
+        function setBettingPhase(isActive, nowMs) {
+            const cfg = getConfig ? getConfig() : createDefaultConfig('infinite');
+            const tr = cfg.tracker || {};
+            const graceMs = typeof tr.bettingHoleGraceMs === 'number' ? tr.bettingHoleGraceMs : 1400;
+            bettingActive = !!isActive;
+            if (bettingActive) {
+                bettingOnStreak = 2;
+                bettingOffStreak = 0;
+                holeSuppressUntilMs = Math.max(holeSuppressUntilMs, nowMs + graceMs);
+                clearHoleState();
+                pendingHoleEmits = [];
+            } else {
+                bettingOnStreak = 0;
+                bettingOffStreak = 6;
+            }
+            return {
+                active: bettingActive,
+                rawActive: bettingActive,
+                barColor: bettingLastInfo.barColor,
+                barFrac: bettingLastInfo.barFrac,
+                confidence: bettingLastInfo.confidence,
+                holePaused: bettingActive || nowMs < holeSuppressUntilMs
+            };
+        }
+
+        function stepBettingPhase(rgba, w, h, nowMs, opts) {
+            const cfg = getConfig ? getConfig() : createDefaultConfig('infinite');
+            const tr = cfg.tracker || {};
+            const graceMs = typeof tr.bettingHoleGraceMs === 'number' ? tr.bettingHoleGraceMs : 1400;
+            const info = detectInfiniteBettingPhase(rgba, w, h, cfg);
+            bettingLastInfo = info;
+
+            if (info.active) {
+                bettingOnStreak++;
+                bettingOffStreak = 0;
+                if (bettingOnStreak >= 2 || info.confidence >= 0.80) {
+                    bettingActive = true;
+                }
+            } else {
+                bettingOffStreak++;
+                bettingOnStreak = 0;
+                if (bettingOffStreak >= 6) {
+                    bettingActive = false;
+                }
+            }
+
+            if (bettingActive) {
+                holeSuppressUntilMs = Math.max(holeSuppressUntilMs, nowMs + graceMs);
+                clearHoleState();
+                pendingHoleEmits = [];
+            }
+
+            return {
+                active: bettingActive,
+                rawActive: info.active,
+                barColor: info.barColor,
+                barFrac: info.barFrac,
+                confidence: info.confidence,
+                holePaused: bettingActive || nowMs < holeSuppressUntilMs
+            };
+        }
+
+        function doesCardMatchHole(a, b) {
+            if (!a || !b || a.color !== b.color) return false;
+            if (SUITS.includes(a.suit) && SUITS.includes(b.suit) && a.suit !== b.suit) return false;
+            if (a.rank && b.rank && a.rankConf >= 0.72 && b.rankConf >= 0.72 && a.rank !== b.rank) return false;
+            return true;
+        }
+
+        function stepHole(rgba, w, h, nowMs, opts) {
+            const cfg = getConfig ? getConfig() : createDefaultConfig('infinite');
+            const tr = cfg.tracker || {};
+            const model = getModel ? getModel() : null;
+            const emitted = [];
+
+            const mot = measureFastMotion(holeState.prevSubLums, rgba, w, h);
+            holeState.prevSubLums = mot.curSubLums;
+
+            // While PLACE YOUR BETS / LAST BETS UI is displayed, the dealer is scooping finished
+            // cards into the center hole — completely pause Hole detection & emissions!
+            if (bettingActive) {
+                const graceMs = typeof tr.bettingHoleGraceMs === 'number' ? tr.bettingHoleGraceMs : 1400;
+                holeSuppressUntilMs = Math.max(holeSuppressUntilMs, nowMs + graceMs);
+                clearHoleState();
+                pendingHoleEmits = [];
+                return [];
+            }
+
+            const obs = detectInfiniteHoleZone(rgba, w, h, model, cfg, opts);
+
+            const finalizeHole = () => {
+                if (!holeState.bestCard || holeState.validFrames < 2) return null;
+                const col = holeState.colorVotes.R >= holeState.colorVotes.B ? 'R' : 'B';
+                const sv = aggregateVoteDistribution(holeState.suitVotes, holeState.bestCard.suit, holeState.bestCard.suitConf);
+                const rv = aggregateVoteDistribution(holeState.rankVotes, holeState.bestCard.rank, holeState.bestCard.rankConf);
+                let suit = sv.key || col;
+                if (col === 'R' && (suit === 'S' || suit === 'C' || suit === 'B')) suit = 'R';
+                if (col === 'B' && (suit === 'H' || suit === 'D' || suit === 'R')) suit = 'B';
+                const card = Object.assign({}, holeState.bestCard, {
+                    color: col,
+                    suit,
+                    suitConf: sv.conf || holeState.bestCard.suitConf,
+                    rank: rv.key || holeState.bestCard.rank,
+                    rankConf: rv.conf || holeState.bestCard.rankConf
+                });
+                const cooldown = tr.sameCardCooldownMs || 900;
+                if ((nowMs - holeState.lastCommitMs) < cooldown && holeState.lastCommitColor === card.color &&
+                    holeState.lastCommitHash && card.appearanceHash &&
+                    nccScore(holeState.lastCommitHash, card.appearanceHash) >= (tr.sameSlotNccMin || 0.60)) {
+                    return null;
+                }
+                holeState.lastCommitMs = nowMs;
+                holeState.lastCommitHash = card.appearanceHash;
+                holeState.lastCommitColor = card.color;
+                return card;
+            };
+
+            if (!obs.present) {
+                if (holeState.active) {
+                    holeState.absentFrames++;
+                    if (holeState.absentFrames >= 2) {
+                        if (!holeState.committed && nowMs >= holeSuppressUntilMs) {
+                            const c = finalizeHole();
+                            if (c) emitted.push(c);
+                        }
+                        clearHoleState();
+                    }
+                }
+            } else {
+                holeState.absentFrames = 0;
+
+                if (!holeState.active) {
+                    holeState.active = true;
+                    holeState.committed = false;
+                    holeState.firstSeenMs = nowMs;
+                    holeState.validFrames = 0;
+                    holeState.rankVotes = {};
+                    holeState.suitVotes = {};
+                    holeState.colorVotes = { R: 0, B: 0 };
+                    holeState.bestCard = null;
+                }
+
+                if (obs.card) {
+                    holeState.validFrames++;
+                    const wgt = (obs.card.clarity || 100) / (1.0 + mot.meanDiff * 0.1);
+                    holeState.colorVotes[obs.card.color] = (holeState.colorVotes[obs.card.color] || 0) + wgt;
+                    if (obs.card.suit) holeState.suitVotes[obs.card.suit] = (holeState.suitVotes[obs.card.suit] || 0) + wgt * (obs.card.suitConf || 0.7);
+                    if (obs.card.rank) holeState.rankVotes[obs.card.rank] = (holeState.rankVotes[obs.card.rank] || 0) + wgt * (obs.card.rankConf || 0.6);
+                    if (!holeState.bestCard || wgt > (holeState.bestCard._wgt || 0)) {
+                        holeState.bestCard = Object.assign({ _wgt: wgt }, obs.card);
+                    }
+                    if (!holeState.committed && holeState.validFrames >= 3 && (nowMs - holeState.firstSeenMs) >= 200 && mot.meanDiff < 8.5) {
+                        holeState.committed = true;
+                        if (nowMs >= holeSuppressUntilMs) {
+                            const c = finalizeHole();
+                            if (c) emitted.push(c);
+                        }
+                    }
+                }
+            }
+
+            // Dedup Hole emits against recent Player overlay commits, or queue for Player overlay claim
+            const dedupWin = tr.holeDedupWindowMs || 3200;
+            recentPlayerCommits = recentPlayerCommits.filter(p => (nowMs - p.ts) <= dedupWin);
+            for (const hc of emitted) {
+                const pIdx = recentPlayerCommits.findIndex(p => doesCardMatchHole(p.card, hc));
+                if (pIdx >= 0) {
+                    recentPlayerCommits.splice(pIdx, 1);
+                    continue;
+                }
+                pendingHoleEmits.push({ card: hc, ts: nowMs });
+            }
+
+            const readyHole = [];
+            const keepHole = [];
+            for (const ph of pendingHoleEmits) {
+                if (nowMs - ph.ts >= dedupWin) readyHole.push(ph.card);
+                else keepHole.push(ph);
+            }
+            pendingHoleEmits = keepHole;
+            return readyHole;
+        }
+
+        function stepOverlayZone(zoneKey, rgba, w, h, refGameW, refGameH, nowMs, opts) {
+            const cfg = getConfig ? getConfig() : createDefaultConfig('infinite');
+            const tr = cfg.tracker || {};
+            const model = getModel ? getModel() : null;
+            const st = zoneState[zoneKey];
+            const emitted = [];
+
+            const mot = measureFastMotion(st.prevSubLums, rgba, w, h);
+            st.prevSubLums = mot.curSubLums;
+
+            if (mot.meanDiff > (tr.motionMeanMax || 3.5) || mot.maxBlockDiff > (tr.motionBlockMax || 12.0)) {
+                st.stableFrames = 0;
+                return { emitted, activeCards: [] };
+            }
+            st.stableFrames++;
+            if (st.stableFrames < 2) return { emitted, activeCards: [] };
+
+            const detOpts = Object.assign({}, opts, { minInk: 24.0, minWhitePx: 60 });
+            const cards = zoneKey === 'dealer'
+                ? detectInfiniteDealerZone(rgba, w, h, refGameW, refGameH, model, cfg, detOpts)
+                : detectInfinitePlayerZone(rgba, w, h, refGameW, refGameH, model, cfg, detOpts);
+
+            const emptyClearMs = tr.emptyClearMs || 550;
+            if (cards.length === 0) {
+                if (!st.emptySince) st.emptySince = nowMs;
+                else if (nowMs - st.emptySince >= emptyClearMs && st.slots.length > 0) {
+                    st.slots = [];
+                    st.recentCommitted = [];
+                    if (zoneKey === 'dealer') {
+                        holeSuppressUntilMs = nowMs + 2000;
+                    }
+                }
+                return { emitted, activeCards: [] };
+            }
+            st.emptySince = 0;
+
+            // Prune recentCommitted cooldown list
+            const cooldownMs = tr.sameCardCooldownMs || 900;
+            st.recentCommitted = st.recentCommitted.filter(rc => (nowMs - rc.ts) <= Math.max(cooldownMs, 4000));
+
+            // Match detected `cards` to existing persistent `st.slots`!
+            // Crucial anti-duplicate invariant:
+            //   A confirmed card slot stays alive (even if temporarily occluded by a WIN/BUST banner!) until emptyClearMs!
+            //   Cards that shift left/up gently when a new hit arrives match via (color + visual NCC / rank+suit + proximity)!
+            const usedSlotIdx = new Set();
+            const matchedSlotForCard = new Int32Array(cards.length).fill(-1);
+            const nccMin = tr.sameSlotNccMin || 0.60;
+
+            for (let ci = 0; ci < cards.length; ci++) {
+                const c = cards[ci];
+                let bestSi = -1;
+                let bestScore = -1e9;
+                for (let si = 0; si < st.slots.length; si++) {
+                    if (usedSlotIdx.has(si)) continue;
+                    const sl = st.slots[si];
+                    if (sl.color !== c.color) continue;
+
+                    const iou = boxIoU(sl.box, c.box);
+                    const dxNorm = Math.abs((sl.box.x + sl.box.w * 0.5) - (c.box.x + c.box.w * 0.5)) / Math.max(1, w);
+                    const dyNorm = Math.abs((sl.box.y + sl.box.h * 0.5) - (c.box.y + c.box.h * 0.5)) / Math.max(1, h);
+                    // Allow horizontal shift up to 32% of zone width (fanning!) and vertical up to 22%
+                    if (iou < 0.05 && (dxNorm > 0.34 || dyNorm > 0.24)) continue;
+
+                    const appSim = (sl.appearanceHash && c.appearanceHash) ? nccScore(sl.appearanceHash, c.appearanceHash) : 0;
+                    const sameRank = (sl.rank && c.rank && sl.rank === c.rank) ? 1 : 0;
+                    const diffStrongRank = (sl.confirmed && sl.rank && c.rank && sl.rankConf >= 0.80 && c.rankConf >= 0.80 && sl.rank !== c.rank);
+                    if (diffStrongRank && iou < 0.55 && appSim < 0.72) continue;
+
+                    const sameSuit = (SUITS.includes(sl.suit) && SUITS.includes(c.suit) && sl.suit === c.suit) ? 1 : 0;
+                    const diffStrongSuit = (sl.confirmed && SUITS.includes(sl.suit) && SUITS.includes(c.suit) &&
+                                            sl.suitConf >= 0.82 && c.suitConf >= 0.82 && sl.suit !== c.suit);
+                    if (diffStrongSuit && iou < 0.60 && appSim < 0.72) continue;
+
+                    const score = iou * 2.2 + appSim * 1.8 + sameRank * 1.2 + sameSuit * 0.8 - dxNorm * 1.5 - dyNorm * 1.5;
+                    if (score > bestScore && (iou >= 0.18 || appSim >= nccMin || (sameRank && dxNorm < 0.30))) {
+                        bestScore = score;
+                        bestSi = si;
+                    }
+                }
+                if (bestSi >= 0) {
+                    usedSlotIdx.add(bestSi);
+                    matchedSlotForCard[ci] = bestSi;
+                }
+            }
+
+            // Detect edited video jump-cut: ALL previously confirmed slots disappeared AND completely incompatible cards appeared
+            const confirmedSlots = st.slots.filter(s => s.confirmed);
+            if (confirmedSlots.length > 0 && usedSlotIdx.size === 0 && cards.length <= confirmedSlots.length) {
+                let anyColorOverlap = false;
+                for (const c of cards) {
+                    if (confirmedSlots.some(s => s.color === c.color)) { anyColorOverlap = true; break; }
+                }
+                if (!anyColorOverlap) {
+                    st.jumpCutTicks = (st.jumpCutTicks || 0) + 1;
+                    if (st.jumpCutTicks >= 6) {
+                        st.slots = [];
+                        st.jumpCutTicks = 0;
+                    } else {
+                        return { emitted, activeCards: cards };
+                    }
+                }
+            } else {
+                st.jumpCutTicks = 0;
+            }
+
+            const needConfirmFrames = Math.max(2, tr.confirmFrames || 3);
+
+            for (let ci = 0; ci < cards.length; ci++) {
+                const c = cards[ci];
+                const si = matchedSlotForCard[ci];
+                if (si >= 0) {
+                    const sl = st.slots[si];
+                    sl.box = c.box;
+                    sl.lastSeenMs = nowMs;
+                    sl.seenFrames++;
+                    if (c.appearanceHash) sl.appearanceHash = c.appearanceHash;
+                    if (c.suit) sl.suitVotes[c.suit] = (sl.suitVotes[c.suit] || 0) + (c.suitConf || 0.7);
+                    if (c.rank) sl.rankVotes[c.rank] = (sl.rankVotes[c.rank] || 0) + (c.rankConf || 0.6);
+                    const sv = aggregateVoteDistribution(sl.suitVotes, c.suit, c.suitConf);
+                    const rv = aggregateVoteDistribution(sl.rankVotes, c.rank, c.rankConf);
+                    sl.suit = sv.key || c.suit;
+                    sl.suitConf = sv.conf || c.suitConf;
+                    sl.rank = rv.key || c.rank;
+                    sl.rankConf = rv.conf || c.rankConf;
+                    sl.latestCard = c;
+
+                    if (!sl.confirmed && sl.seenFrames >= needConfirmFrames) {
+                        sl.confirmed = true;
+                        // Extra duplicate guard against recently committed identical slot
+                        const isDup = st.recentCommitted.some(rc =>
+                            (nowMs - rc.ts) < cooldownMs &&
+                            rc.color === sl.color &&
+                            boxIoU(rc.box, sl.box) >= 0.45 &&
+                            rc.appearanceHash && sl.appearanceHash &&
+                            nccScore(rc.appearanceHash, sl.appearanceHash) >= nccMin
+                        );
+                        if (!isDup) {
+                            const finalCard = Object.assign({}, c, {
+                                suit: sl.suit,
+                                suitConf: sl.suitConf,
+                                rank: sl.rank,
+                                rankConf: sl.rankConf
+                            });
+                            if (zoneKey === 'player') {
+                                const hIdx = pendingHoleEmits.findIndex(ph => doesCardMatchHole(finalCard, ph.card));
+                                if (hIdx >= 0) pendingHoleEmits.splice(hIdx, 1);
+                                recentPlayerCommits.push({ card: finalCard, ts: nowMs });
+                            }
+                            st.recentCommitted.push({
+                                box: sl.box,
+                                color: sl.color,
+                                appearanceHash: sl.appearanceHash,
+                                ts: nowMs
+                            });
+                            emitted.push(finalCard);
+                        }
+                    }
+                } else {
+                    const suitVotes = {};
+                    const rankVotes = {};
+                    if (c.suit) suitVotes[c.suit] = c.suitConf || 0.7;
+                    if (c.rank) rankVotes[c.rank] = c.rankConf || 0.6;
+                    st.slots.push({
+                        box: c.box,
+                        color: c.color,
+                        suit: c.suit,
+                        suitConf: c.suitConf || 0,
+                        rank: c.rank || '',
+                        rankConf: c.rankConf || 0,
+                        suitVotes,
+                        rankVotes,
+                        appearanceHash: c.appearanceHash,
+                        firstSeenMs: nowMs,
+                        lastSeenMs: nowMs,
+                        seenFrames: 1,
+                        confirmed: needConfirmFrames <= 1,
+                        latestCard: c
+                    });
+                }
+            }
+
+            // Drop unconfirmed ephemeral noise slots that disappeared for > 350ms (keep confirmed slots until round end!)
+            st.slots = st.slots.filter(sl => sl.confirmed || (nowMs - sl.lastSeenMs) <= 350);
+
+            return { emitted, activeCards: cards };
+        }
+
+        return {
+            stepHole,
+            stepOverlayZone,
+            stepBettingPhase,
+            setBettingPhase,
+            isBettingActive: () => bettingActive,
+            isHolePaused: (nowMs) => bettingActive || (typeof nowMs === 'number' && nowMs < holeSuppressUntilMs),
+            reset
+        };
+    }
+
+    function createClassicSeatTracker(getConfig, getModel) {
+        const zones = {
+            dealerFelt: {
+                slots: [],
+                settledSolid: null,
+                settledW: 0,
+                settledH: 0,
+                settledCount: 0,
+                peakSolid: 0,
+                collecting: false,
+                bgRgba: null,
+                prevSubLums: null,
+                quietFrames: 0,
+                emptyTicks: 0
+            },
+            playerArc: {
+                slots: [],
+                settledSolid: null,
+                settledW: 0,
+                settledH: 0,
+                settledCount: 0,
+                peakSolid: 0,
+                collecting: false,
+                bgRgba: null,
+                prevSubLums: null,
+                quietFrames: 0,
+                emptyTicks: 0
+            }
+        };
+
+        function reset(keepBg) {
+            for (const k of ['dealerFelt', 'playerArc']) {
+                const bg = keepBg ? zones[k].bgRgba : null;
+                zones[k] = {
+                    slots: [],
+                    settledSolid: null,
+                    settledW: 0,
+                    settledH: 0,
+                    settledCount: 0,
+                    peakSolid: 0,
+                    collecting: false,
+                    bgRgba: bg,
+                    prevSubLums: null,
+                    quietFrames: 0,
+                    emptyTicks: 0
+                };
+            }
+        }
+
+        function setEmptyFeltBg(zoneKey, rgba) {
+            if (zones[zoneKey] && rgba) {
+                zones[zoneKey].bgRgba = new Uint8ClampedArray(rgba);
+                zones[zoneKey].settledSolid = null;
+                zones[zoneKey].slots = [];
+            }
+        }
+
+        function stepZone(zoneKey, rgba, w, h, refGameW, refGameH, nowMs, opts) {
+            const cfg = getConfig ? getConfig() : createDefaultConfig('classic');
+            const tr = cfg.tracker || {};
+            const model = getModel ? getModel() : null;
+            const st = zones[zoneKey];
+            const isDealer = (zoneKey === 'dealerFelt');
+            const emitted = [];
+
+            const mot = measureFastMotion(st.prevSubLums, rgba, w, h);
+            st.prevSubLums = mot.curSubLums;
+
+            if (mot.meanDiff > (tr.motionMeanMax || 2.8) || mot.maxBlockDiff > (tr.motionBlockMax || 10.5)) {
+                st.quietFrames = 0;
+                return { emitted, cleared: false };
+            }
+            st.quietFrames++;
+            const needFrames = Math.max(2, tr.confirmFrames || 3);
+            if (st.quietFrames < needFrames) {
+                return { emitted, cleared: false };
+            }
+
+            const { solid, solidCount } = buildClassicFeltSolidMask(rgba, w, h, st.bgRgba, cfg);
+            const minPresent = Math.max(85, Math.round(w * h * 0.0022));
+
+            if (solidCount < minPresent) {
+                st.emptyTicks++;
+                if (!st.bgRgba || st.bgRgba.length !== rgba.length) {
+                    st.bgRgba = new Uint8ClampedArray(rgba);
+                }
+                if (st.emptyTicks >= (tr.emptyQuietTicks || 4)) {
+                    const hadCards = st.slots.length > 0 || st.settledSolid !== null;
+                    st.slots = [];
+                    st.settledSolid = null;
+                    st.settledCount = 0;
+                    st.peakSolid = 0;
+                    st.collecting = false;
+                    return { emitted, cleared: hadCards };
+                }
+                return { emitted, cleared: false };
+            }
+            st.emptyTicks = 0;
+
+            if (isDealer && st.peakSolid >= 280 && solidCount < st.peakSolid * 0.62) {
+                st.collecting = true;
+            }
+            if (st.collecting || (!isDealer && zones.dealerFelt.collecting)) {
+                return { emitted, cleared: false };
+            }
+
+            // Pixel-conservation check when previous settled mask exists:
+            // If cards were merely straightened, nudged, or swept, vanished pixels balance new pixels -> update mask silently!
+            let candidateMask = solid;
+            if (st.settledSolid && st.settledW === w && st.settledH === h) {
+                const prev = st.settledSolid;
+                let newArea = 0, vanishedArea = 0;
+                const newMask = new Uint8Array(w * h);
+                for (let y = 1; y < h - 1; y++) {
+                    const rOff = y * w;
+                    for (let x = 1; x < w - 1; x++) {
+                        const p = rOff + x;
+                        if (solid[p]) {
+                            const was = prev[p] || prev[p - 1] || prev[p + 1] || prev[p - w] || prev[p + w];
+                            if (!was) { newMask[p] = 1; newArea++; }
+                        } else if (prev[p]) {
+                            const still = solid[p] || solid[p - 1] || solid[p + 1] || solid[p - w] || solid[p + w];
+                            if (!still) vanishedArea++;
+                        }
+                    }
+                }
+                const minNewGain = Math.max(80, Math.round(w * h * (isDealer ? 0.0055 : 0.0018)));
+                const consRatio = tr.conservationRatio || 0.40;
+                if (vanishedArea >= Math.max(70, newArea * consRatio)) {
+                    // Rearranged or busted seat collected -> relocate existing slots silently, never emit!
+                    if (st.quietFrames >= needFrames + 2) {
+                        st.settledSolid = solid;
+                        st.settledCount = solidCount;
+                    }
+                    return { emitted, cleared: false };
+                }
+                if (newArea < minNewGain || (solidCount - st.settledCount) < minNewGain * 0.75) {
+                    return { emitted, cleared: false };
+                }
+                // Dilate genuinely new regions by 3px into current solid mask so full card corner is readable
+                const intNew = sharedScratch.i32('cst_inew', (w + 1) * (h + 1));
+                buildIntegralU8(newMask, w, h, intNew);
+                candidateMask = new Uint8Array(w * h);
+                for (let y = 2; y < h - 2; y++) {
+                    for (let x = 2; x < w - 2; x++) {
+                        if (solid[y * w + x] && rectSumIntegral(intNew, w, h, x - 3, y - 3, x + 3, y + 3) >= 4) {
+                            candidateMask[y * w + x] = 1;
+                        }
+                    }
+                }
+            }
+
+            const detCards = detectClassicFeltZone(rgba, w, h, refGameW, refGameH, candidateMask, model, cfg,
+                Object.assign({ isDealerFelt: isDealer }, opts));
+
+            const nccMin = tr.sameSlotNccMin || 0.58;
+            const iouMin = tr.sameSlotIoUMin || 0.32;
+            const cooldownMs = tr.sameCardCooldownMs || 1100;
+
+            for (const c of detCards) {
+                // Dedup against all already-confirmed slots in this round!
+                const dup = st.slots.some(sl => {
+                    const iou = boxIoU(sl.box, c.box);
+                    const appSim = (sl.appearanceHash && c.appearanceHash) ? nccScore(sl.appearanceHash, c.appearanceHash) : 0;
+                    const sameSeat = sl.seatEstimate === c.seatEstimate;
+                    if (iou >= iouMin && sl.color === c.color && (appSim >= nccMin || (sl.rank && sl.rank === c.rank))) {
+                        return true;
+                    }
+                    if (sameSeat && (nowMs - sl.ts) < cooldownMs && sl.color === c.color && appSim >= nccMin + 0.08) {
+                        return true;
+                    }
+                    return false;
+                });
+                if (dup) continue;
+
+                st.slots.push({
+                    box: c.box,
+                    color: c.color,
+                    suit: c.suit,
+                    rank: c.rank,
+                    seatEstimate: c.seatEstimate,
+                    appearanceHash: c.appearanceHash,
+                    ts: nowMs
+                });
+                emitted.push(c);
+            }
+
+            if (emitted.length > 0 || !st.settledSolid) {
+                st.settledSolid = solid;
+                st.settledW = w;
+                st.settledH = h;
+                st.settledCount = solidCount;
+                if (solidCount > st.peakSolid) st.peakSolid = solidCount;
+            }
+
+            return { emitted, cleared: false };
+        }
+
+        return { stepZone, reset, setEmptyFeltBg, getBg: (k) => zones[k] ? zones[k].bgRgba : null };
+    }
+
+    // -----------------------------------------------------------------------
+    // 8. Browser Live Screen-Capture Playback & Pixel-Readback Bridge
+    //    Handles Brave/Chromium Flatpak autoplay user-gesture blocking,
+    //    visible <video controls> playback, and automatic MediaStreamTrackProcessor
+    //    + VideoFrame.copyTo() fallback when GPU drawImage(video) reads black!
+    // -----------------------------------------------------------------------
+    function createLiveFrameBridge() {
+        if (typeof document === 'undefined') return null;
+
+        const probeCanvas = document.createElement('canvas');
+        probeCanvas.width = 32;
+        probeCanvas.height = 18;
+        const probeCtx = probeCanvas.getContext('2d', { willReadFrequently: true });
+
+        const fallbackCanvas = document.createElement('canvas');
+        const fallbackCtx = fallbackCanvas.getContext('2d', { willReadFrequently: true });
+
+        let activeStream = null;
+        let activeVideo = null;
+        let trackReader = null;
+        let pumpRunning = false;
+        let fallbackActive = false;
+        let fallbackHasNonBlack = false;
+        let fallbackMode = 'video'; // 'video' | 'track-draw' | 'track-copy' | 'image-capture'
+        let lastMaxLuma = 0;
+        let lastVideoNonBlackAt = 0;
+        let startedAtMs = 0;
+        let playBlocked = false;
+        let lastPlayError = '';
+        let copyBuf = null;
+        let copyImgData = null;
+
+        function probeDrawableNonBlack(drawable) {
+            try {
+                probeCtx.clearRect(0, 0, 32, 18);
+                probeCtx.drawImage(drawable, 0, 0, 32, 18);
+                const d = probeCtx.getImageData(0, 0, 32, 18).data;
+                let mx = 0;
+                for (let i = 0; i < d.length; i += 4) {
+                    if (d[i] > mx) mx = d[i];
+                    if (d[i + 1] > mx) mx = d[i + 1];
+                    if (d[i + 2] > mx) mx = d[i + 2];
+                    if (mx >= 8) break;
+                }
+                lastMaxLuma = mx;
+                return mx >= 8;
+            } catch (_) {
+                return false;
+            }
+        }
+
+        function unpackVideoFrameToImageData(vf, buf, layout, outRgba) {
+            const w = vf.codedWidth || vf.displayWidth;
+            const h = vf.codedHeight || vf.displayHeight;
+            const fmt = vf.format;
+            if (!layout || layout.length === 0) return false;
+
+            if (fmt === 'RGBA' || fmt === 'RGBX') {
+                const off0 = layout[0].offset, st0 = layout[0].stride;
+                for (let y = 0; y < h; y++) {
+                    const src = off0 + y * st0;
+                    const dst = y * w * 4;
+                    for (let x = 0; x < w; x++) {
+                        const s = src + x * 4, d = dst + x * 4;
+                        outRgba[d] = buf[s]; outRgba[d + 1] = buf[s + 1]; outRgba[d + 2] = buf[s + 2]; outRgba[d + 3] = 255;
+                    }
+                }
+                return true;
+            }
+            if (fmt === 'BGRA' || fmt === 'BGRX') {
+                const off0 = layout[0].offset, st0 = layout[0].stride;
+                for (let y = 0; y < h; y++) {
+                    const src = off0 + y * st0;
+                    const dst = y * w * 4;
+                    for (let x = 0; x < w; x++) {
+                        const s = src + x * 4, d = dst + x * 4;
+                        outRgba[d] = buf[s + 2]; outRgba[d + 1] = buf[s + 1]; outRgba[d + 2] = buf[s]; outRgba[d + 3] = 255;
+                    }
+                }
+                return true;
+            }
+            if ((fmt === 'I420' || fmt === 'I420A') && layout.length >= 3) {
+                const yOff = layout[0].offset, ySt = layout[0].stride;
+                const uOff = layout[1].offset, uSt = layout[1].stride;
+                const vOff = layout[2].offset, vSt = layout[2].stride;
+                for (let y = 0; y < h; y++) {
+                    const yRow = yOff + y * ySt;
+                    const uvRow = (y >> 1);
+                    const uRow = uOff + uvRow * uSt;
+                    const vRow = vOff + uvRow * vSt;
+                    const dRow = y * w * 4;
+                    for (let x = 0; x < w; x++) {
+                        const Y = buf[yRow + x] - 16;
+                        const U = buf[uRow + (x >> 1)] - 128;
+                        const V = buf[vRow + (x >> 1)] - 128;
+                        const c = 1.164383 * Y;
+                        const r = c + 1.596027 * V;
+                        const g = c - 0.391762 * U - 0.812968 * V;
+                        const b = c + 2.017232 * U;
+                        const d = dRow + x * 4;
+                        outRgba[d] = r < 0 ? 0 : (r > 255 ? 255 : r);
+                        outRgba[d + 1] = g < 0 ? 0 : (g > 255 ? 255 : g);
+                        outRgba[d + 2] = b < 0 ? 0 : (b > 255 ? 255 : b);
+                        outRgba[d + 3] = 255;
+                    }
+                }
+                return true;
+            }
+            if (fmt === 'NV12' && layout.length >= 2) {
+                const yOff = layout[0].offset, ySt = layout[0].stride;
+                const uvOff = layout[1].offset, uvSt = layout[1].stride;
+                for (let y = 0; y < h; y++) {
+                    const yRow = yOff + y * ySt;
+                    const uvRow = uvOff + (y >> 1) * uvSt;
+                    const dRow = y * w * 4;
+                    for (let x = 0; x < w; x++) {
+                        const Y = buf[yRow + x] - 16;
+                        const uvIdx = uvRow + ((x >> 1) << 1);
+                        const U = buf[uvIdx] - 128;
+                        const V = buf[uvIdx + 1] - 128;
+                        const c = 1.164383 * Y;
+                        const r = c + 1.596027 * V;
+                        const g = c - 0.391762 * U - 0.812968 * V;
+                        const b = c + 2.017232 * U;
+                        const d = dRow + x * 4;
+                        outRgba[d] = r < 0 ? 0 : (r > 255 ? 255 : r);
+                        outRgba[d + 1] = g < 0 ? 0 : (g > 255 ? 255 : g);
+                        outRgba[d + 2] = b < 0 ? 0 : (b > 255 ? 255 : b);
+                        outRgba[d + 3] = 255;
+                    }
+                }
+                return true;
+            }
+            return false;
+        }
+
+        async function startTrackProcessorFallback() {
+            if (pumpRunning || !activeStream) return;
+            const [track] = activeStream.getVideoTracks();
+            if (!track || track.readyState !== 'live') return;
+
+            if (typeof MediaStreamTrackProcessor === 'function') {
+                pumpRunning = true;
+                fallbackActive = true;
+                let useCopyTo = false;
+                try {
+                    const proc = new MediaStreamTrackProcessor({ track });
+                    trackReader = proc.readable.getReader();
+                    while (pumpRunning) {
+                        const { value: vf, done } = await trackReader.read();
+                        if (done || !vf) break;
+                        try {
+                            const fw = vf.displayWidth || vf.codedWidth;
+                            const fh = vf.displayHeight || vf.codedHeight;
+                            if (fw > 0 && fh > 0) {
+                                if (fallbackCanvas.width !== fw || fallbackCanvas.height !== fh) {
+                                    fallbackCanvas.width = fw;
+                                    fallbackCanvas.height = fh;
+                                    copyImgData = fallbackCtx.createImageData(fw, fh);
+                                }
+                                if (!useCopyTo) {
+                                    fallbackCtx.drawImage(vf, 0, 0, fw, fh);
+                                    if (probeDrawableNonBlack(fallbackCanvas)) {
+                                        fallbackHasNonBlack = true;
+                                        fallbackMode = 'track-draw';
+                                    } else {
+                                        useCopyTo = true;
+                                    }
+                                }
+                                if (useCopyTo && typeof vf.copyTo === 'function' && typeof vf.allocationSize === 'function') {
+                                    const need = vf.allocationSize();
+                                    if (!copyBuf || copyBuf.length < need) copyBuf = new Uint8Array(need);
+                                    const layout = await vf.copyTo(copyBuf);
+                                    const cw = vf.codedWidth || fw;
+                                    const ch = vf.codedHeight || fh;
+                                    if (fallbackCanvas.width !== cw || fallbackCanvas.height !== ch) {
+                                        fallbackCanvas.width = cw;
+                                        fallbackCanvas.height = ch;
+                                        copyImgData = fallbackCtx.createImageData(cw, ch);
+                                    }
+                                    if (unpackVideoFrameToImageData(vf, copyBuf, layout, copyImgData.data)) {
+                                        fallbackCtx.putImageData(copyImgData, 0, 0);
+                                        if (probeDrawableNonBlack(fallbackCanvas)) {
+                                            fallbackHasNonBlack = true;
+                                            fallbackMode = 'track-copy:' + (vf.format || 'raw');
+                                        }
+                                    }
+                                }
+                            }
+                        } finally {
+                            vf.close();
+                        }
+                    }
+                } catch (_) {
+                    // Track closed or unsupported format
+                } finally {
+                    pumpRunning = false;
+                }
+                return;
+            }
+
+            // Secondary fallback: ImageCapture.grabFrame()
+            if (typeof ImageCapture === 'function') {
+                pumpRunning = true;
+                fallbackActive = true;
+                try {
+                    const ic = new ImageCapture(track);
+                    while (pumpRunning && track.readyState === 'live') {
+                        try {
+                            const bmp = await ic.grabFrame();
+                            if (bmp && bmp.width > 0 && bmp.height > 0) {
+                                if (fallbackCanvas.width !== bmp.width || fallbackCanvas.height !== bmp.height) {
+                                    fallbackCanvas.width = bmp.width;
+                                    fallbackCanvas.height = bmp.height;
+                                }
+                                fallbackCtx.drawImage(bmp, 0, 0);
+                                if (bmp.close) bmp.close();
+                                if (probeDrawableNonBlack(fallbackCanvas)) {
+                                    fallbackHasNonBlack = true;
+                                    fallbackMode = 'image-capture';
+                                }
+                            }
+                        } catch (_) {}
+                        await new Promise(r => setTimeout(r, 45));
+                    }
+                } finally {
+                    pumpRunning = false;
+                }
+            }
+        }
+
+        function stopFallback() {
+            pumpRunning = false;
+            fallbackActive = false;
+            fallbackHasNonBlack = false;
+            fallbackMode = 'video';
+            if (trackReader) {
+                try { trackReader.cancel(); } catch (_) {}
+                trackReader = null;
+            }
+        }
+
+        function attach(stream, videoEl) {
+            stopFallback();
+            activeStream = stream || null;
+            activeVideo = videoEl || null;
+            startedAtMs = performance.now();
+            lastVideoNonBlackAt = 0;
+            lastMaxLuma = 0;
+            playBlocked = false;
+            lastPlayError = '';
+        }
+
+        async function tryPlay(videoEl) {
+            const v = videoEl || activeVideo;
+            if (!v) return false;
+            try {
+                v.muted = true;
+                v.defaultMuted = true;
+                await v.play();
+                playBlocked = false;
+                lastPlayError = '';
+                return true;
+            } catch (err) {
+                playBlocked = true;
+                lastPlayError = (err && err.name ? `${err.name}: ${err.message || ''}` : String(err));
+                console.warn('[BJScanner] video.play() requires user gesture:', lastPlayError);
+                return false;
+            }
+        }
+
+        function checkHealth(nowMs) {
+            if (!activeVideo) return { isBlack: false, playBlocked: false };
+            if (!activeVideo.paused && playBlocked) {
+                playBlocked = false;
+                lastPlayError = '';
+            }
+            if (activeVideo.paused) {
+                playBlocked = true;
+                return { isBlack: true, playBlocked: true, mode: 'paused' };
+            }
+            if (fallbackActive && fallbackHasNonBlack && fallbackCanvas.width > 0) {
+                return { isBlack: false, playBlocked: false, mode: fallbackMode };
+            }
+            if (activeVideo.videoWidth > 0 && activeVideo.videoHeight > 0 && activeVideo.readyState >= 2) {
+                if (probeDrawableNonBlack(activeVideo)) {
+                    lastVideoNonBlackAt = nowMs;
+                    fallbackMode = 'video';
+                    return { isBlack: false, playBlocked: false, mode: 'video' };
+                }
+                // Video is playing with valid dimensions, yet drawImage(video) returned black -> engage TrackProcessor/copyTo fallback!
+                if (activeStream && !pumpRunning && (nowMs - startedAtMs) >= 600) {
+                    startTrackProcessorFallback();
+                }
+                return {
+                    isBlack: (nowMs - startedAtMs) >= 900 && (nowMs - lastVideoNonBlackAt) >= 900,
+                    playBlocked: false,
+                    mode: pumpRunning ? 'probing-fallback' : 'video-black'
+                };
+            }
+            return {
+                isBlack: (nowMs - startedAtMs) >= 1600,
+                playBlocked: activeVideo.paused,
+                mode: 'waiting'
+            };
+        }
+
+        function getDrawable() {
+            if (fallbackActive && fallbackHasNonBlack && fallbackCanvas.width > 0 && fallbackCanvas.height > 0) {
+                return { el: fallbackCanvas, w: fallbackCanvas.width, h: fallbackCanvas.height, mode: fallbackMode };
+            }
+            if (activeVideo && activeVideo.videoWidth > 0 && activeVideo.videoHeight > 0) {
+                return { el: activeVideo, w: activeVideo.videoWidth, h: activeVideo.videoHeight, mode: 'video' };
+            }
+            return null;
+        }
+
+        function getDiagnostics() {
+            const v = activeVideo;
+            const tracks = activeStream ? activeStream.getVideoTracks() : [];
+            const tr = tracks[0] || null;
+            return {
+                width: v ? (v.videoWidth || fallbackCanvas.width || 0) : 0,
+                height: v ? (v.videoHeight || fallbackCanvas.height || 0) : 0,
+                paused: v ? !!v.paused : true,
+                readyState: v ? v.readyState : 0,
+                playBlocked,
+                lastPlayError,
+                trackState: tr ? tr.readyState : 'none',
+                trackMuted: tr ? !!tr.muted : false,
+                mode: fallbackHasNonBlack ? fallbackMode : (v && !v.paused ? 'video' : 'paused'),
+                lastMaxLuma
+            };
+        }
+
+        return {
+            attach,
+            tryPlay,
+            checkHealth,
+            getDrawable,
+            getDiagnostics,
+            stop: () => {
+                stopFallback();
+                activeStream = null;
+                activeVideo = null;
+                playBlocked = false;
+                lastPlayError = '';
+            }
+        };
+    }
+
+    return {
+        RANKS,
+        SUITS,
+        SUIT_GLYPHS,
+        RANK_W,
+        RANK_H,
+        SUIT_N,
+        RANK_FEAT_DIM,
+        SUIT_FEAT_DIM,
+        VALID_FEAT_DIM,
+        CANONICAL_SUITS,
+        createDefaultConfig,
+        mergeConfig,
+        createScratchPool,
+        buildIntegralU8,
+        rectSumIntegral,
+        measureFastMotion,
+        normalizeVec,
+        l2Normalize,
+        nccScore,
+        boxIoU,
+        cropResizeStretch,
+        cropResizePreserveAspect,
+        extractCardFeatures,
+        classifySuitCanonical,
+        hydrateModel,
+        classifyCardFeatures,
+        trainScannerModel,
+        detectInfiniteDealerZone,
+        detectInfinitePlayerZone,
+        detectInfiniteHoleZone,
+        detectInfiniteBettingPhase,
+        buildClassicFeltSolidMask,
+        detectClassicFeltZone,
+        createInfiniteSlotTracker,
+        createClassicSeatTracker,
+        createLiveFrameBridge
+    };
+});

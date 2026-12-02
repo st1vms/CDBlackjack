@@ -8,10 +8,14 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -207,8 +211,10 @@ bool jsonGetDouble(const std::string& json, const std::string& key, double& out)
 }
 
 struct CardAction {
+    int seq = 0;
     std::string mode;
-    bj::Rank rank;
+    bj::Rank rank = bj::R_NONE;
+    bj::SuitObs suit = bj::SuitObs::Unknown;
     int splitIdx = -1;
 };
 
@@ -228,6 +234,8 @@ struct SessionState {
     std::vector<bj::Hand> splitHands;
 
     std::vector<CardAction> actionLog;
+    int nextActionSeq = 1;
+    int lastActionSeq = 0;
 
     bj::BettingConfig betting{5000.0, 0.25, 5.0, 100.0, 0.50, 1, 0};
     // 7-seat table map: index 0 = Seat 1 (rightmost / first dealt), index 6 = Seat 7 (leftmost / last dealt).
@@ -278,6 +286,7 @@ struct SessionState {
         clearRoundHands(false);
         tableHits.clear();
         actionLog.clear();
+        lastActionSeq = 0;
         betting.consecSkips = 0;
     }
 
@@ -296,7 +305,7 @@ struct SessionState {
     bool removeAction(size_t idx) {
         if (idx >= actionLog.size()) return false;
         CardAction act = actionLog[idx];
-        if (!engine.restoreCard(act.rank)) return false;
+        if (!engine.restoreCard(act.rank, act.suit)) return false;
         actionLog.erase(actionLog.begin() + static_cast<std::ptrdiff_t>(idx));
 
         if (act.mode == "SHARED") {
@@ -526,6 +535,11 @@ std::string buildTelemetryJson(const SessionState& st) {
     out += ",\"hot3Prob21\":" + jsonNum(t.sideBets.hot3Prob21, 5);
     out += ",\"hot3Prob777\":" + jsonNum(t.sideBets.hot3Prob777, 5);
     out += ",\"hot3FuelDensityDelta\":" + jsonNum(t.sideBets.hot3FuelDensityDelta, 4);
+    out += ",\"p21Flush\":" + jsonNum(t.sideBets.p21Flush, 5);
+    out += ",\"p21Straight\":" + jsonNum(t.sideBets.p21Straight, 5);
+    out += ",\"p21Trips\":" + jsonNum(t.sideBets.p21Trips, 5);
+    out += ",\"p21StraightFlush\":" + jsonNum(t.sideBets.p21StraightFlush, 5);
+    out += ",\"p21SuitedTrips\":" + jsonNum(t.sideBets.p21SuitedTrips, 5);
     out += ",\"bestId\":\"" + jsonEscape(t.sideBets.bestSideBetId) + "\"";
     out += ",\"bestName\":\"" + jsonEscape(t.sideBets.bestSideBetName) + "\"";
     out += ",\"bestEv\":" + jsonNum(t.sideBets.bestSideBetEv);
@@ -607,9 +621,144 @@ std::string buildTelemetryJson(const SessionState& st) {
     out += ",\"pairs\":" + gridRowsJson(grid.pairs);
     out += ",\"charlie\":" + gridRowsJson(grid.charlie);
     out += "}";
+    out += ",\"suits\":{";
+    out += "\"active\":" + std::string(t.suits.active ? "true" : "false");
+    out += ",\"scannedCount\":" + std::to_string(t.suits.scannedCount);
+    out += ",\"pairedCount\":" + std::to_string(t.suits.pairedCount);
+    out += ",\"independentCount\":" + std::to_string(t.suits.independentCount);
+    out += ",\"remaining\":{";
+    out += "\"S\":" + jsonNum(t.suits.remaining[0], 1);
+    out += ",\"C\":" + jsonNum(t.suits.remaining[1], 1);
+    out += ",\"H\":" + jsonNum(t.suits.remaining[2], 1);
+    out += ",\"D\":" + jsonNum(t.suits.remaining[3], 1);
+    out += "}";
+    out += ",\"dealtExact\":{";
+    out += "\"S\":" + std::to_string(t.suits.dealtExact[0]);
+    out += ",\"C\":" + std::to_string(t.suits.dealtExact[1]);
+    out += ",\"H\":" + std::to_string(t.suits.dealtExact[2]);
+    out += ",\"D\":" + std::to_string(t.suits.dealtExact[3]);
+    out += "}";
+    out += ",\"dealtColorOnly\":{";
+    out += "\"B\":" + std::to_string(t.suits.dealtBlackOnly);
+    out += ",\"R\":" + std::to_string(t.suits.dealtRedOnly);
+    out += "}";
+    out += ",\"dominantSuit\":\"" + jsonEscape(t.suits.dominantSuit) + "\"";
+    out += ",\"dominantDeltaPct\":" + jsonNum(t.suits.dominantDeltaPct * 100.0, 2);
+    out += ",\"pFlush3\":" + jsonNum(t.suits.pFlush3, 5);
+    out += "}";
+    out += ",\"lastActionSeq\":" + std::to_string(st.lastActionSeq);
     out += ",\"recentCards\":" + recent;
     out += ",\"dealerDraws\":" + rankListJson(st.dealerDraws, 12);
     out += ",\"tableHits\":" + rankListJson(st.tableHits, 12);
+    out += "}";
+    return out;
+}
+
+namespace fs = std::filesystem;
+
+bool isValidScannerModel(const std::string& m) {
+    return m == "infinite" || m == "classic";
+}
+
+bool isValidSafeFilename(const std::string& s) {
+    if (s.empty() || s.size() > 96 || s[0] == '.') return false;
+    if (s.find("..") != std::string::npos) return false;
+    for (char c : s) {
+        bool ok = (c >= 'a' && c <= 'z') ||
+                  (c >= 'A' && c <= 'Z') ||
+                  (c >= '0' && c <= '9') ||
+                  c == '_' || c == '-' || c == '.';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+fs::path scannerModelDir(const std::string& model) {
+    return fs::path("./data/scanner") / model;
+}
+
+bool ensureScannerDirs(const std::string& model) {
+    std::error_code ec;
+    fs::path base = scannerModelDir(model);
+    fs::create_directories(base / "patches", ec);
+    if (ec) return false;
+    fs::create_directories(base / "clips", ec);
+    return !ec;
+}
+
+bool readFileBytes(const fs::path& p, std::string& out) {
+    std::ifstream ifs(p, std::ios::binary);
+    if (!ifs) return false;
+    std::ostringstream oss;
+    oss << ifs.rdbuf();
+    out = oss.str();
+    return ifs.good() || ifs.eof();
+}
+
+bool writeFileBytes(const fs::path& p, const std::string& data) {
+    std::error_code ec;
+    fs::create_directories(p.parent_path(), ec);
+    if (ec) return false;
+    std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+    if (!ofs) return false;
+    ofs.write(data.data(), static_cast<std::streamsize>(data.size()));
+    ofs.flush();
+    return ofs.good();
+}
+
+std::string buildScannerModelSummaryJson(const std::string& model) {
+    ensureScannerDirs(model);
+    fs::path base = scannerModelDir(model);
+    std::error_code ec;
+    bool hasConfig = fs::is_regular_file(base / "config.json", ec);
+    bool hasDataset = fs::is_regular_file(base / "dataset.json", ec);
+    bool hasModel = fs::is_regular_file(base / "model.json", ec);
+    uintmax_t modelBytes = hasModel ? fs::file_size(base / "model.json", ec) : 0;
+    if (ec) modelBytes = 0;
+
+    long long modelMtime = 0;
+    if (hasModel) {
+        auto ftime = fs::last_write_time(base / "model.json", ec);
+        if (!ec) {
+            auto sctp = std::chrono::time_point_cast<std::chrono::seconds>(
+                ftime - fs::file_time_type::clock::now() + std::chrono::system_clock::now());
+            modelMtime = static_cast<long long>(sctp.time_since_epoch().count());
+        }
+    }
+
+    size_t patchCount = 0;
+    if (fs::is_directory(base / "patches", ec)) {
+        for (const auto& entry : fs::directory_iterator(base / "patches", ec)) {
+            if (entry.is_regular_file(ec)) ++patchCount;
+        }
+    }
+
+    size_t clipCount = 0;
+    if (fs::is_directory(base / "clips", ec)) {
+        for (const auto& entry : fs::directory_iterator(base / "clips", ec)) {
+            if (entry.is_regular_file(ec) && entry.path().extension() == ".json") ++clipCount;
+        }
+    }
+
+    size_t inboxCount = 0;
+    if (fs::is_regular_file(base / "inbox.jsonl", ec)) {
+        std::ifstream ifs(base / "inbox.jsonl");
+        std::string line;
+        while (std::getline(ifs, line)) {
+            if (!line.empty()) ++inboxCount;
+        }
+    }
+
+    std::string out = "{";
+    out += "\"model\":\"" + jsonEscape(model) + "\"";
+    out += ",\"hasConfig\":" + std::string(hasConfig ? "true" : "false");
+    out += ",\"hasDataset\":" + std::string(hasDataset ? "true" : "false");
+    out += ",\"hasModel\":" + std::string(hasModel ? "true" : "false");
+    out += ",\"modelBytes\":" + std::to_string(modelBytes);
+    out += ",\"modelMtime\":" + std::to_string(modelMtime);
+    out += ",\"patchCount\":" + std::to_string(patchCount);
+    out += ",\"clipCount\":" + std::to_string(clipCount);
+    out += ",\"inboxCount\":" + std::to_string(inboxCount);
     out += "}";
     return out;
 }
@@ -629,8 +778,10 @@ int main(int argc, char** argv) {
     std::mutex stateMutex;
 
     server.set_error_handler([](const httplib::Request&, httplib::Response& res) {
-        res.set_content(R"({"error":"not found"})", "application/json");
-        res.status = 404;
+        if (res.body.empty()) {
+            res.set_content(R"({"error":"not found"})", "application/json");
+            if (res.status < 400) res.status = 404;
+        }
     });
 
     server.WebSocket("/ws", [state, &stateMutex](const httplib::Request&,
@@ -643,11 +794,14 @@ int main(int argc, char** argv) {
             jsonGetString(msg, "type", type);
 
             if (type == "card_input") {
-                std::string value, mode;
+                std::string value, mode, suitStr;
                 jsonGetString(msg, "value", value);
                 jsonGetString(msg, "mode", mode);
+                jsonGetString(msg, "suit", suitStr);
                 bj::Rank r = labelToRank(value);
-                if (r != bj::R_NONE && state->engine.recordCard(r)) {
+                bj::SuitObs sObs = bj::parseSuitObs(suitStr);
+                if (r != bj::R_NONE && state->engine.recordCard(r, sObs)) {
+                    bj::SuitObs effSuit = state->engine.lastEffectiveCardSuit();
                     int sIdx = -1;
                     if (mode == "SHARED") {
                         state->sharedHand.push_back(r);
@@ -667,7 +821,55 @@ int main(int argc, char** argv) {
                     } else if (mode == "TABLE_HIT") {
                         state->tableHits.push_back(r);
                     }
-                    state->actionLog.push_back({mode, r, sIdx});
+                    int seq = state->nextActionSeq++;
+                    state->lastActionSeq = seq;
+                    state->actionLog.push_back({seq, mode, r, effSuit, sIdx});
+                }
+            } else if (type == "bind_suit") {
+                std::string suitStr;
+                int seq = 0;
+                jsonGetString(msg, "suit", suitStr);
+                jsonGetInt(msg, "seq", seq);
+                bj::SuitObs newSuit = bj::parseSuitObs(suitStr);
+                if (newSuit != bj::SuitObs::Unknown) {
+                    for (int i = static_cast<int>(state->actionLog.size()) - 1; i >= 0; --i) {
+                        auto& act = state->actionLog[i];
+                        if ((seq > 0 && act.seq == seq) ||
+                            (seq <= 0 && act.suit == bj::SuitObs::Unknown)) {
+                            act.suit = state->engine.upgradeCardSuit(act.rank, act.suit, newSuit);
+                            break;
+                        }
+                    }
+                }
+            } else if (type == "suit_scan") {
+                std::string suitStr;
+                jsonGetString(msg, "suit", suitStr);
+                bj::SuitObs sObs = bj::parseSuitObs(suitStr);
+                state->engine.recordIndependentSuit(sObs);
+            } else if (type == "suit_upgrade") {
+                std::string fromStr, toStr;
+                jsonGetString(msg, "from", fromStr);
+                jsonGetString(msg, "to", toStr);
+                bj::SuitObs fromObs = bj::parseSuitObs(fromStr);
+                bj::SuitObs toObs = bj::parseSuitObs(toStr);
+                if (fromObs != bj::SuitObs::Unknown && toObs != bj::SuitObs::Unknown && fromObs != toObs) {
+                    if (state->engine.adjustIndependentSuit(fromObs, -1)) {
+                        state->engine.recordIndependentSuit(toObs);
+                    }
+                }
+            } else if (type == "suit_undo") {
+                state->engine.undoIndependentSuit();
+            } else if (type == "suit_adjust") {
+                std::string suitStr;
+                int delta = 0;
+                jsonGetString(msg, "suit", suitStr);
+                if (jsonGetInt(msg, "delta", delta) && delta != 0) {
+                    state->engine.adjustIndependentSuit(bj::parseSuitObs(suitStr), std::clamp(delta, -8, 8));
+                }
+            } else if (type == "suit_reset") {
+                state->engine.resetSuits();
+                for (auto& act : state->actionLog) {
+                    act.suit = bj::SuitObs::Unknown;
                 }
             } else if (type == "undo") {
                 std::string mode;
@@ -912,6 +1114,363 @@ int main(int argc, char** argv) {
 
             ws.send(buildTelemetryJson(*state));
         }
+    });
+
+    std::mutex scannerMutex;
+
+    server.Get("/api/scanner/models", [&scannerMutex](const httplib::Request&, httplib::Response& res) {
+        std::lock_guard<std::mutex> lock(scannerMutex);
+        std::string body = "{\"infinite\":" + buildScannerModelSummaryJson("infinite") +
+                           ",\"classic\":" + buildScannerModelSummaryJson("classic") + "}";
+        res.set_header("Cache-Control", "no-store");
+        res.set_content(body, "application/json");
+    });
+
+    server.Get("/api/scanner/:model/config", [&scannerMutex](const httplib::Request& req, httplib::Response& res) {
+        auto it = req.path_params.find("model");
+        const std::string model = (it != req.path_params.end()) ? it->second : "";
+        if (!isValidScannerModel(model)) {
+            res.status = 400;
+            res.set_content(R"({"error":"invalid model"})", "application/json");
+            return;
+        }
+        std::lock_guard<std::mutex> lock(scannerMutex);
+        res.set_header("Cache-Control", "no-store");
+        std::string content;
+        if (!readFileBytes(scannerModelDir(model) / "config.json", content)) {
+            res.set_content(R"({"exists":false})", "application/json");
+            return;
+        }
+        res.set_content(content, "application/json");
+    });
+
+    server.Put("/api/scanner/:model/config", [&scannerMutex](const httplib::Request& req, httplib::Response& res) {
+        auto it = req.path_params.find("model");
+        const std::string model = (it != req.path_params.end()) ? it->second : "";
+        if (!isValidScannerModel(model)) {
+            res.status = 400;
+            res.set_content(R"({"error":"invalid model"})", "application/json");
+            return;
+        }
+        std::lock_guard<std::mutex> lock(scannerMutex);
+        ensureScannerDirs(model);
+        if (!writeFileBytes(scannerModelDir(model) / "config.json", req.body)) {
+            res.status = 500;
+            res.set_content(R"({"error":"write failed"})", "application/json");
+            return;
+        }
+        res.set_content(R"({"ok":true})", "application/json");
+    });
+
+    server.Get("/api/scanner/:model/dataset", [&scannerMutex](const httplib::Request& req, httplib::Response& res) {
+        auto it = req.path_params.find("model");
+        const std::string model = (it != req.path_params.end()) ? it->second : "";
+        if (!isValidScannerModel(model)) {
+            res.status = 400;
+            res.set_content(R"({"error":"invalid model"})", "application/json");
+            return;
+        }
+        std::lock_guard<std::mutex> lock(scannerMutex);
+        res.set_header("Cache-Control", "no-store");
+        std::string content;
+        if (!readFileBytes(scannerModelDir(model) / "dataset.json", content)) {
+            res.set_content(R"({"version":1,"samples":[]})", "application/json");
+            return;
+        }
+        res.set_content(content, "application/json");
+    });
+
+    server.Put("/api/scanner/:model/dataset", [&scannerMutex](const httplib::Request& req, httplib::Response& res) {
+        auto it = req.path_params.find("model");
+        const std::string model = (it != req.path_params.end()) ? it->second : "";
+        if (!isValidScannerModel(model)) {
+            res.status = 400;
+            res.set_content(R"({"error":"invalid model"})", "application/json");
+            return;
+        }
+        std::lock_guard<std::mutex> lock(scannerMutex);
+        ensureScannerDirs(model);
+        if (!writeFileBytes(scannerModelDir(model) / "dataset.json", req.body)) {
+            res.status = 500;
+            res.set_content(R"({"error":"write failed"})", "application/json");
+            return;
+        }
+        res.set_content(R"({"ok":true})", "application/json");
+    });
+
+    server.Get("/api/scanner/:model/model", [&scannerMutex](const httplib::Request& req, httplib::Response& res) {
+        auto it = req.path_params.find("model");
+        const std::string model = (it != req.path_params.end()) ? it->second : "";
+        if (!isValidScannerModel(model)) {
+            res.status = 400;
+            res.set_content(R"({"error":"invalid model"})", "application/json");
+            return;
+        }
+        std::lock_guard<std::mutex> lock(scannerMutex);
+        res.set_header("Cache-Control", "no-store");
+        std::string content;
+        if (!readFileBytes(scannerModelDir(model) / "model.json", content)) {
+            res.set_content(R"({"trained":false})", "application/json");
+            return;
+        }
+        res.set_content(content, "application/json");
+    });
+
+    server.Put("/api/scanner/:model/model", [&scannerMutex](const httplib::Request& req, httplib::Response& res) {
+        auto it = req.path_params.find("model");
+        const std::string model = (it != req.path_params.end()) ? it->second : "";
+        if (!isValidScannerModel(model)) {
+            res.status = 400;
+            res.set_content(R"({"error":"invalid model"})", "application/json");
+            return;
+        }
+        std::lock_guard<std::mutex> lock(scannerMutex);
+        ensureScannerDirs(model);
+        if (!writeFileBytes(scannerModelDir(model) / "model.json", req.body)) {
+            res.status = 500;
+            res.set_content(R"({"error":"write failed"})", "application/json");
+            return;
+        }
+        res.set_content(R"({"ok":true})", "application/json");
+    });
+
+    server.Delete("/api/scanner/:model/model", [&scannerMutex](const httplib::Request& req, httplib::Response& res) {
+        auto it = req.path_params.find("model");
+        const std::string model = (it != req.path_params.end()) ? it->second : "";
+        if (!isValidScannerModel(model)) {
+            res.status = 400;
+            res.set_content(R"({"error":"invalid model"})", "application/json");
+            return;
+        }
+        std::lock_guard<std::mutex> lock(scannerMutex);
+        std::error_code ec;
+        fs::remove(scannerModelDir(model) / "model.json", ec);
+        res.set_content(R"({"ok":true})", "application/json");
+    });
+
+    server.Get("/api/scanner/:model/patches/:file", [&scannerMutex](const httplib::Request& req, httplib::Response& res) {
+        auto mIt = req.path_params.find("model");
+        auto fIt = req.path_params.find("file");
+        const std::string model = (mIt != req.path_params.end()) ? mIt->second : "";
+        const std::string file = (fIt != req.path_params.end()) ? fIt->second : "";
+        if (!isValidScannerModel(model) || !isValidSafeFilename(file)) {
+            res.status = 400;
+            res.set_content(R"({"error":"invalid path"})", "application/json");
+            return;
+        }
+        std::lock_guard<std::mutex> lock(scannerMutex);
+        std::string content;
+        if (!readFileBytes(scannerModelDir(model) / "patches" / file, content)) {
+            res.status = 404;
+            res.set_content(R"({"error":"not found"})", "application/json");
+            return;
+        }
+        std::string mime = "application/octet-stream";
+        if (file.size() >= 4 && file.substr(file.size() - 4) == ".png") mime = "image/png";
+        else if (file.size() >= 4 && file.substr(file.size() - 4) == ".jpg") mime = "image/jpeg";
+        else if (file.size() >= 5 && file.substr(file.size() - 5) == ".webp") mime = "image/webp";
+        else if (file.size() >= 5 && file.substr(file.size() - 5) == ".json") mime = "application/json";
+        res.set_header("Cache-Control", "public, max-age=86400");
+        res.set_content(content, mime);
+    });
+
+    server.Put("/api/scanner/:model/patches/:file", [&scannerMutex](const httplib::Request& req, httplib::Response& res) {
+        auto mIt = req.path_params.find("model");
+        auto fIt = req.path_params.find("file");
+        const std::string model = (mIt != req.path_params.end()) ? mIt->second : "";
+        const std::string file = (fIt != req.path_params.end()) ? fIt->second : "";
+        if (!isValidScannerModel(model) || !isValidSafeFilename(file)) {
+            res.status = 400;
+            res.set_content(R"({"error":"invalid path"})", "application/json");
+            return;
+        }
+        std::lock_guard<std::mutex> lock(scannerMutex);
+        ensureScannerDirs(model);
+        if (!writeFileBytes(scannerModelDir(model) / "patches" / file, req.body)) {
+            res.status = 500;
+            res.set_content(R"({"error":"write failed"})", "application/json");
+            return;
+        }
+        res.set_content(R"({"ok":true})", "application/json");
+    });
+
+    server.Delete("/api/scanner/:model/patches/:file", [&scannerMutex](const httplib::Request& req, httplib::Response& res) {
+        auto mIt = req.path_params.find("model");
+        auto fIt = req.path_params.find("file");
+        const std::string model = (mIt != req.path_params.end()) ? mIt->second : "";
+        const std::string file = (fIt != req.path_params.end()) ? fIt->second : "";
+        if (!isValidScannerModel(model) || !isValidSafeFilename(file)) {
+            res.status = 400;
+            res.set_content(R"({"error":"invalid path"})", "application/json");
+            return;
+        }
+        std::lock_guard<std::mutex> lock(scannerMutex);
+        std::error_code ec;
+        fs::remove(scannerModelDir(model) / "patches" / file, ec);
+        res.set_content(R"({"ok":true})", "application/json");
+    });
+
+    server.Get("/api/scanner/:model/inbox", [&scannerMutex](const httplib::Request& req, httplib::Response& res) {
+        auto it = req.path_params.find("model");
+        const std::string model = (it != req.path_params.end()) ? it->second : "";
+        if (!isValidScannerModel(model)) {
+            res.status = 400;
+            res.set_content(R"({"error":"invalid model"})", "application/json");
+            return;
+        }
+        std::lock_guard<std::mutex> lock(scannerMutex);
+        res.set_header("Cache-Control", "no-store");
+        std::ifstream ifs(scannerModelDir(model) / "inbox.jsonl");
+        std::string out = "[";
+        std::string line;
+        bool first = true;
+        while (std::getline(ifs, line)) {
+            while (!line.empty() && (line.back() == '\r' || line.back() == '\n' || line.back() == ' ')) {
+                line.pop_back();
+            }
+            if (line.empty()) continue;
+            if (!first) out += ",";
+            out += line;
+            first = false;
+        }
+        out += "]";
+        res.set_content(out, "application/json");
+    });
+
+    server.Post("/api/scanner/:model/inbox", [&scannerMutex](const httplib::Request& req, httplib::Response& res) {
+        auto it = req.path_params.find("model");
+        const std::string model = (it != req.path_params.end()) ? it->second : "";
+        if (!isValidScannerModel(model)) {
+            res.status = 400;
+            res.set_content(R"({"error":"invalid model"})", "application/json");
+            return;
+        }
+        std::string clean;
+        clean.reserve(req.body.size());
+        for (char c : req.body) {
+            if (c != '\r' && c != '\n') clean.push_back(c);
+        }
+        if (clean.empty()) {
+            res.status = 400;
+            res.set_content(R"({"error":"empty item"})", "application/json");
+            return;
+        }
+        std::lock_guard<std::mutex> lock(scannerMutex);
+        ensureScannerDirs(model);
+        std::ofstream ofs(scannerModelDir(model) / "inbox.jsonl", std::ios::binary | std::ios::app);
+        if (!ofs) {
+            res.status = 500;
+            res.set_content(R"({"error":"append failed"})", "application/json");
+            return;
+        }
+        ofs << clean << "\n";
+        ofs.flush();
+        res.set_content(R"({"ok":true})", "application/json");
+    });
+
+    server.Delete("/api/scanner/:model/inbox", [&scannerMutex](const httplib::Request& req, httplib::Response& res) {
+        auto it = req.path_params.find("model");
+        const std::string model = (it != req.path_params.end()) ? it->second : "";
+        if (!isValidScannerModel(model)) {
+            res.status = 400;
+            res.set_content(R"({"error":"invalid model"})", "application/json");
+            return;
+        }
+        std::lock_guard<std::mutex> lock(scannerMutex);
+        std::error_code ec;
+        fs::remove(scannerModelDir(model) / "inbox.jsonl", ec);
+        res.set_content(R"({"ok":true})", "application/json");
+    });
+
+    server.Get("/api/scanner/:model/clips", [&scannerMutex](const httplib::Request& req, httplib::Response& res) {
+        auto it = req.path_params.find("model");
+        const std::string model = (it != req.path_params.end()) ? it->second : "";
+        if (!isValidScannerModel(model)) {
+            res.status = 400;
+            res.set_content(R"({"error":"invalid model"})", "application/json");
+            return;
+        }
+        std::lock_guard<std::mutex> lock(scannerMutex);
+        ensureScannerDirs(model);
+        res.set_header("Cache-Control", "no-store");
+        std::vector<std::string> ids;
+        std::error_code ec;
+        for (const auto& entry : fs::directory_iterator(scannerModelDir(model) / "clips", ec)) {
+            if (entry.is_regular_file(ec) && entry.path().extension() == ".json") {
+                ids.push_back(entry.path().stem().string());
+            }
+        }
+        std::sort(ids.begin(), ids.end());
+        std::string out = "{\"clips\":[";
+        for (size_t i = 0; i < ids.size(); ++i) {
+            if (i) out += ",";
+            out += "\"" + jsonEscape(ids[i]) + "\"";
+        }
+        out += "]}";
+        res.set_content(out, "application/json");
+    });
+
+    server.Get("/api/scanner/:model/clips/:clipId", [&scannerMutex](const httplib::Request& req, httplib::Response& res) {
+        auto mIt = req.path_params.find("model");
+        auto cIt = req.path_params.find("clipId");
+        const std::string model = (mIt != req.path_params.end()) ? mIt->second : "";
+        const std::string clipId = (cIt != req.path_params.end()) ? cIt->second : "";
+        if (!isValidScannerModel(model) || !isValidSafeFilename(clipId)) {
+            res.status = 400;
+            res.set_content(R"({"error":"invalid clip"})", "application/json");
+            return;
+        }
+        std::string fname = (clipId.size() >= 5 && clipId.substr(clipId.size() - 5) == ".json")
+            ? clipId : (clipId + ".json");
+        std::lock_guard<std::mutex> lock(scannerMutex);
+        std::string content;
+        if (!readFileBytes(scannerModelDir(model) / "clips" / fname, content)) {
+            res.status = 404;
+            res.set_content(R"({"error":"not found"})", "application/json");
+            return;
+        }
+        res.set_header("Cache-Control", "no-store");
+        res.set_content(content, "application/json");
+    });
+
+    server.Put("/api/scanner/:model/clips/:clipId", [&scannerMutex](const httplib::Request& req, httplib::Response& res) {
+        auto mIt = req.path_params.find("model");
+        auto cIt = req.path_params.find("clipId");
+        const std::string model = (mIt != req.path_params.end()) ? mIt->second : "";
+        const std::string clipId = (cIt != req.path_params.end()) ? cIt->second : "";
+        if (!isValidScannerModel(model) || !isValidSafeFilename(clipId)) {
+            res.status = 400;
+            res.set_content(R"({"error":"invalid clip"})", "application/json");
+            return;
+        }
+        std::string fname = (clipId.size() >= 5 && clipId.substr(clipId.size() - 5) == ".json")
+            ? clipId : (clipId + ".json");
+        std::lock_guard<std::mutex> lock(scannerMutex);
+        ensureScannerDirs(model);
+        if (!writeFileBytes(scannerModelDir(model) / "clips" / fname, req.body)) {
+            res.status = 500;
+            res.set_content(R"({"error":"write failed"})", "application/json");
+            return;
+        }
+        res.set_content(R"({"ok":true})", "application/json");
+    });
+
+    server.Delete("/api/scanner/:model/clips/:clipId", [&scannerMutex](const httplib::Request& req, httplib::Response& res) {
+        auto mIt = req.path_params.find("model");
+        auto cIt = req.path_params.find("clipId");
+        const std::string model = (mIt != req.path_params.end()) ? mIt->second : "";
+        const std::string clipId = (cIt != req.path_params.end()) ? cIt->second : "";
+        if (!isValidScannerModel(model) || !isValidSafeFilename(clipId)) {
+            res.status = 400;
+            res.set_content(R"({"error":"invalid clip"})", "application/json");
+            return;
+        }
+        std::string fname = (clipId.size() >= 5 && clipId.substr(clipId.size() - 5) == ".json")
+            ? clipId : (clipId + ".json");
+        std::lock_guard<std::mutex> lock(scannerMutex);
+        std::error_code ec;
+        fs::remove(scannerModelDir(model) / "clips" / fname, ec);
+        res.set_content(R"({"ok":true})", "application/json");
     });
 
     server.Get("/health", [](const httplib::Request&, httplib::Response& res) {

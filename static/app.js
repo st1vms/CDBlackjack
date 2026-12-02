@@ -412,10 +412,19 @@
             return;
         }
         el.innerHTML = list.map((lbl) => {
+            const raw = String(lbl || '');
+            const m = raw.match(/^(10|[2-9AJQK])(.*)$/);
+            const rankPart = m ? m[1] : raw;
+            const suitPart = m ? m[2] : '';
             let cls = 'tag-neu';
-            if (['2', '3', '4', '5', '6'].includes(lbl)) cls = 'tag-low';
-            else if (['10', 'J', 'Q', 'K', 'A'].includes(lbl)) cls = 'tag-high';
-            return `<span class="${cls}">${lbl}</span>`;
+            if (['2', '3', '4', '5', '6'].includes(rankPart)) cls = 'tag-low';
+            else if (['10', 'J', 'Q', 'K', 'A'].includes(rankPart)) cls = 'tag-high';
+            let suitHtml = '';
+            if (suitPart) {
+                const isRedSuit = suitPart.includes('\u2665') || suitPart.includes('\u2666') || suitPart.includes('R');
+                suitHtml = `<span class="${isRedSuit ? 'card-suit-red' : 'card-suit-blk'}">${escHtml(suitPart)}</span>`;
+            }
+            return `<span class="${cls}">${escHtml(rankPart)}${suitHtml}</span>`;
         }).join(' ');
     }
 
@@ -1311,6 +1320,26 @@
             detailHot3El.title = `Pre-deal Hot 3 odds: 19–20 (1–2:1) ${p1920.toFixed(2)}%, 21 (4–20:1) ${p21.toFixed(2)}%, 7-7-7 (100:1) ${p777.toFixed(3)}%. Surplus of 7s & Aces (${dFuelStr} vs fresh) drives Hot 3 +EV.`;
         }
 
+        const suitsInfo = t.suits || {};
+        const detail21El = $('detail21Plus3');
+        if (detail21El && sb.twentyOnePlus3 && sb.twentyOnePlus3.applicable) {
+            const pFl = (sb.p21Flush || 0) * 100;
+            const pStr = (sb.p21Straight || 0) * 100;
+            const pTr = (sb.p21Trips || 0) * 100;
+            const pSfSt = ((sb.p21StraightFlush || 0) + (sb.p21SuitedTrips || 0)) * 100;
+            const domGlyph = { S: '♠', C: '♣', H: '♥', D: '♦' }[suitsInfo.dominantSuit] || '';
+            const domDelta = isFinite(suitsInfo.dominantDeltaPct) ? suitsInfo.dominantDeltaPct : 0;
+            const domTxt = (suitsInfo.active && domGlyph)
+                ? ` · ${domGlyph} ${domDelta >= 0 ? '+' : ''}${domDelta.toFixed(1)}%`
+                : '';
+            detail21El.textContent = `Fl ${pFl.toFixed(2)}% · Str ${pStr.toFixed(2)}% · Trips ${pTr.toFixed(2)}% · SF/ST ${pSfSt.toFixed(2)}%${domTxt}`;
+            detail21El.className = 'sidebet-sub sb-detail' +
+                (sb.twentyOnePlus3.profitable ? ' sb-detail-hot' : (sb.twentyOnePlus3.ev > SIDEBET_WARM_THRESH ? ' sb-detail-warm' : ''));
+        }
+
+        // Render live suit telemetry in Scanner Bar & Side-Bet Suit Mode Badge
+        renderSuitTelemetry(suitsInfo, t.lastActionSeq);
+
         const liveBustEl = $('liveBustIt');
         if (sb.bustIt && sb.bustIt.applicable && t.dealerUp) {
             liveBustEl.style.display = 'block';
@@ -1349,6 +1378,9 @@
             document.querySelectorAll('.preset-btn').forEach(btn => {
                 btn.classList.toggle('active', btn.dataset.preset === rl.preset);
             });
+            if (window.BJScanner && window.BJScanner.setPreset) {
+                window.BJScanner.setPreset(rl.preset);
+            }
             const lblShared = $('lblSharedMode');
             if (lblShared) {
                 lblShared.textContent = isInf ? 'Base Hand / Shared' : 'My Initial Hand';
@@ -1380,10 +1412,278 @@
         btn.addEventListener('click', () => setMode(btn.dataset.mode));
     });
 
+    let awaitingSeqManualCard = null;
+    let lastSeenActionSeq = 0;
+    let scannerBarOpen = localStorage.getItem('bj_scanner_open') === 'true';
+
+    function sendManualCard(rankVal) {
+        const targetMode = (workflow === 'stream') ? 'STREAM' : activeMode;
+        const suit = (window.BJScanner && window.BJScanner.consumeSuitForManualCard)
+            ? window.BJScanner.consumeSuitForManualCard(rankVal, targetMode)
+            : '';
+        if (!suit && window.BJScanner && window.BJScanner.getState) {
+            const st = window.BJScanner.getState();
+            if (st.running && st.syncMode === 'paired') {
+                awaitingSeqManualCard = { rank: rankVal, mode: targetMode };
+            }
+        }
+        send({ type: 'card_input', mode: targetMode, value: rankVal, suit: suit || '' });
+    }
+
+    function renderSuitTelemetry(suits, actionSeq) {
+        if (typeof actionSeq === 'number' && actionSeq > lastSeenActionSeq) {
+            if (awaitingSeqManualCard && window.BJScanner && window.BJScanner.registerUnpairedManualAction) {
+                window.BJScanner.registerUnpairedManualAction(actionSeq, awaitingSeqManualCard.rank, awaitingSeqManualCard.mode);
+            }
+            awaitingSeqManualCard = null;
+            lastSeenActionSeq = actionSeq;
+        } else if (actionSeq === 0) {
+            lastSeenActionSeq = 0;
+            awaitingSeqManualCard = null;
+        }
+
+        const rem = (suits && suits.remaining) || {};
+        if ($('remSuitS')) $('remSuitS').textContent = isFinite(rem.S) ? Math.round(rem.S) : '—';
+        if ($('remSuitC')) $('remSuitC').textContent = isFinite(rem.C) ? Math.round(rem.C) : '—';
+        if ($('remSuitH')) $('remSuitH').textContent = isFinite(rem.H) ? Math.round(rem.H) : '—';
+        if ($('remSuitD')) $('remSuitD').textContent = isFinite(rem.D) ? Math.round(rem.D) : '—';
+
+        const suitCodes = ['S', 'C', 'H', 'D'];
+        const maxRem = Math.max(...suitCodes.map(c => isFinite(rem[c]) ? rem[c] : -1));
+        const topCodes = suitCodes.filter(c => isFinite(rem[c]) && rem[c] >= maxRem - 0.05);
+        const showDom = !!(suits && suits.active && suits.dominantDeltaPct > 1.5 && topCodes.length < 4);
+        suitCodes.forEach(code => {
+            const pill = $('pillSuit' + code);
+            if (pill) pill.classList.toggle('suit-dom', showDom && topCodes.includes(code));
+        });
+
+        const metaEl = $('suitMetaSummary');
+        if (metaEl) {
+            const scCnt = (suits && suits.scannedCount) || 0;
+            const flPct = ((suits && suits.pFlush3) || 0.0625) * 100;
+            const glyphs = { S: '♠', C: '♣', H: '♥', D: '♦' };
+            const dPct = (suits && suits.dominantDeltaPct) || 0;
+            if (scCnt > 0) {
+                const domSummary = (topCodes.length === 4 || Math.abs(dPct) < 0.05)
+                    ? 'Even'
+                    : `${topCodes.map(c => glyphs[c]).join('')} ${dPct >= 0 ? '+' : ''}${dPct.toFixed(1)}%`;
+                metaEl.textContent = `${scCnt} tracked · Flush ${flPct.toFixed(2)}% · ${domSummary}`;
+            } else {
+                metaEl.textContent = `0 tracked · Flush ${flPct.toFixed(2)}%`;
+            }
+        }
+
+        const badge = $('sideBetSuitBadge');
+        if (badge) {
+            if (suits && suits.active) {
+                const hasExact = suits.dealtExact && (suits.dealtExact.S + suits.dealtExact.C + suits.dealtExact.H + suits.dealtExact.D) > 0;
+                const scanRunning = !!(window.BJScanner && window.BJScanner.getState && window.BJScanner.getState().running);
+                const modeLbl = suits.pairedCount > 0 ? 'Paired' : (scanRunning ? 'Auto' : 'Manual');
+                badge.textContent = `${hasExact ? '4-Suit' : 'Color'} Live · ${modeLbl} (${suits.scannedCount})`;
+                badge.className = 'sb-suit-mode live';
+            } else {
+                badge.textContent = 'Rank-Only (Bayesian)';
+                badge.className = 'sb-suit-mode';
+            }
+        }
+    }
+
+    function renderScannerUi(st) {
+        if (!st) return;
+        const hdrBtn = $('btnToggleScanner');
+        const bar = $('scannerBar');
+        if (bar) bar.style.display = scannerBarOpen ? 'flex' : 'none';
+        const modeTag = st.syncMode === 'confirm' ? 'Confirm' : (st.syncMode === 'paired' ? 'Paired' : 'Auto');
+        if (hdrBtn) {
+            if (st.running) {
+                const qLen = st.syncMode === 'confirm' ? (st.confirmQueue ? st.confirmQueue.length : 0) : 0;
+                const betTag = (st.presetMode === 'infinite' && st.bettingPhaseActive) ? ' · BETS (Hole Paused)' : '';
+                hdrBtn.textContent = `Scanner: LIVE (${modeTag}${qLen > 0 ? ' · ' + qLen : ''}${betTag})`;
+                hdrBtn.className = 'nav-btn scanner-hdr-btn scan-live';
+            } else if (st.streaming && st.paused) {
+                hdrBtn.textContent = 'Scanner: PAUSED';
+                hdrBtn.className = 'nav-btn scanner-hdr-btn scan-paused';
+            } else {
+                hdrBtn.textContent = scannerBarOpen ? 'Scanner: READY' : 'Scanner: OFF';
+                hdrBtn.className = 'nav-btn scanner-hdr-btn';
+            }
+        }
+
+        const modBadge = $('scannerModelBadge');
+        if (modBadge && st.modelInfo) {
+            const mi = st.modelInfo;
+            const pName = st.presetMode === 'classic' ? 'Classic' : 'Infinite';
+            if (mi.trained) {
+                const rStr = mi.rankValAcc !== null ? `${Math.round(mi.rankValAcc * 100)}%R` : '';
+                const sStr = mi.suitValAcc !== null ? `${Math.round(mi.suitValAcc * 100)}%S` : '';
+                const acc = [rStr, sStr].filter(Boolean).join('/');
+                modBadge.textContent = `${pName}: Trained${acc ? ' (' + acc + ')' : ''}`;
+                modBadge.className = 'sb-suit-mode live';
+            } else {
+                modBadge.textContent = `${pName}: Untrained`;
+                modBadge.className = 'sb-suit-mode';
+            }
+        }
+
+        if ($('btnScanPause')) {
+            $('btnScanPause').disabled = !st.streaming;
+            $('btnScanPause').textContent = st.paused ? 'Resume' : 'Pause';
+        }
+        if ($('btnScanStop')) $('btnScanStop').disabled = !st.streaming;
+        if ($('btnSyncConfirm')) $('btnSyncConfirm').classList.toggle('active', st.syncMode === 'confirm');
+        if ($('btnSyncPaired')) $('btnSyncPaired').classList.toggle('active', st.syncMode === 'paired');
+        if ($('btnSyncAuto')) $('btnSyncAuto').classList.toggle('active', st.syncMode === 'auto');
+        if ($('btnConfirmAllQueue')) {
+            const readyCnt = (st.syncMode === 'confirm' && Array.isArray(st.confirmQueue))
+                ? st.confirmQueue.filter(q => !!q.rank).length : 0;
+            $('btnConfirmAllQueue').disabled = readyCnt === 0;
+            $('btnConfirmAllQueue').textContent = readyCnt > 0 ? `Confirm All (${readyCnt} · ⇧C)` : 'Confirm All (⇧C)';
+            $('btnConfirmAllQueue').style.display = st.syncMode === 'confirm' ? 'inline-block' : 'none';
+        }
+        if ($('btnTier4Suit')) $('btnTier4Suit').classList.toggle('active', !st.colorOnlyMode);
+        if ($('btnTierColor')) $('btnTierColor').classList.toggle('active', !!st.colorOnlyMode);
+        if ($('chkScanHole')) $('chkScanHole').checked = !!st.monitorHole;
+        if ($('chkLogCorrections')) $('chkLogCorrections').checked = st.logCorrections !== false;
+
+        const strip = $('scannerThumbStrip');
+        if (!strip) return;
+        if (st.streamIsBlack) {
+            strip.innerHTML = `<span class="scanner-empty-hint" style="color:#ffd166;">Paused / black stream detected (Brave Flatpak autoplay or Wayland portal) — click <strong>▶ Play / Kick Stream</strong> or click Play on the video monitor above!</span>`;
+            return;
+        }
+
+        const glyphs = (window.BJScanner && window.BJScanner.SUIT_GLYPHS) || {};
+
+        if (st.syncMode === 'confirm') {
+            const qItems = st.confirmQueue || [];
+            if (qItems.length === 0) {
+                const last = st.recentDetections && st.recentDetections[0];
+                const lastTxt = last ? ` · Last confirmed: <strong>${escHtml(last.rank || '')}${escHtml(glyphs[last.suit] || last.suit)}</strong>` : '';
+                strip.innerHTML = `<span class="scanner-empty-hint">${
+                    !st.streaming
+                        ? 'Click "Select Source" to scan, or open "Train Model ↗" to train persistent Rank + Suit recognition.'
+                        : `Confirmation Queue ready — scanned Rank + Suit cards wait here for your confirmation (press C to confirm next, Shift+C for all)${lastTxt}.`
+                }</span>`;
+                return;
+            }
+
+            strip.innerHTML = qItems.map((it) => {
+                const isRed = (it.color === 'R');
+                const selCls = (it.id === st.selectedQueueId) ? ' selected' : '';
+                const zoneTag = it.seat ? `S${it.seat}` : (it.zone === 'dealer' ? 'D' : (it.zone === 'hole' ? 'H' : 'P'));
+                const suitTxt = escHtml(glyphs[it.suit] || it.suit);
+                const imgHtml = it.thumbUrl ? `<img src="${it.thumbUrl}" alt="">` : '';
+                const hiConf = (it.rank && it.rankConf >= 0.78 && it.suitConf >= 0.75);
+                const rankOpts = `<option value="" ${!it.rank ? 'selected' : ''}>?</option>` +
+                    LABELS.map(r => `<option value="${r}" ${it.rank === r ? 'selected' : ''}>${r}</option>`).join('');
+                const confTip = `Rank ${Math.round((it.rankConf || 0) * 100)}% · Suit ${Math.round((it.suitConf || 0) * 100)}%`;
+                return `<div class="scan-thumb scan-confirm-chip ${isRed ? 'st-red' : 'st-blk'}${selCls}" data-id="${it.id}" title="${confTip}">
+                    ${imgHtml}
+                    <span class="sc-conf-dot ${hiConf ? 'hi' : 'lo'}"></span>
+                    <select class="sc-rank-sel" title="Verify or fix Rank">${rankOpts}</select>
+                    <button type="button" class="sc-suit-btn" title="Click to cycle Suit">${suitTxt}</button>
+                    <span class="st-zone">${zoneTag}</span>
+                    <button type="button" class="sc-ok-btn" ${!it.rank ? 'disabled' : ''} title="Confirm card into engine (C)">✓</button>
+                    <button type="button" class="sc-neg-btn" title="Reject as NOT A CARD (sends negative sample to Trainer)">⊘</button>
+                    <button type="button" class="st-del" title="Dismiss duplicate">✕</button>
+                </div>`;
+            }).join('');
+
+            strip.querySelectorAll('.scan-confirm-chip').forEach(el => {
+                const id = parseInt(el.dataset.id, 10);
+                el.addEventListener('click', (e) => {
+                    if (e.target.tagName === 'SELECT' || e.target.tagName === 'BUTTON') return;
+                    window.BJScanner.selectQueueItem(id);
+                });
+                const rSel = el.querySelector('.sc-rank-sel');
+                if (rSel) {
+                    rSel.addEventListener('change', () => {
+                        window.BJScanner.updateQueueItem(id, { rank: rSel.value });
+                    });
+                }
+                const sBtn = el.querySelector('.sc-suit-btn');
+                if (sBtn) {
+                    sBtn.addEventListener('click', (e) => {
+                        e.stopPropagation();
+                        window.BJScanner.cycleQueueItemSuit(id);
+                    });
+                }
+                const okBtn = el.querySelector('.sc-ok-btn');
+                if (okBtn) {
+                    okBtn.addEventListener('click', (e) => {
+                        e.stopPropagation();
+                        window.BJScanner.confirmQueueItem(id);
+                    });
+                }
+                const negBtn = el.querySelector('.sc-neg-btn');
+                if (negBtn) {
+                    negBtn.addEventListener('click', (e) => {
+                        e.stopPropagation();
+                        window.BJScanner.dismissDetection(id, true, 'not_card');
+                    });
+                }
+                const delBtn = el.querySelector('.st-del');
+                if (delBtn) {
+                    delBtn.addEventListener('click', (e) => {
+                        e.stopPropagation();
+                        window.BJScanner.dismissDetection(id, true, 'duplicate');
+                    });
+                }
+            });
+            return;
+        }
+
+        const isPaired = (st.syncMode === 'paired');
+        const items = isPaired ? st.pairedQueue : st.recentDetections;
+        if (!items || items.length === 0) {
+            strip.innerHTML = `<span class="scanner-empty-hint">${
+                !st.streaming
+                    ? 'Click "Select Source" (YouTube tab/window or casino popup) or "Load Video".'
+                    : (isPaired ? 'Queue ready — scanned cards appear here to pair with your next keystroke.' : 'Suit Auto-Count active — scanned suits appear here automatically.')
+            }</span>`;
+            return;
+        }
+
+        strip.innerHTML = items.map((it) => {
+            const isRed = (it.color === 'R');
+            const selCls = (isPaired && it.id === st.selectedQueueId) ? ' selected' : '';
+            const zoneTag = it.seat ? `S${it.seat}` : (it.zone === 'dealer' ? 'D' : (it.zone === 'hole' ? 'H' : 'P'));
+            const rankTxt = it.boundRank ? `${escHtml(it.boundRank)}` : (it.rank ? `${escHtml(it.rank)}` : '');
+            const suitTxt = escHtml(glyphs[it.suit] || it.suit);
+            const imgHtml = it.thumbUrl ? `<img src="${it.thumbUrl}" alt="">` : '';
+            const tip = isPaired
+                ? 'Click to select for next typed rank · Right-click to cycle suit · × to discard'
+                : 'Recent scanned suit · Click × to undo this scan';
+            return `<div class="scan-thumb ${isRed ? 'st-red' : 'st-blk'}${selCls}" data-id="${it.id}" data-paired="${isPaired ? '1' : '0'}" title="${tip}">
+                ${imgHtml}
+                <span class="st-suit">${rankTxt}${suitTxt}</span>
+                <span class="st-zone">${zoneTag}</span>
+                <button type="button" class="st-del" data-del="${it.id}" title="Remove scan">✕</button>
+            </div>`;
+        }).join('');
+
+        strip.querySelectorAll('.scan-thumb').forEach(el => {
+            const id = parseInt(el.dataset.id, 10);
+            const pairedFlag = el.dataset.paired === '1';
+            el.addEventListener('click', (e) => {
+                if (e.target && e.target.dataset && e.target.dataset.del) {
+                    e.stopPropagation();
+                    window.BJScanner.dismissDetection(id, pairedFlag, 'duplicate');
+                    return;
+                }
+                if (pairedFlag) window.BJScanner.selectQueueItem(id);
+            });
+            el.addEventListener('contextmenu', (e) => {
+                if (!pairedFlag) return;
+                e.preventDefault();
+                window.BJScanner.cycleQueueItemSuit(id);
+            });
+        });
+    }
+
     document.querySelectorAll('.card-btn').forEach(btn => {
         btn.addEventListener('click', () => {
-            const targetMode = (workflow === 'stream') ? 'STREAM' : activeMode;
-            send({ type: 'card_input', mode: targetMode, value: btn.dataset.card });
+            sendManualCard(btn.dataset.card);
         });
     });
 
@@ -1412,10 +1712,12 @@
     $('btnClearCol').addEventListener('click', () => setPinnedCol(null));
     $('btnResetTop').addEventListener('click', () => {
         send({ type: 'reset' });
+        if (window.BJScanner) window.BJScanner.onShoeReset();
         setMode('SHARED');
         setPinnedCol(null);
     });
     $('btnRoundEnd').addEventListener('click', () => {
+        if (window.BJScanner) window.BJScanner.onRoundBoundary();
         send({ type: 'round_end' });
         setMode('SHARED');
     });
@@ -1486,12 +1788,14 @@
     }
     if (btnRoundPlayed) {
         btnRoundPlayed.addEventListener('click', () => {
+            if (window.BJScanner) window.BJScanner.onRoundBoundary();
             send({ type: 'round_played' });
             if (workflow === 'hand') setMode('SHARED');
         });
     }
     if (btnRoundSkipped) {
         btnRoundSkipped.addEventListener('click', () => {
+            if (window.BJScanner) window.BJScanner.onRoundBoundary();
             send({ type: 'round_skipped' });
             if (workflow === 'hand') setMode('SHARED');
         });
@@ -1572,8 +1876,104 @@
 
     $('btnReset').addEventListener('click', () => {
         send({ type: 'reset' });
+        if (window.BJScanner) window.BJScanner.onShoeReset();
         setMode('SHARED');
         setPinnedCol(null);
+    });
+
+    // Stealth Scanner UI Event Bindings
+    if ($('btnToggleScanner')) {
+        $('btnToggleScanner').addEventListener('click', () => {
+            scannerBarOpen = !scannerBarOpen;
+            localStorage.setItem('bj_scanner_open', String(scannerBarOpen));
+            if (window.BJScanner) renderScannerUi(window.BJScanner.getState());
+        });
+    }
+    if ($('btnScanSource')) {
+        $('btnScanSource').addEventListener('click', () => {
+            if (window.BJScanner) window.BJScanner.startCapture(true);
+        });
+    }
+    if ($('btnScanFile') && $('inpScanVideoFile')) {
+        $('btnScanFile').addEventListener('click', () => {
+            $('inpScanVideoFile').click();
+        });
+    }
+    if ($('btnScanCalib')) {
+        $('btnScanCalib').addEventListener('click', () => {
+            if (window.BJScanner) window.BJScanner.openCalibrationModal();
+        });
+    }
+    if ($('btnScanPause')) {
+        $('btnScanPause').addEventListener('click', () => {
+            if (window.BJScanner) window.BJScanner.togglePause();
+        });
+    }
+    if ($('btnScanStop')) {
+        $('btnScanStop').addEventListener('click', () => {
+            if (window.BJScanner) window.BJScanner.stopCapture();
+        });
+    }
+    if ($('btnSyncConfirm')) {
+        $('btnSyncConfirm').addEventListener('click', () => {
+            if (window.BJScanner) window.BJScanner.setSyncMode('confirm');
+        });
+    }
+    if ($('btnSyncAuto')) {
+        $('btnSyncAuto').addEventListener('click', () => {
+            if (window.BJScanner) window.BJScanner.setSyncMode('auto');
+        });
+    }
+    if ($('btnSyncPaired')) {
+        $('btnSyncPaired').addEventListener('click', () => {
+            if (window.BJScanner) window.BJScanner.setSyncMode('paired');
+        });
+    }
+    if ($('btnConfirmAllQueue')) {
+        $('btnConfirmAllQueue').addEventListener('click', () => {
+            if (window.BJScanner) window.BJScanner.confirmAllQueue();
+        });
+    }
+    if ($('btnTier4Suit')) {
+        $('btnTier4Suit').addEventListener('click', () => {
+            if (window.BJScanner) window.BJScanner.setColorOnlyMode(false);
+        });
+    }
+    if ($('btnTierColor')) {
+        $('btnTierColor').addEventListener('click', () => {
+            if (window.BJScanner) window.BJScanner.setColorOnlyMode(true);
+        });
+    }
+    if ($('chkScanHole')) {
+        $('chkScanHole').addEventListener('change', (e) => {
+            if (window.BJScanner) window.BJScanner.setMonitorHole(e.target.checked);
+        });
+    }
+    if ($('chkLogCorrections')) {
+        $('chkLogCorrections').addEventListener('change', (e) => {
+            if (window.BJScanner) window.BJScanner.setLogCorrections(e.target.checked);
+        });
+    }
+    if ($('btnScanUndo')) {
+        $('btnScanUndo').addEventListener('click', () => send({ type: 'suit_undo' }));
+    }
+    if ($('btnScanResetSuits')) {
+        $('btnScanResetSuits').addEventListener('click', () => {
+            send({ type: 'suit_reset' });
+            if (window.BJScanner) window.BJScanner.onShoeReset();
+        });
+    }
+    ['S', 'C', 'H', 'D'].forEach(code => {
+        const pill = $('pillSuit' + code);
+        if (!pill) return;
+        pill.addEventListener('click', (e) => {
+            e.preventDefault();
+            send({ type: 'suit_adjust', suit: code, delta: 1 });
+        });
+        pill.addEventListener('contextmenu', (e) => {
+            e.preventDefault();
+            send({ type: 'suit_adjust', suit: code, delta: -1 });
+        });
     });
 
     window.addEventListener('keydown', (event) => {
@@ -1584,6 +1984,11 @@
         const code = event.code;
 
         if (key === 'Escape') {
+            const modal = $('scannerModal');
+            if (modal && modal.style.display !== 'none' && window.BJScanner) {
+                window.BJScanner.closeCalibrationModal();
+                return;
+            }
             setPinnedCol(null);
             return;
         }
@@ -1599,30 +2004,55 @@
         }
         if (key === 'z' || key === 'Z') {
             event.preventDefault();
+            if (window.BJScanner) window.BJScanner.onRoundBoundary();
             send({ type: 'round_played' });
             if (workflow === 'hand') setMode('SHARED');
             return;
         }
         if (key === 'x' || key === 'X') {
             event.preventDefault();
+            if (window.BJScanner) window.BJScanner.onRoundBoundary();
             send({ type: 'round_skipped' });
             if (workflow === 'hand') setMode('SHARED');
             return;
         }
         if (key === 'w' || key === 'W') {
             event.preventDefault();
+            if (window.BJScanner) window.BJScanner.onRoundBoundary();
             submitHotkeyOutcome('win');
             return;
         }
         if (key === 'l' || key === 'L') {
             event.preventDefault();
+            if (window.BJScanner) window.BJScanner.onRoundBoundary();
             submitHotkeyOutcome('loss');
             return;
         }
+        if ((key === 'c' || key === 'C') && !event.ctrlKey && !event.metaKey && !event.altKey) {
+            if (window.BJScanner && window.BJScanner.getState) {
+                const st = window.BJScanner.getState();
+                if (st.syncMode === 'confirm' && st.confirmQueue && st.confirmQueue.length > 0) {
+                    event.preventDefault();
+                    if (event.shiftKey) window.BJScanner.confirmAllQueue();
+                    else window.BJScanner.confirmNextInQueue();
+                    return;
+                }
+            }
+        }
+        if ((key === 'v' || key === 'V') && !event.ctrlKey && !event.metaKey && !event.altKey) {
+            if (window.BJScanner && window.BJScanner.getState) {
+                const st = window.BJScanner.getState();
+                if (st.syncMode === 'confirm' && st.confirmQueue && st.confirmQueue.length > 0) {
+                    event.preventDefault();
+                    const targetId = st.selectedQueueId || st.confirmQueue[0].id;
+                    window.BJScanner.dismissDetection(targetId, true, event.shiftKey ? 'not_card' : 'duplicate');
+                    return;
+                }
+            }
+        }
         if (KEY_MAP[key] !== undefined) {
             event.preventDefault();
-            const targetMode = (workflow === 'stream') ? 'STREAM' : activeMode;
-            send({ type: 'card_input', mode: targetMode, value: KEY_MAP[key] });
+            sendManualCard(KEY_MAP[key]);
             return;
         }
 
@@ -1655,6 +2085,7 @@
             }
             if (key === 'n' || key === 'N' || key === 'Enter' || code === 'NumpadEnter') {
                 event.preventDefault();
+                if (window.BJScanner) window.BJScanner.onRoundBoundary();
                 send({ type: 'round_end' });
                 setMode('SHARED');
                 return;
@@ -1666,6 +2097,21 @@
             }
         }
     });
+
+    if (window.BJScanner && window.BJScanner.init) {
+        window.BJScanner.init({
+            onSendWs: (payload) => send(payload),
+            onStateChange: (st) => renderScannerUi(st),
+            getWorkflow: () => workflow,
+            getTargetMode: (item) => {
+                if (workflow === 'stream') return 'STREAM';
+                if (item && item.zone === 'dealer') return prevDealerUp === '' ? 'DEALER' : 'DEALER_DRAW';
+                if (item && item.zone === 'player') return prevSharedCount < 2 ? 'SHARED' : 'MY_HIT';
+                return activeMode || 'TABLE_HIT';
+            },
+            getSeats: () => seats.slice()
+        });
+    }
 
     setWorkflow(workflow);
     renderAutoFlowBtn();

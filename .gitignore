@@ -1,3 +1,7 @@
+# App specific
+
+/*.json
+
 # Visual Studio Code
 .vscode/*
 !.vscode/settings.json

@@ -75,6 +75,87 @@ inline int hiLoTag(Rank r) {
 }
 
 // ---------------------------------------------------------------------------
+// 3-Tier Card Suit / Color Observation (Exact Suit ⊂ Color-Only ⊂ Unknown)
+// ---------------------------------------------------------------------------
+enum class SuitObs : int {
+    Unknown  = 0,  // Rank-only (no suit/color observed)
+    Spades   = 1,  // ♠ (Black)
+    Clubs    = 2,  // ♣ (Black)
+    Hearts   = 3,  // ♥ (Red)
+    Diamonds = 4,  // ♦ (Red)
+    Black    = 5,  // Color-only fallback (♠ or ♣)
+    Red      = 6   // Color-only fallback (♥ or ♦)
+};
+
+inline const char* suitCode(SuitObs s) {
+    switch (s) {
+        case SuitObs::Spades:   return "S";
+        case SuitObs::Clubs:    return "C";
+        case SuitObs::Hearts:   return "H";
+        case SuitObs::Diamonds: return "D";
+        case SuitObs::Black:    return "B";
+        case SuitObs::Red:      return "R";
+        default:                return "";
+    }
+}
+
+inline const char* suitGlyph(SuitObs s) {
+    switch (s) {
+        case SuitObs::Spades:   return "\xE2\x99\xA0"; // ♠
+        case SuitObs::Clubs:    return "\xE2\x99\xA3"; // ♣
+        case SuitObs::Hearts:   return "\xE2\x99\xA5"; // ♥
+        case SuitObs::Diamonds: return "\xE2\x99\xA6"; // ♦
+        case SuitObs::Black:    return "\xC2\xB7""B";  // ·B
+        case SuitObs::Red:      return "\xC2\xB7""R";  // ·R
+        default:                return "";
+    }
+}
+
+inline SuitObs parseSuitObs(const std::string& str) {
+    if (str == "S" || str == "s" || str == "spades")   return SuitObs::Spades;
+    if (str == "C" || str == "c" || str == "clubs")    return SuitObs::Clubs;
+    if (str == "H" || str == "h" || str == "hearts")   return SuitObs::Hearts;
+    if (str == "D" || str == "d" || str == "diamonds") return SuitObs::Diamonds;
+    if (str == "B" || str == "b" || str == "black")    return SuitObs::Black;
+    if (str == "R" || str == "r" || str == "red")      return SuitObs::Red;
+    return SuitObs::Unknown;
+}
+
+struct RankSuitState {
+    std::array<int, 4> exactDealt{};  // 0=Spades, 1=Clubs, 2=Hearts, 3=Diamonds
+    int blackDealt = 0;               // Color-only Black removals
+    int redDealt = 0;                 // Color-only Red removals
+    int unknownDealt = 0;             // Rank-only removals
+
+    void reset() {
+        exactDealt.fill(0);
+        blackDealt = 0;
+        redDealt = 0;
+        unknownDealt = 0;
+    }
+
+    bool hasSuitOrColor() const {
+        return exactDealt[0] > 0 || exactDealt[1] > 0 ||
+               exactDealt[2] > 0 || exactDealt[3] > 0 ||
+               blackDealt > 0 || redDealt > 0;
+    }
+};
+
+struct SuitTelemetry {
+    bool active = false;                  // true iff >=1 suit or color observation recorded
+    int scannedCount = 0;                 // total cards with suit/color (paired + independent)
+    int pairedCount = 0;                  // cards with per-rank suit/color
+    int independentCount = 0;             // shoe-wide independent suit/color scans
+    std::array<double, 4> remaining{};    // expected remaining [S, C, H, D]
+    std::array<int, 4> dealtExact{};      // total exact dealt [S, C, H, D]
+    int dealtBlackOnly = 0;               // total color-only Black dealt
+    int dealtRedOnly = 0;                 // total color-only Red dealt
+    std::string dominantSuit;             // "S", "C", "H", or "D"
+    double dominantDeltaPct = 0.0;        // max suit share minus 0.25 (e.g. +0.062 = +6.2%)
+    double pFlush3 = 0.0625;              // live 3-distinct-rank flush probability (fresh = 6.25%)
+};
+
+// ---------------------------------------------------------------------------
 // Table presets & configurable rules (8D 50% Pen focus: Infinite & Classic)
 // ---------------------------------------------------------------------------
 enum class TablePreset : int {
@@ -375,6 +456,13 @@ struct SideBetResults {
     double hot3Prob777 = 0.0;          // 7-7-7 (100:1)
     double hot3FuelDensityDelta = 0.0; // Remaining density delta of 7/A vs fresh (2/13)
 
+    // Exact pre-deal 21+3 tier breakdown (sums to twentyOnePlus3.winProb)
+    double p21Flush = 0.0;             // Flush (5:1)
+    double p21Straight = 0.0;          // Straight (10:1)
+    double p21Trips = 0.0;             // Three of a Kind unsuited (30:1)
+    double p21StraightFlush = 0.0;     // Straight Flush (40:1)
+    double p21SuitedTrips = 0.0;       // Suited Trips (100:1)
+
     // Best pre-round side bet among those applicable in the active preset
     std::string bestSideBetId;
     std::string bestSideBetName;
@@ -532,6 +620,7 @@ struct Telemetry {
     PreRoundMetrics preRound{};
     PlayAllProfile playAll{};
     SideBetResults sideBets{};
+    SuitTelemetry suits{};
 
     BettingConfig betting{};
     double kellyFraction = 0.25;
@@ -558,9 +647,21 @@ public:
     bool setRules(const Rules& r, bool forceReset = false);
 
     void resetDeck();
-    bool recordCard(Rank r);
-    bool restoreCard(Rank r);
+    bool recordCard(Rank r, SuitObs suit = SuitObs::Unknown);
+    bool restoreCard(Rank r, SuitObs suit = SuitObs::Unknown);
     bool undoCard();
+
+    // Retroactively attach/upgrade suit/color on an already-recorded card of rank `r`
+    // (returns EffectiveSuitObs applied after capacity check).
+    SuitObs upgradeCardSuit(Rank r, SuitObs oldSuit, SuitObs newSuit);
+
+    // Independent shoe-wide suit/color tracking (Auto-Count mode & round-end flushes).
+    bool recordIndependentSuit(SuitObs suit);
+    bool undoIndependentSuit();
+    bool adjustIndependentSuit(SuitObs suit, int delta);
+    void resetSuits();
+    SuitTelemetry suitTelemetry() const;
+    SuitObs lastEffectiveCardSuit() const { return lastEffectiveSuit_; }
 
     // Evaluate optimal play for `playerHand` vs `dealerUp` (assumes playerHand & dealerUp
     // have already been removed from the remaining shoe `deck_`).
@@ -637,10 +738,39 @@ private:
         std::array<std::array<std::string, 10>, 11> pairCode{};
     };
 
+    struct CardRecord {
+        Rank rank = R_NONE;
+        SuitObs suit = SuitObs::Unknown;
+    };
+
+    struct ShoeSuitPool {
+        std::array<int, 4> exactDealt{};  // 0=S, 1=C, 2=H, 3=D
+        int blackDealt = 0;
+        int redDealt = 0;
+        std::vector<SuitObs> history;
+
+        void reset() {
+            exactDealt.fill(0);
+            blackDealt = 0;
+            redDealt = 0;
+            history.clear();
+        }
+
+        bool hasAny() const {
+            return exactDealt[0] > 0 || exactDealt[1] > 0 ||
+                   exactDealt[2] > 0 || exactDealt[3] > 0 ||
+                   blackDealt > 0 || redDealt > 0;
+        }
+    };
+
     Rules rules_;
     DeckState deck_;
-    std::vector<Rank> cardHistory_;
+    std::array<RankSuitState, R_COUNT> rankSuits_{};
+    ShoeSuitPool shoeSuits_{};
+    std::vector<CardRecord> cardHistory_;
+    SuitObs lastEffectiveSuit_ = SuitObs::Unknown;
     uint64_t stateVersion_ = 1;
+    uint64_t suitVersion_ = 1;
     uint64_t rulesVersion_ = 1;
 
     // Cached exact Fresh-Shoe Total-Dependent Basic Strategy for rules_
@@ -657,6 +787,7 @@ private:
     mutable double cachedPreRoundCov_ = 0.49;
 
     mutable uint64_t cachedSideBetVersion_ = 0;
+    mutable uint64_t cachedSideBetSuitVersion_ = 0;
     mutable Rank cachedSideBetDealer_ = R_NONE;
     mutable SideBetResults cachedSideBets_{};
 
@@ -700,7 +831,8 @@ private:
     mutable PlayAllProfile cachedProfile_{};
 
     void ensureBasicStrategy() const;
-    void bumpVersion() { ++stateVersion_; }
+    void bumpVersion() { ++stateVersion_; ++suitVersion_; }
+    void bumpSuitVersion() { ++suitVersion_; }
 };
 
 }  // namespace bj

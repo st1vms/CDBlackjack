@@ -1,0 +1,3124 @@
+// trainer.js — Dedicated Persistent Scanner Trainer Studio Controller
+/* global BJScannerModel */
+(function () {
+    'use strict';
+
+    const M = BJScannerModel;
+    const RANKS = M.RANKS;
+    const SUITS = M.SUITS;
+    const GLYPHS = M.SUIT_GLYPHS;
+    const $ = (id) => document.getElementById(id);
+
+    const RANK_KEYS = {
+        '1': 'A', 'a': 'A', 'A': 'A',
+        '2': '2', '3': '3', '4': '4', '5': '5',
+        '6': '6', '7': '7', '8': '8', '9': '9',
+        '0': '10', 't': '10', 'T': '10',
+        'j': 'J', 'J': 'J',
+        'q': 'Q', 'Q': 'Q',
+        'k': 'K', 'K': 'K'
+    };
+    const SUIT_KEYS = {
+        's': 'S', 'S': 'S',
+        'c': 'C', 'C': 'C',
+        'h': 'H', 'H': 'H',
+        'd': 'D', 'D': 'D'
+    };
+
+    let activeModelType = localStorage.getItem('bj_trainer_model') === 'classic' ? 'classic' : 'infinite';
+    let activeTab = 'capture';
+    let calibStep = 'crop'; // 'crop' | 'zones'
+    let debugMode = 'normal'; // 'normal' | 'white' | 'ink'
+
+    let config = M.createDefaultConfig(activeModelType);
+    let dataset = { version: 1, samples: [] };
+    let trainedModelRaw = null;
+    let trainedModelHydrated = null;
+    let pendingPublishModel = null;
+    const fixedSampleIds = new Set();
+    let datasetDirtySinceTrain = false;
+    let inboxItems = [];
+    let savedClipIds = [];
+
+    // Live capture / media state
+    let stream = null;
+    let videoEl = null;
+    let staticImageEl = null;
+    let sourceKind = 'none'; // 'none' | 'display' | 'video' | 'image'
+    let mediaUrl = null;
+    let streamIsBlack = false;
+    let streamStartMs = 0;
+    let renderTimer = null;
+
+    // Classic empty-felt background cache in trainer
+    const classicEmptyFelt = { dealerFelt: null, playerArc: null };
+
+    // Frozen frame & Burst clip state
+    let isFrozen = false;
+    const frozenGameCanvas = document.createElement('canvas');
+    const frozenGameCtx = frozenGameCanvas.getContext('2d', { willReadFrequently: true });
+    let candidates = []; // Detected/drawn boxes on frozenGameCanvas (in frozenGameCanvas px coords)
+    let selectedCandIdx = -1;
+
+    let burstRecording = false;
+    let burstTimer = null;
+    let burstFrames = []; // [{ dtMs, dataUrl, width, height }]
+    let currentBurstIdx = 0;
+
+    // Offscreen work canvases
+    const workCanvas = document.createElement('canvas');
+    const workCtx = workCanvas.getContext('2d', { willReadFrequently: true });
+    const patchCanvas = document.createElement('canvas');
+    const patchCtx = patchCanvas.getContext('2d');
+
+    let calibDrag = null;
+    let labelDrag = null;
+    let trainWorker = null;
+    let tab1BetsHoldUntilMs = 0;
+    let tab1LastBetsInfo = null;
+
+    const broadcastChan = (typeof BroadcastChannel !== 'undefined')
+        ? new BroadcastChannel('bj_scanner_model_updates')
+        : null;
+
+    // -----------------------------------------------------------------------
+    // Persistence API Helpers
+    // -----------------------------------------------------------------------
+    function setDiskBadge(text, ok) {
+        const el = $('stDiskSync');
+        if (!el) return;
+        el.textContent = text;
+        el.className = 'ts-pill ' + (ok ? 'ok' : 'warn');
+    }
+
+    function dataUrlToUint8Array(dataUrl) {
+        const parts = String(dataUrl || '').split(',');
+        if (parts.length < 2) return new Uint8Array(0);
+        const bin = atob(parts[1]);
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        return bytes;
+    }
+
+    async function loadModelStateFromDisk(mType) {
+        setDiskBadge('Loading from disk…', false);
+        try {
+            const [cfgR, dsR, modR, inbR, clpR] = await Promise.all([
+                fetch(`/api/scanner/${mType}/config`, { cache: 'no-store' }),
+                fetch(`/api/scanner/${mType}/dataset`, { cache: 'no-store' }),
+                fetch(`/api/scanner/${mType}/model`, { cache: 'no-store' }),
+                fetch(`/api/scanner/${mType}/inbox`, { cache: 'no-store' }),
+                fetch(`/api/scanner/${mType}/clips`, { cache: 'no-store' })
+            ]);
+
+            const rawCfg = cfgR.ok ? await cfgR.json() : null;
+            config = (rawCfg && rawCfg.exists !== false)
+                ? M.mergeConfig(mType, rawCfg)
+                : M.createDefaultConfig(mType);
+
+            const rawDs = dsR.ok ? await dsR.json() : null;
+            dataset = (rawDs && Array.isArray(rawDs.samples))
+                ? rawDs
+                : { version: 1, modelType: mType, samples: [] };
+
+            const rawMod = modR.ok ? await modR.json() : null;
+            if (rawMod && rawMod.trained) {
+                trainedModelRaw = rawMod;
+                trainedModelHydrated = M.hydrateModel(rawMod);
+            } else {
+                trainedModelRaw = null;
+                trainedModelHydrated = null;
+            }
+            pendingPublishModel = null;
+            fixedSampleIds.clear();
+            datasetDirtySinceTrain = !!(
+                trainedModelRaw && trainedModelRaw.trained &&
+                dataset.updatedAt && trainedModelRaw.trainedAt &&
+                dataset.updatedAt > trainedModelRaw.trainedAt
+            );
+
+            inboxItems = inbR.ok ? await inbR.json() : [];
+            if (!Array.isArray(inboxItems)) inboxItems = [];
+
+            const clpJson = clpR.ok ? await clpR.json() : null;
+            savedClipIds = (clpJson && Array.isArray(clpJson.clips)) ? clpJson.clips : [];
+
+            closeSampleEditor();
+            syncSlidersFromConfig();
+            updateStatusStrip();
+            renderInboxBanner();
+            renderCoverageAndGallery();
+            renderTrainMetrics(trainedModelRaw);
+            populateSavedClipsDropdown();
+            if (isFrozen) detectCandidatesOnFrozenFrame();
+            setDiskBadge('Saved on Disk ✓', true);
+        } catch (err) {
+            console.error('Failed loading model state', err);
+            setDiskBadge('Disk Load Error', false);
+        }
+    }
+
+    async function saveConfigToDisk() {
+        setDiskBadge('Saving config…', false);
+        const r = await fetch(`/api/scanner/${activeModelType}/config`, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(config)
+        });
+        if (r.ok) {
+            setDiskBadge('Config Saved ✓', true);
+            if (broadcastChan) broadcastChan.postMessage({ modelType: activeModelType, kind: 'config' });
+        } else {
+            setDiskBadge('Save Failed', false);
+        }
+    }
+
+    async function saveDatasetToDisk() {
+        setDiskBadge('Saving dataset…', false);
+        dataset.modelType = activeModelType;
+        dataset.updatedAt = new Date().toISOString();
+        const r = await fetch(`/api/scanner/${activeModelType}/dataset`, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(dataset)
+        });
+        if (r.ok) datasetDirtySinceTrain = true;
+        setDiskBadge(r.ok ? 'Dataset Saved ✓' : 'Dataset Save Failed', r.ok);
+        updateStatusStrip();
+    }
+
+    async function uploadPatchPng(fileName, dataUrl) {
+        const bytes = dataUrlToUint8Array(dataUrl);
+        if (bytes.length === 0) return false;
+        const r = await fetch(`/api/scanner/${activeModelType}/patches/${encodeURIComponent(fileName)}`, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'image/png' },
+            body: bytes
+        });
+        return r.ok;
+    }
+
+    // -----------------------------------------------------------------------
+    // Status Strip, Inbox & Model Switcher
+    // -----------------------------------------------------------------------
+    function updateStatusStrip() {
+        $('stActiveModel').textContent = `Model: ${activeModelType.toUpperCase()}`;
+        $('lblCfgModel').textContent = activeModelType;
+        const samples = dataset.samples || [];
+        const pos = samples.filter(s => !s.isNegative);
+        const neg = samples.filter(s => s.isNegative);
+        $('stSampleCounts').textContent = `Samples: ${pos.length} pos · ${neg.length} neg`;
+
+        const seenR = new Set(pos.map(s => s.rank).filter(r => RANKS.includes(r)));
+        const seenS = new Set(pos.map(s => s.suit).filter(s => SUITS.includes(s)));
+        $('stCoverage').textContent = `Coverage: ${seenR.size}/13 Ranks · ${seenS.size}/4 Suits`;
+        $('stCoverage').className = 'ts-pill ' + ((seenR.size === 13 && seenS.size === 4) ? 'ok' : '');
+
+        const needsRetrain = !!(datasetDirtySinceTrain && trainedModelRaw && trainedModelRaw.trained);
+        const modEl = $('stModelAcc');
+        if (trainedModelRaw && trainedModelRaw.trained) {
+            const m = trainedModelRaw.metrics || {};
+            const rAcc = m.rankValAcc !== null && m.rankValAcc !== undefined ? `${(m.rankValAcc * 100).toFixed(1)}%` : '—';
+            const sAcc = m.suitValAcc !== null && m.suitValAcc !== undefined ? `${(m.suitValAcc * 100).toFixed(1)}%` : '—';
+            modEl.textContent = needsRetrain
+                ? `Retrain Needed · Last: Rank ${rAcc} · Suit ${sAcc}`
+                : `Trained · Rank ${rAcc} · Suit ${sAcc}`;
+            modEl.className = needsRetrain ? 'ts-pill warn' : 'ts-pill ok';
+        } else {
+            modEl.textContent = 'Untrained (Canonical Fallback)';
+            modEl.className = 'ts-pill warn';
+        }
+
+        const n3 = $('retrainNoticeTab3');
+        if (n3) n3.style.display = needsRetrain ? 'flex' : 'none';
+        const n4 = $('retrainNoticeTab4');
+        if (n4) n4.style.display = needsRetrain ? 'flex' : 'none';
+        const goBtn = $('btnGoTrainFromDataset');
+        if (goBtn) {
+            goBtn.textContent = needsRetrain ? 'Retrain Model Now →' : 'Go to Train Model →';
+            goBtn.classList.toggle('needs-retrain', needsRetrain);
+        }
+        const runBtn = $('btnRunTraining');
+        if (runBtn) {
+            runBtn.classList.toggle('needs-retrain', needsRetrain);
+        }
+    }
+
+    function renderInboxBanner() {
+        const banner = $('inboxBanner');
+        if (!inboxItems || inboxItems.length === 0) {
+            banner.style.display = 'none';
+            return;
+        }
+        banner.style.display = 'flex';
+        const negCnt = inboxItems.filter(x => x.isNegative).length;
+        const fixCnt = inboxItems.length - negCnt;
+        $('inboxText').innerHTML = `<strong>Live Dashboard Feedback (${inboxItems.length}):</strong> ${fixCnt} rank/suit corrections &amp; ${negCnt} "Not a Card" rejections waiting to be imported into <strong>${activeModelType.toUpperCase()}</strong>.`;
+    }
+
+    async function importInboxItems() {
+        if (inboxItems.length === 0) return;
+        for (const it of inboxItems) {
+            const f = it.feats || {};
+            if (!f.validFeat) continue;
+            const id = it.id || `inb_${Date.now()}_${Math.floor(Math.random() * 9999)}`;
+            const patchFile = `${id}.png`;
+            if (it.thumbUrl) {
+                await uploadPatchPng(patchFile, it.thumbUrl);
+            }
+            dataset.samples.push({
+                id,
+                createdAt: it.createdAt || new Date().toISOString(),
+                isNegative: !!it.isNegative,
+                rank: it.isNegative ? '' : (it.rank || ''),
+                suit: it.isNegative ? '' : (it.suit || ''),
+                zone: it.zone || 'player',
+                patchFile: it.thumbUrl ? patchFile : '',
+                rank20x24: f.rank20x24 || null,
+                suit16x16: f.suit16x16 || null,
+                rankFeat: f.rankFeat || null,
+                suitFeat: f.suitFeat || null,
+                validFeat: f.validFeat || null
+            });
+        }
+        await saveDatasetToDisk();
+        await fetch(`/api/scanner/${activeModelType}/inbox`, { method: 'DELETE' });
+        inboxItems = [];
+        renderInboxBanner();
+        renderCoverageAndGallery();
+    }
+
+    // -----------------------------------------------------------------------
+    // Live Capture / Media Source Management
+    // -----------------------------------------------------------------------
+    const frameBridge = M.createLiveFrameBridge();
+
+    function hasMediaSource() {
+        return (sourceKind === 'display' && !!stream && !!videoEl) ||
+               (sourceKind === 'video' && !!videoEl) ||
+               (sourceKind === 'image' && !!staticImageEl);
+    }
+
+    function getSourceDimensions() {
+        if (sourceKind === 'image' && staticImageEl) {
+            return { w: staticImageEl.naturalWidth || staticImageEl.width, h: staticImageEl.naturalHeight || staticImageEl.height, el: staticImageEl };
+        }
+        if (sourceKind === 'display' && frameBridge) {
+            const dr = frameBridge.getDrawable();
+            if (dr) return { w: dr.w, h: dr.h, el: dr.el };
+        }
+        if (videoEl && videoEl.videoWidth > 0 && videoEl.videoHeight > 0) {
+            return { w: videoEl.videoWidth, h: videoEl.videoHeight, el: videoEl };
+        }
+        return null;
+    }
+
+    function ensureVideoEl() {
+        const v = $('trLiveVideo');
+        if (!v) return null;
+        try { v.pause(); } catch (_) {}
+        v.srcObject = null;
+        v.removeAttribute('src');
+        v.muted = true;
+        v.defaultMuted = true;
+        v.playsInline = true;
+        v.autoplay = true;
+        v.controls = true;
+        v.loop = (sourceKind === 'video');
+        if (v.dataset.boundEvents !== '1') {
+            v.dataset.boundEvents = '1';
+            const syncDiag = () => {
+                updateStreamMonitorUi();
+                if (activeTab === 'capture') renderCaptureCanvas();
+            };
+            ['loadedmetadata', 'loadeddata', 'canplay', 'playing', 'play', 'pause', 'resize'].forEach(ev => {
+                v.addEventListener(ev, syncDiag);
+            });
+        }
+        videoEl = v;
+        if ($('trLiveMonitorBar')) $('trLiveMonitorBar').style.display = 'flex';
+        return v;
+    }
+
+    function updateStreamMonitorUi() {
+        const bar = $('trLiveMonitorBar');
+        const diagEl = $('trStreamDiag');
+        const hintEl = $('trPlayGestureHint');
+        if (!bar || !diagEl) return;
+        if (sourceKind !== 'display' && sourceKind !== 'video') {
+            bar.style.display = 'none';
+            return;
+        }
+        bar.style.display = 'flex';
+        const d = frameBridge ? frameBridge.getDiagnostics() : null;
+        if (!d) return;
+        const dims = (d.width && d.height) ? `${d.width}×${d.height}` : 'waiting…';
+        const needGesture = d.paused || d.playBlocked;
+        bar.classList.toggle('needs-gesture', needGesture);
+        if (needGesture) {
+            diagEl.textContent = `${dims} · PAUSED (${d.lastPlayError || 'click ▶ Play'})`;
+            diagEl.className = 'ts-pill warn';
+            if (hintEl) hintEl.style.color = '#ffd166';
+        } else if (streamIsBlack) {
+            diagEl.textContent = `${dims} · PLAYING · canvas=${d.mode} (maxLuma=${d.lastMaxLuma})`;
+            diagEl.className = 'ts-pill warn';
+            if (hintEl) hintEl.style.color = '#ffd166';
+        } else {
+            diagEl.textContent = `${dims} · LIVE (${d.mode}) · rs=${d.readyState}`;
+            diagEl.className = 'ts-pill ok';
+            if (hintEl) hintEl.style.color = '';
+        }
+    }
+
+    async function resumeStreamFromUserGesture() {
+        if (!videoEl || !frameBridge) return;
+        await frameBridge.tryPlay(videoEl);
+        checkBlackStream();
+        updateStreamMonitorUi();
+        renderCaptureCanvas();
+    }
+
+    async function toggleStreamPlayPauseGesture() {
+        if (!videoEl) return;
+        if (videoEl.paused) {
+            await resumeStreamFromUserGesture();
+        } else {
+            try { videoEl.pause(); } catch (_) {}
+            // Short pause-then-play cycle matches the Brave Flatpak gesture nudge cleanly if desired
+            updateStreamMonitorUi();
+        }
+    }
+
+    async function startLiveCapture() {
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
+            alert('Screen Capture API requires a modern browser on http://localhost or HTTPS.');
+            return;
+        }
+        let nextStream = null;
+        try {
+            // Match Mozilla gum_test.html constraints verbatim for Linux Wayland / PipeWire / Brave Flatpak compatibility
+            nextStream = await navigator.mediaDevices.getDisplayMedia({
+                video: true,
+                audio: false
+            });
+        } catch (_) {
+            return;
+        }
+        stopSource();
+        stream = nextStream;
+        sourceKind = 'display';
+        streamStartMs = performance.now();
+        streamIsBlack = false;
+        const v = ensureVideoEl();
+        v.srcObject = stream;
+        if (frameBridge) frameBridge.attach(stream, v);
+        const [track] = stream.getVideoTracks();
+        if (track) track.addEventListener('ended', stopSource);
+        if (frameBridge) await frameBridge.tryPlay(v);
+        else await v.play().catch(() => {});
+        $('btnTrStopCapture').disabled = false;
+        updateStreamMonitorUi();
+        startPreviewLoop();
+    }
+
+    async function startLocalMedia(file) {
+        if (!file) return;
+        stopSource();
+        mediaUrl = URL.createObjectURL(file);
+        if (file.type.startsWith('image/')) {
+            const img = new Image();
+            await new Promise((res) => { img.onload = res; img.onerror = res; img.src = mediaUrl; });
+            staticImageEl = img;
+            sourceKind = 'image';
+        } else {
+            sourceKind = 'video';
+            const v = ensureVideoEl();
+            v.src = mediaUrl;
+            if (frameBridge) {
+                frameBridge.attach(null, v);
+                await frameBridge.tryPlay(v);
+            } else {
+                await v.play().catch(() => {});
+            }
+            updateStreamMonitorUi();
+        }
+        $('btnTrStopCapture').disabled = false;
+        startPreviewLoop();
+    }
+
+    function stopSource() {
+        if (renderTimer) { clearInterval(renderTimer); renderTimer = null; }
+        if (frameBridge) frameBridge.stop();
+        if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; }
+        if (mediaUrl) { try { URL.revokeObjectURL(mediaUrl); } catch (_) {} mediaUrl = null; }
+        if (videoEl) {
+            try { videoEl.pause(); } catch (_) {}
+            videoEl.srcObject = null;
+            videoEl.removeAttribute('src');
+            videoEl = null;
+        }
+        if ($('trLiveMonitorBar')) $('trLiveMonitorBar').style.display = 'none';
+        staticImageEl = null;
+        sourceKind = 'none';
+        streamIsBlack = false;
+        $('trBlackWarn').style.display = 'none';
+        $('btnTrStopCapture').disabled = true;
+        renderCaptureCanvas();
+    }
+
+    function startPreviewLoop() {
+        if (renderTimer) clearInterval(renderTimer);
+        renderTimer = setInterval(() => {
+            if (sourceKind === 'display' && videoEl) {
+                checkBlackStream();
+            }
+            if (activeTab === 'capture') {
+                renderCaptureCanvas();
+            } else if (activeTab === 'label' && !isFrozen && burstFrames.length === 0) {
+                renderLiveFeedInLabelCanvas();
+            }
+        }, 80);
+    }
+
+    function checkBlackStream() {
+        if (!videoEl || !frameBridge) return;
+        const h = frameBridge.checkHealth(performance.now());
+        streamIsBlack = !!h.isBlack;
+        const warn = $('trBlackWarn');
+        if (warn) {
+            if (h.playBlocked) {
+                warn.style.display = 'block';
+                warn.innerHTML = '<strong>Playback Paused by Browser Autoplay Policy:</strong> Click <strong>▶ Play / Resume Stream</strong> in the Live Source Monitor above (or click Play on the video preview) to start capturing frames.';
+            } else if (streamIsBlack) {
+                warn.style.display = 'block';
+                warn.innerHTML = '<strong>Black Frames Detected:</strong> Try clicking <strong>⏸ Pause / Play Toggle</strong> in the Live Source Monitor above (needed on some Brave Flatpak Wayland window captures), or pick a <strong>Browser Tab</strong> source.';
+            } else {
+                warn.style.display = 'none';
+            }
+        }
+        updateStreamMonitorUi();
+    }
+
+    // -----------------------------------------------------------------------
+    // Tab 1: Calibration & Debug Overlay Rendering
+    // -----------------------------------------------------------------------
+    function syncSlidersFromConfig() {
+        const cc = config.colorCalib || {};
+        const tr = config.tracker || {};
+
+        const setSld = (sldId, lblId, val, dec) => {
+            const s = $(sldId), l = $(lblId);
+            if (s && val !== undefined) s.value = String(val);
+            if (l && val !== undefined) l.textContent = dec ? Number(val).toFixed(dec) : String(val);
+        };
+        setSld('sldPaperLum', 'valPaperLum', cc.paperLumMin ?? 178, 0);
+        setSld('sldPaperSat', 'valPaperSat', cc.paperSatMax ?? 42, 0);
+        setSld('sldRedness', 'valRedness', cc.rednessMin ?? 30, 0);
+        setSld('sldBlackOff', 'valBlackOff', cc.blackLumOffset ?? 44, 0);
+        setSld('sldRedRatio', 'valRedRatio', cc.redRatioRed ?? 0.38, 2);
+        setSld('sldSuitConf', 'valSuitConf', tr.suitConfMin ?? 0.65, 2);
+        setSld('sldRankConf', 'valRankConf', tr.rankConfMin ?? 0.50, 2);
+        setSld('sldCardConf', 'valCardConf', tr.cardConfMin ?? 0.50, 2);
+
+        setSld('sldConfirmFrames', 'valConfirmFrames', tr.confirmFrames ?? 3, 0);
+        setSld('sldSameNcc', 'valSameNcc', tr.sameSlotNccMin ?? 0.60, 2);
+        setSld('sldCooldownMs', 'valCooldownMs', tr.sameCardCooldownMs ?? 900, 0);
+        setSld('sldMotionMean', 'valMotionMean', tr.motionMeanMax ?? 3.5, 1);
+        setSld('sldMotionBlock', 'valMotionBlock', tr.motionBlockMax ?? 12.0, 1);
+        setSld('sldEmptyClear', 'valEmptyClear', tr.emptyClearMs ?? 550, 0);
+
+        const isClassic = activeModelType === 'classic';
+        $('btnTrEmptyFelt').style.display = isClassic ? 'inline-block' : 'none';
+        $('classicSeatsAngleBox').style.display = isClassic ? 'block' : 'none';
+        $('infiniteHoleOptBox').style.display = isClassic ? 'none' : 'block';
+        if (!isClassic) {
+            $('chkTrMonitorHole').checked = config.monitorHole !== false;
+            if ($('chkTrPauseHoleOnBets')) $('chkTrPauseHoleOnBets').checked = config.pauseHoleOnBets !== false;
+        }
+
+        if (isClassic && Array.isArray(config.seats)) {
+            const grid = $('classicSeatAnglesGrid');
+            grid.innerHTML = config.seats.map((st, idx) => `
+                <label class="tr-slider-item">
+                    <span class="tr-slider-hdr"><span>Seat ${st.seat} Angle</span><b id="valSeatAng_${idx}">${st.angleDeg}°</b></span>
+                    <input type="range" data-seat-idx="${idx}" min="-45" max="45" step="1" value="${st.angleDeg}">
+                </label>
+            `).join('');
+            grid.querySelectorAll('input[data-seat-idx]').forEach(inp => {
+                inp.addEventListener('input', () => {
+                    const idx = parseInt(inp.dataset.seatIdx, 10);
+                    const deg = parseInt(inp.value, 10) || 0;
+                    config.seats[idx].angleDeg = deg;
+                    $('valSeatAng_' + idx).textContent = `${deg}°`;
+                });
+            });
+        }
+    }
+
+    function runDetectionsOnGameCanvas(gameCv, nativeSrc, runOpts) {
+        const outW = nativeSrc ? nativeSrc.outW : gameCv.width;
+        const outH = nativeSrc ? nativeSrc.outH : gameCv.height;
+        const srcEl = nativeSrc ? nativeSrc.el : gameCv;
+        const cropX = nativeSrc ? nativeSrc.sx : 0;
+        const cropY = nativeSrc ? nativeSrc.sy : 0;
+        const cropW = nativeSrc ? nativeSrc.sw : gameCv.width;
+        const cropH = nativeSrc ? nativeSrc.sh : gameCv.height;
+        const skipHole = !!(runOpts && runOpts.skipHole);
+        const allCards = [];
+        const zones = config.zones || {};
+
+        const extractSub = (z, maxDim) => {
+            const sx = Math.max(0, Math.round(cropX + z[0] * cropW));
+            const sy = Math.max(0, Math.round(cropY + z[1] * cropH));
+            const sw = Math.max(16, Math.round(z[2] * cropW));
+            const sh = Math.max(16, Math.round(z[3] * cropH));
+            let dw = sw, dh = sh;
+            if (maxDim && Math.max(sw, sh) > maxDim) {
+                const sc = maxDim / Math.max(sw, sh);
+                dw = Math.max(16, Math.round(sw * sc));
+                dh = Math.max(16, Math.round(sh * sc));
+            }
+            workCanvas.width = dw; workCanvas.height = dh;
+            workCtx.drawImage(srcEl, sx, sy, sw, sh, 0, 0, dw, dh);
+            const rgba = workCtx.getImageData(0, 0, dw, dh).data;
+            const scaleBack = dw / sw;
+            return {
+                rgba, dw, dh,
+                dispX: z[0] * outW, dispY: z[1] * outH,
+                dispW: z[2] * outW, dispH: z[3] * outH,
+                refW: cropW * scaleBack, refH: cropH * scaleBack
+            };
+        };
+
+        if (activeModelType === 'infinite') {
+            for (const zk of ['dealer', 'player', 'hole']) {
+                if (zk === 'hole' && (config.monitorHole === false || skipHole)) continue;
+                const z = zones[zk];
+                if (!z) continue;
+                const sub = extractSub(z, zk === 'hole' ? 140 : 340);
+                let dets = [];
+                if (zk === 'dealer') {
+                    dets = M.detectInfiniteDealerZone(sub.rgba, sub.dw, sub.dh, sub.refW, sub.refH, trainedModelHydrated, config, {});
+                } else if (zk === 'player') {
+                    dets = M.detectInfinitePlayerZone(sub.rgba, sub.dw, sub.dh, sub.refW, sub.refH, trainedModelHydrated, config, {});
+                } else {
+                    const ho = M.detectInfiniteHoleZone(sub.rgba, sub.dw, sub.dh, trainedModelHydrated, config, {});
+                    if (ho.present && ho.card) dets = [ho.card];
+                }
+                const scaleX = sub.dispW / sub.dw, scaleY = sub.dispH / sub.dh;
+                for (const d of dets) {
+                    allCards.push(Object.assign({}, d, {
+                        zone: zk,
+                        gameBox: {
+                            x: sub.dispX + d.box.x * scaleX,
+                            y: sub.dispY + d.box.y * scaleY,
+                            w: d.box.w * scaleX,
+                            h: d.box.h * scaleY
+                        }
+                    }));
+                }
+            }
+        } else {
+            for (const zk of ['dealerFelt', 'playerArc']) {
+                const z = zones[zk];
+                if (!z) continue;
+                const sub = extractSub(z, zk === 'playerArc' ? 640 : 280);
+                const bg = classicEmptyFelt[zk];
+                const { solid } = M.buildClassicFeltSolidMask(sub.rgba, sub.dw, sub.dh, (bg && bg.length === sub.rgba.length) ? bg : null, config);
+                const dets = M.detectClassicFeltZone(sub.rgba, sub.dw, sub.dh, sub.refW, sub.refH, solid, trainedModelHydrated, config, {
+                    isDealerFelt: zk === 'dealerFelt'
+                });
+                const scaleX = sub.dispW / sub.dw, scaleY = sub.dispH / sub.dh;
+                for (const d of dets) {
+                    allCards.push(Object.assign({}, d, {
+                        zone: zk === 'dealerFelt' ? 'dealerFelt' : 'seat',
+                        gameBox: {
+                            x: sub.dispX + d.box.x * scaleX,
+                            y: sub.dispY + d.box.y * scaleY,
+                            w: d.box.w * scaleX,
+                            h: d.box.h * scaleY
+                        }
+                    }));
+                }
+            }
+        }
+        return allCards;
+    }
+
+    function applyDebugShader(ctx, w, h) {
+        if (debugMode === 'normal') return;
+        const img = ctx.getImageData(0, 0, w, h);
+        const d = img.data;
+        const cc = config.colorCalib || {};
+        const lumMin = cc.paperLumMin ?? 178;
+        const satMax = cc.paperSatMax ?? 42;
+        const redMinR = cc.redMinR ?? 100;
+        const rednessMin = cc.rednessMin ?? 30;
+        const blkOff = cc.blackLumOffset ?? 44;
+
+        for (let i = 0; i < d.length; i += 4) {
+            const r = d[i], g = d[i + 1], b = d[i + 2];
+            const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+            const mx = Math.max(r, g, b), mn = Math.min(r, g, b);
+            const isW = lum >= lumMin && (mx - mn) <= satMax;
+            if (debugMode === 'white') {
+                if (isW) { d[i] = 0; d[i + 1] = 230; d[i + 2] = 118; }
+                else { d[i] = r * 0.22; d[i + 1] = g * 0.22; d[i + 2] = b * 0.22; }
+            } else if (debugMode === 'ink') {
+                const redness = r - Math.max(g, b);
+                const isR = r >= redMinR && redness >= rednessMin && lum < 215;
+                const isB = lum <= (230 - blkOff) && redness < rednessMin - 4 && !(g > r + 12);
+                if (isR) { d[i] = 255; d[i + 1] = 55; d[i + 2] = 75; }
+                else if (isB) { d[i] = 56; d[i + 1] = 189; d[i + 2] = 248; }
+                else if (isW) { d[i] = 235; d[i + 1] = 238; d[i + 2] = 244; }
+                else { d[i] = r * 0.2; d[i + 1] = g * 0.2; d[i + 2] = b * 0.2; }
+            }
+        }
+        ctx.putImageData(img, 0, 0);
+    }
+
+    function drawNonOverlappingTag(ctx, box, txt, bgColor, fgColor, placedRects, cw, ch) {
+        ctx.font = 'bold 11px monospace';
+        const tw = Math.max(26, Math.ceil(ctx.measureText(txt).width) + 8);
+        const th = 16;
+        const pad = 2;
+        const clampX = (x) => Math.max(1, Math.min(cw - tw - 1, x));
+        const clampY = (y) => Math.max(1, Math.min(ch - th - 1, y));
+        const overlapsAny = (x, y) => placedRects.some(r =>
+            !(x + tw + pad <= r.x || x >= r.x + r.w + pad || y + th + pad <= r.y || y >= r.y + r.h + pad)
+        );
+
+        // Try above (tier 1..5), below (tier 1..3), right, left, then horizontal nudges above
+        const tries = [
+            { x: clampX(box.x), y: clampY(box.y - th - 2) },
+            { x: clampX(box.x), y: clampY(box.y - (th + 2) * 2) },
+            { x: clampX(box.x), y: clampY(box.y - (th + 2) * 3) },
+            { x: clampX(box.x), y: clampY(box.y - (th + 2) * 4) },
+            { x: clampX(box.x), y: clampY(box.y + box.h + 2) },
+            { x: clampX(box.x), y: clampY(box.y + box.h + 2 + th + 2) },
+            { x: clampX(box.x + box.w + 3), y: clampY(box.y) },
+            { x: clampX(box.x - tw - 3), y: clampY(box.y) },
+            { x: clampX(box.x + box.w + 3), y: clampY(box.y + box.h - th) },
+            { x: clampX(box.x - tw - 3), y: clampY(box.y + box.h - th) }
+        ];
+
+        let chosen = tries[0];
+        for (const t of tries) {
+            if (!overlapsAny(t.x, t.y)) { chosen = t; break; }
+        }
+        placedRects.push({ x: chosen.x, y: chosen.y, w: tw, h: th });
+
+        // Draw subtle connector line if tag stepped away from its box edge
+        const anchorX = Math.max(box.x + 2, Math.min(box.x + box.w - 2, chosen.x + Math.min(8, tw * 0.5)));
+        if (chosen.y + th < box.y - 3) {
+            ctx.strokeStyle = bgColor;
+            ctx.lineWidth = 1.2;
+            ctx.beginPath();
+            ctx.moveTo(anchorX, chosen.y + th);
+            ctx.lineTo(anchorX, box.y);
+            ctx.stroke();
+        } else if (chosen.y > box.y + box.h + 3) {
+            ctx.strokeStyle = bgColor;
+            ctx.lineWidth = 1.2;
+            ctx.beginPath();
+            ctx.moveTo(anchorX, chosen.y);
+            ctx.lineTo(anchorX, box.y + box.h);
+            ctx.stroke();
+        }
+
+        ctx.fillStyle = bgColor;
+        ctx.fillRect(chosen.x, chosen.y, tw, th);
+        ctx.fillStyle = fgColor;
+        ctx.textAlign = 'left';
+        ctx.fillText(txt, chosen.x + 4, chosen.y + 12);
+    }
+
+    function renderCaptureCanvas() {
+        const cv = $('trCalibCanvas');
+        const ctx = cv.getContext('2d');
+        const dim = getSourceDimensions();
+        if (!hasMediaSource() || !dim) {
+            cv.width = 880; cv.height = 495;
+            ctx.fillStyle = '#0a0d12';
+            ctx.fillRect(0, 0, cv.width, cv.height);
+            ctx.fillStyle = '#98a2b3';
+            ctx.font = '14px sans-serif';
+            ctx.textAlign = 'center';
+            ctx.fillText('Click "Select Live Tab / Window" (primary) or "Load Video / Image" to start training.', 440, 248);
+            return;
+        }
+
+        const maxW = 880;
+        const gc = config.gameCrop;
+
+        if (calibStep === 'crop') {
+            const sc = Math.min(1, maxW / dim.w);
+            const cw = Math.round(dim.w * sc), ch = Math.round(dim.h * sc);
+            if (cv.width !== cw || cv.height !== ch) { cv.width = cw; cv.height = ch; }
+            ctx.drawImage(dim.el, 0, 0, cw, ch);
+            const gx = gc[0] * cw, gy = gc[1] * ch, gw = gc[2] * cw, gh = gc[3] * ch;
+            ctx.fillStyle = 'rgba(0,0,0,0.58)';
+            ctx.fillRect(0, 0, cw, gy);
+            ctx.fillRect(0, gy + gh, cw, ch - (gy + gh));
+            ctx.fillRect(0, gy, gx, gh);
+            ctx.fillRect(gx + gw, gy, cw - (gx + gw), gh);
+            ctx.strokeStyle = '#38bdf8';
+            ctx.lineWidth = 2;
+            ctx.strokeRect(gx, gy, gw, gh);
+            ctx.fillStyle = '#38bdf8';
+            const hs = 8;
+            ctx.fillRect(gx - 2, gy - 2, hs, hs);
+            ctx.fillRect(gx + gw - hs + 2, gy - 2, hs, hs);
+            ctx.fillRect(gx - 2, gy + gh - hs + 2, hs, hs);
+            ctx.fillRect(gx + gw - hs + 2, gy + gh - hs + 2, hs, hs);
+            ctx.font = 'bold 12px monospace';
+            ctx.textAlign = 'left';
+            ctx.fillText(`CROP [${activeModelType.toUpperCase()}]`, gx + 6, Math.max(14, gy - 6));
+        } else {
+            const sx = Math.round(gc[0] * dim.w), sy = Math.round(gc[1] * dim.h);
+            const sw = Math.max(64, Math.round(gc[2] * dim.w)), sh = Math.max(48, Math.round(gc[3] * dim.h));
+            const sc = Math.min(1, 960 / sw);
+            const zw = Math.round(sw * sc), zh = Math.round(sh * sc);
+            if (cv.width !== zw || cv.height !== zh) { cv.width = zw; cv.height = zh; }
+            ctx.drawImage(dim.el, sx, sy, sw, sh, 0, 0, zw, zh);
+
+            // Check PLACE YOUR BETS / LAST BETS phase on the native full-resolution bets crop first
+            let bettingInfo = null;
+            if (activeModelType === 'infinite' && config.pauseHoleOnBets !== false && config.zones.bets) {
+                const bz = config.zones.bets;
+                const bsx = Math.max(0, Math.round(sx + bz[0] * sw));
+                const bsy = Math.max(0, Math.round(sy + bz[1] * sh));
+                const bsw = Math.max(24, Math.round(bz[2] * sw));
+                const bsh = Math.max(12, Math.round(bz[3] * sh));
+                let bdw = bsw, bdh = bsh;
+                if (Math.max(bsw, bsh) > 360) {
+                    const bsc = 360 / Math.max(bsw, bsh);
+                    bdw = Math.max(24, Math.round(bsw * bsc));
+                    bdh = Math.max(12, Math.round(bsh * bsc));
+                }
+                workCanvas.width = bdw; workCanvas.height = bdh;
+                workCtx.drawImage(dim.el, bsx, bsy, bsw, bsh, 0, 0, bdw, bdh);
+                const bRgba = workCtx.getImageData(0, 0, bdw, bdh).data;
+                const rawBet = Object.assign(
+                    M.detectInfiniteBettingPhase(bRgba, bdw, bdh, config),
+                    { dh: bdh }
+                );
+                const nowT = performance.now();
+                if (rawBet.active) {
+                    tab1BetsHoldUntilMs = nowT + 1400;
+                    tab1LastBetsInfo = rawBet;
+                    bettingInfo = rawBet;
+                } else if (tab1LastBetsInfo && nowT < tab1BetsHoldUntilMs) {
+                    bettingInfo = Object.assign({}, tab1LastBetsInfo, { active: true, holding: true });
+                } else {
+                    bettingInfo = rawBet;
+                }
+            } else {
+                tab1BetsHoldUntilMs = 0;
+                tab1LastBetsInfo = null;
+            }
+            const holePausedByBets = !!(bettingInfo && bettingInfo.active);
+
+            // Extract zones directly from the native full-resolution media source (matching live
+            // Dashboard scanner.js AND Tab 2 frozenGameCanvas 1:1 pixel-for-pixel!).
+            const dets = runDetectionsOnGameCanvas(cv, {
+                el: dim.el, sx, sy, sw, sh, outW: zw, outH: zh
+            }, { skipHole: holePausedByBets });
+
+            applyDebugShader(ctx, zw, zh);
+
+            const cols = { dealer: '#38bdf8', player: '#00e676', hole: '#ffa502', bets: '#a855f7', dealerFelt: '#38bdf8', playerArc: '#00e676' };
+            for (const zk of Object.keys(config.zones)) {
+                if (zk === 'hole' && config.monitorHole === false) continue;
+                if (zk === 'bets' && config.pauseHoleOnBets === false) continue;
+                const z = config.zones[zk];
+                const rx = z[0] * zw, ry = z[1] * zh, rw = z[2] * zw, rh = z[3] * zh;
+                const isBetsActive = (zk === 'bets' && holePausedByBets);
+                const isHolePaused = (zk === 'hole' && holePausedByBets);
+                const col = isBetsActive ? '#00e676' : (cols[zk] || '#38bdf8');
+                ctx.strokeStyle = col;
+                ctx.lineWidth = isBetsActive ? 2.5 : 2;
+                if (isHolePaused) ctx.setLineDash([5, 4]);
+                ctx.strokeRect(rx, ry, rw, rh);
+                ctx.setLineDash([]);
+                ctx.fillStyle = col;
+                ctx.fillRect(rx + rw - 8, ry + rh - 8, 8, 8);
+                if (isBetsActive && bettingInfo.barRowY >= 0 && bettingInfo.dh > 0) {
+                    const by = ry + (bettingInfo.barRowY / bettingInfo.dh) * rh;
+                    const bh = Math.max(2, (bettingInfo.barH / bettingInfo.dh) * rh);
+                    ctx.fillStyle = 'rgba(0, 230, 118, 0.28)';
+                    ctx.fillRect(rx + 2, by, Math.max(4, rw - 4), bh);
+                }
+                ctx.font = 'bold 11px monospace';
+                ctx.textAlign = 'left';
+                let zLabel = zk.toUpperCase();
+                if (zk === 'bets') {
+                    zLabel = isBetsActive
+                        ? (bettingInfo.holding
+                            ? 'BETS [GRACE HOLD — HOLE PAUSED]'
+                            : `BETS [ACTIVE · ${bettingInfo.barColor.toUpperCase()} ${Math.round(bettingInfo.barFrac * 100)}% — HOLE PAUSED]`)
+                        : 'BETS [idle — place over PLACE YOUR BETS bar]';
+                } else if (isHolePaused) {
+                    zLabel = 'HOLE [PAUSED: BETTING]';
+                }
+                ctx.fillText(zLabel, rx + 4, Math.max(12, ry - 4));
+            }
+
+            // Pass 1: draw all bounding boxes first
+            for (const d of dets) {
+                const b = d.gameBox;
+                const isRed = d.color === 'R';
+                ctx.strokeStyle = isRed ? '#ff4757' : '#e8ecf2';
+                ctx.lineWidth = 1.8;
+                ctx.strokeRect(b.x, b.y, b.w, b.h);
+            }
+            // Pass 2: draw all non-overlapping prediction tags on top (including Rank/Suit approval %)
+            const placedTags = [];
+            for (const d of dets) {
+                const b = d.gameBox;
+                const isRed = d.color === 'R';
+                const rPct = Math.round((d.rankConf || 0) * 100);
+                const sPct = Math.round((d.pipConf || d.suitConf || 0) * 100);
+                const lbl = `${d.rank || '?'}${GLYPHS[d.suit] || d.suit} ${rPct}/${sPct}%`;
+                const bg = isRed ? 'rgba(255,71,87,0.92)' : 'rgba(25,29,36,0.92)';
+                drawNonOverlappingTag(ctx, b, lbl, bg, '#fff', placedTags, zw, zh);
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Tab 2: Freeze-Frame, Burst Clips & Fast Labeling
+    // -----------------------------------------------------------------------
+    function renderLiveFeedInLabelCanvas() {
+        const cv = $('trLabelCanvas');
+        const ctx = cv.getContext('2d');
+        const dim = getSourceDimensions();
+        if (!hasMediaSource() || !dim) {
+            cv.width = 880; cv.height = 495;
+            ctx.fillStyle = '#0a0d12';
+            ctx.fillRect(0, 0, cv.width, cv.height);
+            ctx.fillStyle = '#98a2b3';
+            ctx.font = '14px sans-serif';
+            ctx.textAlign = 'center';
+            ctx.fillText('Start Live Capture in Tab 1, then press Space or "Freeze Frame" here.', 440, 248);
+            return;
+        }
+        const gc = config.gameCrop;
+        const sx = gc[0] * dim.w, sy = gc[1] * dim.h;
+        const sw = Math.max(64, gc[2] * dim.w), sh = Math.max(48, gc[3] * dim.h);
+        const sc = Math.min(1, 880 / sw);
+        const zw = Math.round(sw * sc), zh = Math.round(sh * sc);
+        if (cv.width !== zw || cv.height !== zh) { cv.width = zw; cv.height = zh; }
+        ctx.drawImage(dim.el, sx, sy, sw, sh, 0, 0, zw, zh);
+    }
+
+    function freezeCurrentFrame() {
+        const dim = getSourceDimensions();
+        if (!hasMediaSource() || !dim) return false;
+        const gc = config.gameCrop;
+        const sx = Math.round(gc[0] * dim.w), sy = Math.round(gc[1] * dim.h);
+        const sw = Math.max(64, Math.round(gc[2] * dim.w));
+        const sh = Math.max(48, Math.round(gc[3] * dim.h));
+        // Store 100% native 1:1 cropped frame so Tab 2 matches Tab 1 & Dashboard pixel-for-pixel!
+        frozenGameCanvas.width = sw;
+        frozenGameCanvas.height = sh;
+        frozenGameCtx.drawImage(dim.el, sx, sy, sw, sh, 0, 0, sw, sh);
+
+        isFrozen = true;
+        $('btnFreezeToggle').textContent = 'Resume Live Stream (Space)';
+        detectCandidatesOnFrozenFrame();
+        return true;
+    }
+
+    function unfreezeFrame() {
+        isFrozen = false;
+        candidates = [];
+        selectedCandIdx = -1;
+        $('btnFreezeToggle').textContent = 'Freeze Frame (Space)';
+        renderCandidateStrip();
+        renderInspector();
+    }
+
+    function toggleFreeze() {
+        if (isFrozen) unfreezeFrame();
+        else freezeCurrentFrame();
+    }
+
+    function extractFeaturesFromFrozenBox(box, zoneTag, customAnchors, customFlip) {
+        const fw = frozenGameCanvas.width, fh = frozenGameCanvas.height;
+        const imgData = frozenGameCtx.getImageData(0, 0, fw, fh);
+        let deskew = 0;
+        if (activeModelType === 'classic' && zoneTag !== 'dealerFelt' && zoneTag !== 'dealer') {
+            const z = config.zones.playerArc || [0.235, 0.635, 0.535, 0.230];
+            const relArcX = Math.max(0, Math.min(1, ((box.x + box.w * 0.5) / fw - z[0]) / Math.max(0.05, z[2])));
+            const seatNum = Math.max(1, Math.min(7, 7 - Math.floor(relArcX * 7)));
+            const seatObj = Array.isArray(config.seats) ? config.seats.find(s => s.seat === seatNum) : null;
+            if (seatObj) deskew = (seatObj.angleDeg * Math.PI) / 180;
+        }
+        const zKey = activeModelType === 'classic'
+            ? ((zoneTag === 'dealer' || zoneTag === 'dealerFelt') ? 'dealerFelt' : 'seat')
+            : (zoneTag === 'dealer' ? 'dealer' : (zoneTag === 'hole' ? 'hole' : 'player'));
+
+        const opts = {
+            config,
+            modelType: activeModelType,
+            zoneKey: zKey,
+            deskewAngle: deskew,
+            customAnchors: customAnchors || null,
+            forceExtract: true
+        };
+        if (customFlip && typeof customFlip.rank === 'boolean') opts.rankFlip180 = customFlip.rank;
+        if (customFlip && typeof customFlip.suit === 'boolean') opts.suitFlip180 = customFlip.suit;
+
+        const feats = M.extractCardFeatures(imgData.data, fw, fh, box, opts);
+        const pred = feats ? M.classifyCardFeatures(feats, trainedModelHydrated, config, { ignoreValidator: true, rawRank: true }) : null;
+        return { feats, pred, zKey };
+    }
+
+    function detectCandidatesOnFrozenFrame() {
+        if (!frozenGameCanvas.width || !frozenGameCanvas.height) return;
+        const dets = runDetectionsOnGameCanvas(frozenGameCanvas);
+        const existingByFeat = new Map();
+        for (const sm of (dataset.samples || [])) {
+            const k = sampleFeatureFingerprint(sm.zone, sm.validFeat);
+            if (k && !existingByFeat.has(k)) existingByFeat.set(k, sm);
+        }
+        candidates = dets.map((d) => {
+            const fKey = d.feats && d.feats.validFeat ? sampleFeatureFingerprint(d.zone, d.feats.validFeat) : '';
+            const prev = fKey ? existingByFeat.get(fKey) : null;
+            const guessRank = d.rank || d.rawRankGuess || '';
+            return {
+                box: d.gameBox,
+                zone: d.zone,
+                feats: d.feats,
+                predRank: guessRank,
+                predRankConf: d.rankConf || 0,
+                predSuit: M.SUITS.includes(d.suit) ? d.suit : (d.rawSuitGuess || ''),
+                predSuitConf: d.pipConf || d.suitConf || 0,
+                cardProb: d.cardProb ?? 0.9,
+                labelRank: prev ? (prev.rank || '') : guessRank,
+                labelSuit: prev ? (prev.suit || '') : (M.SUITS.includes(d.suit) ? d.suit : (d.rawSuitGuess || '')),
+                isNegative: prev ? !!prev.isNegative : false,
+                saved: !!prev
+            };
+        });
+        selectedCandIdx = candidates.findIndex(c => !c.saved);
+        renderFrozenLabelCanvas();
+        renderCandidateStrip();
+        renderInspector();
+    }
+
+    function rescoreFrozenCandidates() {
+        if (!isFrozen || candidates.length === 0) return;
+        for (const c of candidates) {
+            if (!c.feats) continue;
+            const pred = M.classifyCardFeatures(c.feats, trainedModelHydrated, config, { ignoreValidator: true, rawRank: true });
+            if (!pred) continue;
+            c.predRank = pred.rank || pred.rawRankGuess || '';
+            c.predRankConf = pred.rankConf || 0;
+            c.predSuit = M.SUITS.includes(pred.suit) ? pred.suit : (pred.rawSuitGuess || '');
+            c.predSuitConf = pred.pipConf || pred.suitConf || 0;
+            c.cardProb = pred.cardProb ?? c.cardProb;
+            if (!c.saved && !c.isNegative) {
+                c.labelRank = c.predRank;
+                c.labelSuit = c.predSuit;
+            }
+        }
+        renderFrozenLabelCanvas();
+        renderCandidateStrip();
+        renderInspector();
+    }
+
+    function renderFrozenLabelCanvas() {
+        const cv = $('trLabelCanvas');
+        const ctx = cv.getContext('2d');
+        if (!frozenGameCanvas.width) return;
+        const fw = frozenGameCanvas.width, fh = frozenGameCanvas.height;
+        const dispW = Math.min(960, fw);
+        const dispH = Math.round(fh * (dispW / fw));
+        const scX = dispW / fw, scY = dispH / fh;
+        if (cv.width !== dispW || cv.height !== dispH) {
+            cv.width = dispW;
+            cv.height = dispH;
+        }
+        ctx.drawImage(frozenGameCanvas, 0, 0, dispW, dispH);
+
+        // Draw zone outlines faintly
+        for (const zk of Object.keys(config.zones)) {
+            if (zk === 'hole' && config.monitorHole === false) continue;
+            if (zk === 'bets') continue;
+            const z = config.zones[zk];
+            ctx.strokeStyle = 'rgba(56, 189, 248, 0.35)';
+            ctx.setLineDash([5, 4]);
+            ctx.lineWidth = 1.2;
+            ctx.strokeRect(z[0] * dispW, z[1] * dispH, z[2] * dispW, z[3] * dispH);
+            ctx.setLineDash([]);
+        }
+
+        // Draw candidate boxes first, then non-overlapping tags (scaled cleanly to dispW x dispH)
+        candidates.forEach((c, idx) => {
+            const b = c.box;
+            const isSel = idx === selectedCandIdx && !c.saved;
+            ctx.strokeStyle = c.saved ? 'rgba(0, 230, 118, 0.5)' : (c.isNegative ? '#ff4757' : (isSel ? '#38bdf8' : '#ffd166'));
+            ctx.lineWidth = isSel ? 2.6 : 1.5;
+            ctx.strokeRect(b.x * scX, b.y * scY, b.w * scX, b.h * scY);
+        });
+        const placedCandTags = [];
+        candidates.forEach((c, idx) => {
+            const b = { x: c.box.x * scX, y: c.box.y * scY, w: c.box.w * scX, h: c.box.h * scY };
+            const isSel = idx === selectedCandIdx && !c.saved;
+            const rPct = Math.round((c.predRankConf || 0) * 100);
+            const sPct = Math.round((c.predSuitConf || 0) * 100);
+            const txt = c.isNegative
+                ? (c.saved ? 'NOT CARD ✓' : 'NOT CARD')
+                : (c.saved
+                    ? `${c.labelRank || '?'}${GLYPHS[c.labelSuit] || '?'} ✓`
+                    : `${c.labelRank || '?'}${GLYPHS[c.labelSuit] || '?'} ${rPct}/${sPct}%`);
+            const bg = c.saved ? 'rgba(0, 120, 62, 0.86)' : (isSel ? 'rgba(56,189,248,0.96)' : 'rgba(20,24,33,0.92)');
+            const fg = isSel ? '#081018' : '#fff';
+            drawNonOverlappingTag(ctx, b, txt, bg, fg, placedCandTags, dispW, dispH);
+        });
+
+        if (labelDrag) {
+            ctx.strokeStyle = '#38bdf8';
+            ctx.lineWidth = 2;
+            ctx.strokeRect(labelDrag.x * scX, labelDrag.y * scY, labelDrag.w * scX, labelDrag.h * scY);
+        }
+    }
+
+    function renderCandidateStrip() {
+        const el = $('candidateStrip');
+        if (candidates.length === 0) {
+            el.innerHTML = `<span class="scanner-empty-hint">${isFrozen ? 'No auto-detected boxes — drag on the frozen image above to draw a card box!' : 'Freeze a frame to inspect & label candidates.'}</span>`;
+            return;
+        }
+        el.innerHTML = candidates.map((c, idx) => {
+            const lbl = c.isNegative ? 'NOT CARD' : `${c.labelRank || '?'}${GLYPHS[c.labelSuit] || '?'}`;
+            const style = c.saved ? ' style="opacity:0.55;cursor:default;" title="Already saved to dataset"' : '';
+            return `<span class="cand-chip ${idx === selectedCandIdx && !c.saved ? 'active' : ''} ${c.saved ? 'saved' : ''}" data-cidx="${idx}"${style}>
+                #${idx + 1} [${c.zone}] <b>${lbl}${c.saved ? ' ✓' : ''}</b>
+            </span>`;
+        }).join('');
+        el.querySelectorAll('.cand-chip').forEach(ch => {
+            ch.addEventListener('click', () => {
+                const idx = parseInt(ch.dataset.cidx, 10);
+                if (!candidates[idx] || candidates[idx].saved) return;
+                selectedCandIdx = idx;
+                renderFrozenLabelCanvas();
+                renderCandidateStrip();
+                renderInspector();
+            });
+        });
+    }
+
+    function drawFloatGridToCanvas(grid, gw, gh, canvasId, tintColor) {
+        const cv = $(canvasId);
+        const ctx = cv.getContext('2d');
+        ctx.fillStyle = '#0c0f15';
+        ctx.fillRect(0, 0, cv.width, cv.height);
+        if (!grid || grid.length !== gw * gh) return;
+        const tmp = document.createElement('canvas');
+        tmp.width = gw; tmp.height = gh;
+        const tctx = tmp.getContext('2d');
+        const img = tctx.createImageData(gw, gh);
+        const isRed = tintColor === 'R';
+        for (let i = 0; i < gw * gh; i++) {
+            const v = Math.max(0, Math.min(1, grid[i]));
+            const o = i * 4;
+            if (isRed) {
+                img.data[o] = Math.round(20 + 235 * v);
+                img.data[o + 1] = Math.round(24 + 55 * v);
+                img.data[o + 2] = Math.round(33 + 65 * v);
+            } else {
+                img.data[o] = Math.round(20 + 225 * v);
+                img.data[o + 1] = Math.round(24 + 225 * v);
+                img.data[o + 2] = Math.round(33 + 220 * v);
+            }
+            img.data[o + 3] = 255;
+        }
+        tctx.putImageData(img, 0, 0);
+        ctx.imageSmoothingEnabled = false;
+        ctx.drawImage(tmp, 0, 0, cv.width, cv.height);
+    }
+
+    let inspDrawMode = 'rank'; // 'rank' | 'suit'
+    let inspDrag = null;
+
+    function clampSubBox(arr) {
+        if (!Array.isArray(arr) || arr.length !== 4) return null;
+        let x = Math.max(0, Math.min(0.92, Number(arr[0]) || 0));
+        let y = Math.max(0, Math.min(0.92, Number(arr[1]) || 0));
+        let w = Math.max(0.08, Math.min(1 - x, Number(arr[2]) || 0.3));
+        let h = Math.max(0.08, Math.min(1 - y, Number(arr[3]) || 0.3));
+        return [
+            Math.round(x * 100) / 100,
+            Math.round(y * 100) / 100,
+            Math.round(w * 100) / 100,
+            Math.round(h * 100) / 100
+        ];
+    }
+
+    function syncSubBoxSliders(cand) {
+        const setPair = (prefix, boxObj, isCustom) => {
+            const xEl = $(`sldAnc${prefix}X`), yEl = $(`sldAnc${prefix}Y`);
+            const wEl = $(`sldAnc${prefix}W`), hEl = $(`sldAnc${prefix}H`);
+            const xLbl = $(`valAnc${prefix}X`), yLbl = $(`valAnc${prefix}Y`);
+            const wLbl = $(`valAnc${prefix}W`), hLbl = $(`valAnc${prefix}H`);
+            if (!xEl || !yEl || !wEl || !hEl) return;
+            if (!boxObj) {
+                if (xLbl) xLbl.textContent = 'auto';
+                if (yLbl) yLbl.textContent = 'auto';
+                if (wLbl) wLbl.textContent = 'auto';
+                if (hLbl) hLbl.textContent = 'auto';
+                return;
+            }
+            const x = Array.isArray(boxObj) ? boxObj[0] : boxObj.x;
+            const y = Array.isArray(boxObj) ? boxObj[1] : boxObj.y;
+            const w = Array.isArray(boxObj) ? boxObj[2] : boxObj.w;
+            const h = Array.isArray(boxObj) ? boxObj[3] : boxObj.h;
+            xEl.value = String(Math.round(x * 100) / 100);
+            yEl.value = String(Math.round(y * 100) / 100);
+            wEl.value = String(Math.round(w * 100) / 100);
+            hEl.value = String(Math.round(h * 100) / 100);
+            const suf = isCustom ? '' : ' (auto)';
+            if (xLbl) xLbl.textContent = `${Math.round(x * 100)}%${suf}`;
+            if (yLbl) yLbl.textContent = `${Math.round(y * 100)}%${suf}`;
+            if (wLbl) wLbl.textContent = `${Math.round(w * 100)}%${suf}`;
+            if (hLbl) hLbl.textContent = `${Math.round(h * 100)}%${suf}`;
+        };
+        if (!cand || cand.saved) {
+            setPair('Rank', null, false);
+            setPair('Suit', null, false);
+            return;
+        }
+        const f = cand.feats;
+        const ca = cand.customAnchors || null;
+        setPair('Rank', (ca && ca.rank) || (f && f.rankBox) || null, !!(ca && ca.rank));
+        setPair('Suit', (ca && ca.suit) || (f && f.suitBox) || null, !!(ca && ca.suit));
+    }
+
+    function readSubBoxesFromSliders() {
+        const read = (prefix) => clampSubBox([
+            parseFloat($(`sldAnc${prefix}X`).value),
+            parseFloat($(`sldAnc${prefix}Y`).value),
+            parseFloat($(`sldAnc${prefix}W`).value),
+            parseFloat($(`sldAnc${prefix}H`).value)
+        ]);
+        return {
+            rank: read('Rank'),
+            suit: read('Suit')
+        };
+    }
+
+    function applyCustomSubBoxesToSelectedCandidate(customAnchors, skipSliderSync, customFlip) {
+        if (!isFrozen || selectedCandIdx < 0 || !candidates[selectedCandIdx] || candidates[selectedCandIdx].saved) return;
+        const cand = candidates[selectedCandIdx];
+        if (customAnchors !== undefined) cand.customAnchors = customAnchors || null;
+        if (customFlip !== undefined) cand.customFlip = customFlip || null;
+        const { feats, pred } = extractFeaturesFromFrozenBox(cand.box, cand.zone, cand.customAnchors, cand.customFlip);
+        if (feats) {
+            cand.feats = feats;
+            if (pred) {
+                cand.predRank = pred.rank || '';
+                cand.predRankConf = pred.rankConf || 0;
+                cand.predSuit = M.SUITS.includes(pred.suit) ? pred.suit : (pred.rawSuitGuess || '');
+                cand.predSuitConf = pred.pipConf || pred.suitConf || 0;
+                cand.cardProb = pred.cardProb ?? cand.cardProb;
+            }
+        }
+        renderInspector(!!skipSliderSync);
+    }
+
+    function renderInspector(skipSliderSync) {
+        const cCard = $('cvInspCard').getContext('2d');
+        cCard.fillStyle = '#0c0f15';
+        cCard.fillRect(0, 0, 112, 140);
+
+        const saveBtn = $('btnSaveSample');
+        const cand = (selectedCandIdx >= 0 && selectedCandIdx < candidates.length) ? candidates[selectedCandIdx] : null;
+        if (!cand || cand.saved) {
+            drawFloatGridToCanvas(null, 20, 24, 'cvInspRank', 'B');
+            drawFloatGridToCanvas(null, 16, 16, 'cvInspSuit', 'B');
+            const allSaved = isFrozen && candidates.length > 0 && candidates.every(c => c.saved);
+            $('lblCurrentPred').textContent = allSaved
+                ? 'All boxes on this frame saved ✓ (Press Space for next frame)'
+                : (cand && cand.saved ? 'Already saved ✓' : '—');
+            document.querySelectorAll('#lblRankGrid .lbl-btn').forEach(b => b.classList.remove('active'));
+            document.querySelectorAll('#lblSuitGrid .lbl-btn').forEach(b => b.classList.remove('active'));
+            $('btnToggleNegative').classList.remove('active');
+            if ($('btnFlipRank180')) $('btnFlipRank180').classList.remove('active');
+            if ($('btnFlipSuit180')) $('btnFlipSuit180').classList.remove('active');
+            if (!skipSliderSync) syncSubBoxSliders(null);
+            if (saveBtn) {
+                saveBtn.disabled = true;
+                saveBtn.textContent = allSaved
+                    ? 'Frame Complete ✓ — Press Space for Next Frame'
+                    : (cand && cand.saved ? 'Already Saved ✓' : 'Select a Box to Save (Enter)');
+            }
+            return;
+        }
+
+        if (saveBtn) {
+            saveBtn.disabled = isSavingSample;
+            saveBtn.textContent = isSavingSample ? 'Saving…' : 'Save Sample to Disk (Enter)';
+        }
+
+        const b = cand.box;
+        cCard.imageSmoothingEnabled = false;
+        cCard.drawImage(frozenGameCanvas, b.x, b.y, b.w, b.h, 4, 4, 104, 132);
+        const f = cand.feats;
+        if (f && f.rankBox) {
+            cCard.strokeStyle = '#38bdf8';
+            cCard.lineWidth = 1.6;
+            cCard.strokeRect(4 + f.rankBox.x * 104, 4 + f.rankBox.y * 132, f.rankBox.w * 104, f.rankBox.h * 132);
+        }
+        if (f && f.suitBox) {
+            cCard.strokeStyle = '#ffa502';
+            cCard.lineWidth = 1.6;
+            cCard.strokeRect(4 + f.suitBox.x * 104, 4 + f.suitBox.y * 132, f.suitBox.w * 104, f.suitBox.h * 132);
+        }
+        if (inspDrag && inspDrag.w > 0.02 && inspDrag.h > 0.02) {
+            cCard.strokeStyle = inspDrag.target === 'suit' ? '#ffa502' : '#38bdf8';
+            cCard.lineWidth = 2;
+            cCard.setLineDash([3, 2]);
+            cCard.strokeRect(4 + inspDrag.x * 104, 4 + inspDrag.y * 132, inspDrag.w * 104, inspDrag.h * 132);
+            cCard.setLineDash([]);
+        }
+
+        const col = (cand.labelSuit === 'H' || cand.labelSuit === 'D') ? 'R' : (f ? f.color : 'B');
+        drawFloatGridToCanvas(f ? f.rank20x24 : null, M.RANK_W, M.RANK_H, 'cvInspRank', col);
+        drawFloatGridToCanvas(f ? f.suit16x16 : null, M.SUIT_N, M.SUIT_N, 'cvInspSuit', col);
+
+        const rPct = Math.round((cand.predRankConf || 0) * 100);
+        const sPct = Math.round((cand.predSuitConf || 0) * 100);
+        $('lblCurrentPred').textContent = `${cand.predRank || '?'} (${rPct}%) · ${GLYPHS[cand.predSuit] || '?'} (${sPct}%) · Card ${Math.round((cand.cardProb ?? 0.9) * 100)}%`;
+
+        document.querySelectorAll('#lblRankGrid .lbl-btn').forEach(btn => {
+            btn.classList.toggle('active', !cand.isNegative && btn.dataset.rank === cand.labelRank);
+        });
+        document.querySelectorAll('#lblSuitGrid .lbl-btn').forEach(btn => {
+            btn.classList.toggle('active', !cand.isNegative && btn.dataset.suit === cand.labelSuit);
+        });
+        $('btnToggleNegative').classList.toggle('active', !!cand.isNegative);
+        if ($('btnFlipRank180')) $('btnFlipRank180').classList.toggle('active', !!(f && f.rankInverted));
+        if ($('btnFlipSuit180')) $('btnFlipSuit180').classList.toggle('active', !!(f && f.suitInverted));
+        if (!skipSliderSync) syncSubBoxSliders(cand);
+    }
+
+    let isSavingSample = false;
+
+    function sampleFeatureFingerprint(zone, validFeat) {
+        if (!validFeat || validFeat.length === 0) return '';
+        const head = Array.isArray(validFeat)
+            ? validFeat.slice(0, 32)
+            : Array.from(validFeat.slice(0, 32), v => Math.round(v * 10000) / 10000);
+        return JSON.stringify([zone || '', head]);
+    }
+
+    function sampleFingerprint(isNeg, rank, suit, zone, validFeat) {
+        const head = Array.isArray(validFeat)
+            ? validFeat.slice(0, 32)
+            : (validFeat ? Array.from(validFeat.slice(0, 32), v => Math.round(v * 10000) / 10000) : []);
+        return JSON.stringify([!!isNeg, rank || '', suit || '', zone || '', head]);
+    }
+
+    function advanceToNextUnsavedCandidate(fromIdx) {
+        let next = candidates.findIndex((c, idx) => idx > fromIdx && !c.saved);
+        if (next < 0) next = candidates.findIndex(c => !c.saved);
+        selectedCandIdx = next; // -1 when all boxes on this frozen frame are saved!
+    }
+
+    async function saveSelectedCandidateToDisk() {
+        if (isSavingSample) return false;
+        const cand = (selectedCandIdx >= 0 && selectedCandIdx < candidates.length) ? candidates[selectedCandIdx] : null;
+        if (!cand || !cand.feats || cand.saved) return false;
+        if (!cand.isNegative && !RANKS.includes(cand.labelRank) && !SUITS.includes(cand.labelSuit)) {
+            alert('Select at least a Rank or Suit (or click "NOT A CARD" for false positives) before saving.');
+            return false;
+        }
+
+        const round4 = (arr) => Array.from(arr, v => Math.round(v * 10000) / 10000);
+        const f = cand.feats;
+        const vRounded = f.validFeat ? round4(f.validFeat) : null;
+        const fp = sampleFingerprint(cand.isNegative, cand.isNegative ? '' : cand.labelRank, cand.isNegative ? '' : cand.labelSuit, cand.zone || 'player', vRounded);
+        const alreadyInDataset = (dataset.samples || []).some(sm =>
+            sampleFingerprint(sm.isNegative, sm.rank, sm.suit, sm.zone, sm.validFeat) === fp
+        );
+
+        // Lock synchronously so rapid Enter presses or double-clicks can never duplicate this card
+        isSavingSample = true;
+        cand.saved = true;
+        const curIdx = selectedCandIdx;
+        advanceToNextUnsavedCandidate(curIdx);
+        renderFrozenLabelCanvas();
+        renderCandidateStrip();
+        renderInspector();
+
+        try {
+            if (!alreadyInDataset) {
+                const id = `smp_${Date.now()}_${Math.floor(Math.random() * 10000)}`;
+                const patchFile = `${id}.png`;
+
+                const b = cand.box;
+                patchCanvas.width = Math.max(16, Math.min(96, Math.round(b.w)));
+                patchCanvas.height = Math.max(20, Math.min(128, Math.round(b.h)));
+                patchCtx.drawImage(frozenGameCanvas, b.x, b.y, b.w, b.h, 0, 0, patchCanvas.width, patchCanvas.height);
+                const pngDataUrl = patchCanvas.toDataURL('image/png');
+                await uploadPatchPng(patchFile, pngDataUrl);
+
+                const roundBox = (bx) => bx ? {
+                    x: Math.round(bx.x * 1000) / 1000,
+                    y: Math.round(bx.y * 1000) / 1000,
+                    w: Math.round(bx.w * 1000) / 1000,
+                    h: Math.round(bx.h * 1000) / 1000
+                } : null;
+                dataset.samples.push({
+                    id,
+                    createdAt: new Date().toISOString(),
+                    isNegative: !!cand.isNegative,
+                    rank: cand.isNegative ? '' : (cand.labelRank || ''),
+                    suit: cand.isNegative ? '' : (cand.labelSuit || ''),
+                    zone: cand.zone || 'player',
+                    patchFile,
+                    rankBox: roundBox(f.rankBox),
+                    suitBox: roundBox(f.suitBox),
+                    rankInverted: !!f.rankInverted,
+                    suitInverted: !!f.suitInverted,
+                    customAnchors: cand.customAnchors ? JSON.parse(JSON.stringify(cand.customAnchors)) : null,
+                    customFlip: cand.customFlip ? Object.assign({}, cand.customFlip) : null,
+                    rank20x24: f.rank20x24 ? round4(f.rank20x24) : null,
+                    suit16x16: f.suit16x16 ? round4(f.suit16x16) : null,
+                    rankFeat: f.rankFeat ? round4(f.rankFeat) : null,
+                    suitFeat: f.suitFeat ? round4(f.suitFeat) : null,
+                    validFeat: vRounded
+                });
+
+                await saveDatasetToDisk();
+            } else {
+                setDiskBadge('Skipped Exact Duplicate ✓', true);
+            }
+            return true;
+        } catch (err) {
+            cand.saved = false;
+            selectedCandIdx = curIdx;
+            setDiskBadge(`Save failed: ${err && err.message ? err.message : 'network error'}`, false);
+            return false;
+        } finally {
+            isSavingSample = false;
+            renderFrozenLabelCanvas();
+            renderCandidateStrip();
+            renderInspector();
+        }
+    }
+
+    async function deduplicateDatasetSamples() {
+        const seen = new Set();
+        const keep = [];
+        const removedFiles = [];
+        for (const sm of (dataset.samples || [])) {
+            const fp = sampleFingerprint(sm.isNegative, sm.rank, sm.suit, sm.zone, sm.validFeat);
+            if (seen.has(fp)) {
+                if (sm.patchFile) removedFiles.push(sm.patchFile);
+                continue;
+            }
+            seen.add(fp);
+            keep.push(sm);
+        }
+        const removedCnt = (dataset.samples || []).length - keep.length;
+        if (removedCnt === 0) {
+            setDiskBadge('No Exact Duplicates Found ✓', true);
+            return;
+        }
+        dataset.samples = keep;
+        for (const pf of removedFiles) {
+            fetch(`/api/scanner/${activeModelType}/patches/${encodeURIComponent(pf)}`, { method: 'DELETE' }).catch(() => {});
+        }
+        await saveDatasetToDisk();
+        renderCoverageAndGallery();
+        setDiskBadge(`Removed ${removedCnt} Duplicate(s) ✓`, true);
+    }
+
+    async function acceptAllHighConfidence() {
+        let saved = 0;
+        for (let i = 0; i < candidates.length; i++) {
+            const c = candidates[i];
+            if (c.saved || c.isNegative) continue;
+            if (RANKS.includes(c.predRank) && SUITS.includes(c.predSuit) &&
+                c.predRankConf >= 0.85 && c.predSuitConf >= 0.85) {
+                selectedCandIdx = i;
+                c.labelRank = c.predRank;
+                c.labelSuit = c.predSuit;
+                await saveSelectedCandidateToDisk();
+                saved++;
+            }
+        }
+        if (saved === 0) {
+            alert('No unsaved boxes had ≥85% confidence in both Rank and Suit yet.');
+        }
+    }
+
+    // --- Burst Clip Recorder ---
+    function toggleBurstRecording() {
+        const btn = $('btnRecordBurst');
+        if (burstRecording) {
+            finishBurstRecording();
+            return;
+        }
+        const dim = getSourceDimensions();
+        if (!hasMediaSource() || !dim) {
+            alert('Select a Live Tab / Window or Video in Tab 1 first.');
+            return;
+        }
+        burstRecording = true;
+        burstFrames = [];
+        const tStart = performance.now();
+        btn.textContent = 'Stop Burst (0.0s)';
+
+        const capCv = document.createElement('canvas');
+        const capCtx = capCv.getContext('2d');
+
+        burstTimer = setInterval(() => {
+            const dNow = getSourceDimensions();
+            if (!dNow) return;
+            const elapsed = performance.now() - tStart;
+            if (elapsed >= 8000 || burstFrames.length >= 85) {
+                finishBurstRecording();
+                return;
+            }
+            const gc = config.gameCrop;
+            const sx = gc[0] * dNow.w, sy = gc[1] * dNow.h;
+            const sw = Math.max(64, gc[2] * dNow.w), sh = Math.max(48, gc[3] * dNow.h);
+            const sc = Math.min(1, 640 / sw);
+            capCv.width = Math.round(sw * sc);
+            capCv.height = Math.round(sh * sc);
+            capCtx.drawImage(dNow.el, sx, sy, sw, sh, 0, 0, capCv.width, capCv.height);
+            burstFrames.push({
+                dtMs: Math.round(elapsed),
+                width: capCv.width,
+                height: capCv.height,
+                dataUrl: capCv.toDataURL('image/jpeg', 0.85)
+            });
+            btn.textContent = `Stop Burst (${(elapsed / 1000).toFixed(1)}s · ${burstFrames.length}f)`;
+        }, 95);
+    }
+
+    function finishBurstRecording() {
+        if (burstTimer) { clearInterval(burstTimer); burstTimer = null; }
+        burstRecording = false;
+        $('btnRecordBurst').textContent = 'Record 8s Burst Clip';
+        if (burstFrames.length > 0) {
+            $('burstScrubber').style.display = 'flex';
+            $('rngBurstFrame').max = String(burstFrames.length - 1);
+            loadBurstFrameAtIndex(0);
+        }
+    }
+
+    function loadBurstFrameAtIndex(idx) {
+        if (idx < 0 || idx >= burstFrames.length) return;
+        currentBurstIdx = idx;
+        $('rngBurstFrame').value = String(idx);
+        $('lblBurstFrame').textContent = `Frame ${idx + 1} / ${burstFrames.length} (${(burstFrames[idx].dtMs / 1000).toFixed(2)}s)`;
+        const f = burstFrames[idx];
+        const img = new Image();
+        img.onload = () => {
+            frozenGameCanvas.width = f.width;
+            frozenGameCanvas.height = f.height;
+            frozenGameCtx.drawImage(img, 0, 0);
+            isFrozen = true;
+            $('btnFreezeToggle').textContent = 'Resume Live Stream (Space)';
+            detectCandidatesOnFrozenFrame();
+        };
+        img.src = f.dataUrl;
+    }
+
+    async function saveCurrentBurstToDisk() {
+        if (burstFrames.length === 0) return;
+        const name = prompt('Clip ID (alphanumeric/hyphens, e.g. inf_round_01):', `${activeModelType}_clip_${Date.now().toString().slice(-5)}`);
+        if (!name) return;
+        const cleanId = name.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 48);
+        if (!cleanId) return;
+        setDiskBadge('Saving clip…', false);
+        const payload = {
+            clipId: cleanId,
+            modelType: activeModelType,
+            createdAt: new Date().toISOString(),
+            groundTruth: $('inpClipGroundTruth').value.trim(),
+            frames: burstFrames
+        };
+        const r = await fetch(`/api/scanner/${activeModelType}/clips/${encodeURIComponent(cleanId)}`, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload)
+        });
+        if (r.ok) {
+            if (!savedClipIds.includes(cleanId)) savedClipIds.push(cleanId);
+            populateSavedClipsDropdown();
+            $('selSavedClip').value = cleanId;
+            setDiskBadge(`Clip "${cleanId}" Saved ✓`, true);
+        } else {
+            setDiskBadge('Clip Save Failed', false);
+        }
+    }
+
+    function populateSavedClipsDropdown() {
+        const sel = $('selSavedClip');
+        sel.innerHTML = `<option value="">-- Current Unsaved Burst (${burstFrames.length} frames) --</option>` +
+            savedClipIds.map(id => `<option value="${id}">${id}</option>`).join('');
+    }
+
+    // -----------------------------------------------------------------------
+    // Tab 3: Dataset Coverage Matrix & Sample Gallery
+    // -----------------------------------------------------------------------
+    function renderCoverageAndGallery() {
+        const samples = dataset.samples || [];
+        const counts = {};
+        for (const s of SUITS) {
+            counts[s] = {};
+            for (const r of RANKS) counts[s][r] = 0;
+        }
+        let negCount = 0;
+        const rankTot = Object.fromEntries(RANKS.map(r => [r, 0]));
+        const suitTot = Object.fromEntries(SUITS.map(s => [s, 0]));
+
+        for (const sm of samples) {
+            if (sm.isNegative) { negCount++; continue; }
+            if (RANKS.includes(sm.rank)) rankTot[sm.rank]++;
+            if (SUITS.includes(sm.suit)) suitTot[sm.suit]++;
+            if (SUITS.includes(sm.suit) && RANKS.includes(sm.rank)) {
+                counts[sm.suit][sm.rank]++;
+            }
+        }
+
+        let html = '<thead><tr><th>Suit \\ Rank</th>' + RANKS.map(r => `<th>${r}</th>`).join('') + '<th>Suit Total</th></tr></thead><tbody>';
+        for (const s of SUITS) {
+            html += `<tr><th>${GLYPHS[s]} ${s}</th>`;
+            for (const r of RANKS) {
+                const c = counts[s][r];
+                const cls = c === 0 ? 'cov-zero' : (c < 3 ? 'cov-low' : 'cov-good');
+                html += `<td class="${cls}">${c}</td>`;
+            }
+            html += `<th>${suitTot[s]}</th></tr>`;
+        }
+        html += `<tr><th>Rank Total</th>` + RANKS.map(r => `<th>${rankTot[r]}</th>`).join('') + `<th>${samples.length - negCount}</th></tr>`;
+        html += '</tbody>';
+        $('tblCoverage').innerHTML = html;
+
+        const missingRanks = RANKS.filter(r => rankTot[r] === 0);
+        const lowRanks = RANKS.filter(r => rankTot[r] > 0 && rankTot[r] < 3);
+        const gaps = [];
+        if (missingRanks.length) gaps.push(`Missing Ranks: ${missingRanks.join(', ')}`);
+        if (lowRanks.length) gaps.push(`Low (<3): ${lowRanks.join(', ')}`);
+        gaps.push(`Negatives: ${negCount}`);
+        $('lblDatasetGaps').textContent = gaps.join(' · ');
+
+        // Populate Rank filter dropdown once
+        const fltR = $('fltGalleryRank');
+        if (fltR.options.length <= 1) {
+            fltR.innerHTML = '<option value="">All Ranks</option>' + RANKS.map(r => `<option value="${r}">${r}</option>`).join('');
+        }
+
+        renderSampleGalleryOnly();
+    }
+
+    // --- Tab 3 Interactive Sample Inspector & Re-Crop Editor ---
+    let editingSampleId = null;
+    const editPatchCanvas = document.createElement('canvas');
+    const editPatchCtx = editPatchCanvas.getContext('2d', { willReadFrequently: true });
+    let editPatchLoaded = false;
+    let editDrawMode = 'rank'; // 'rank' | 'suit'
+    let editDrag = null;
+    let editCustomAnchors = null;
+    let editCustomFlip = null;
+    let editPreviewBoxes = null;
+    let editReextractedFeats = null;
+
+    function classifySavedSample(sm) {
+        if (!sm || !trainedModelHydrated || !sm.rankFeat || !sm.suitFeat || !sm.validFeat) return null;
+        const redRatio = (sm.validFeat && sm.validFeat.length > 259) ? sm.validFeat[259] : 0;
+        const col = redRatio >= 0.35 ? 'R' : 'B';
+        const pseudoFeats = {
+            color: col,
+            colorConf: (redRatio >= 0.65 || redRatio <= 0.15) ? 0.92 : 0.65,
+            suit16x16: sm.suit16x16 ? new Float32Array(sm.suit16x16) : new Float32Array(M.SUIT_PIXELS),
+            rankFeat: new Float32Array(sm.rankFeat),
+            suitFeat: new Float32Array(sm.suitFeat),
+            validFeat: new Float32Array(sm.validFeat)
+        };
+        return M.classifyCardFeatures(pseudoFeats, trainedModelHydrated, config, { ignoreValidator: true });
+    }
+
+    function closeSampleEditor() {
+        editingSampleId = null;
+        editPatchLoaded = false;
+        editDrag = null;
+        editCustomAnchors = null;
+        editCustomFlip = null;
+        editPreviewBoxes = null;
+        editReextractedFeats = null;
+        const p = $('sampleEditorPanel');
+        if (p) p.style.display = 'none';
+        document.querySelectorAll('#sampleGallery .sample-card.editing').forEach(el => el.classList.remove('editing'));
+    }
+
+    function renderSampleEditor() {
+        const panel = $('sampleEditorPanel');
+        if (!panel) return;
+        const sm = editingSampleId ? (dataset.samples || []).find(x => x.id === editingSampleId) : null;
+        if (!sm) {
+            closeSampleEditor();
+            return;
+        }
+        panel.style.display = 'block';
+        const lbl = sm.isNegative ? 'NOT CARD' : `${sm.rank || '?'}${GLYPHS[sm.suit] || '?'}`;
+        $('lblEditSampleMeta').textContent = `· [${sm.zone || '?'}] Current: ${lbl}`;
+
+        const cv = $('cvEditPatch');
+        const ctx = cv.getContext('2d');
+        ctx.fillStyle = '#0c0f15';
+        ctx.fillRect(0, 0, cv.width, cv.height);
+        if (editPatchLoaded && editPatchCanvas.width > 0) {
+            ctx.imageSmoothingEnabled = false;
+            ctx.drawImage(editPatchCanvas, 0, 0, editPatchCanvas.width, editPatchCanvas.height, 4, 4, 104, 132);
+        }
+
+        const activeFeats = editReextractedFeats;
+        const boxes = activeFeats ? { rankBox: activeFeats.rankBox, suitBox: activeFeats.suitBox } : editPreviewBoxes;
+        if (boxes && boxes.rankBox) {
+            ctx.strokeStyle = '#38bdf8';
+            ctx.lineWidth = 1.6;
+            ctx.strokeRect(4 + boxes.rankBox.x * 104, 4 + boxes.rankBox.y * 132, boxes.rankBox.w * 104, boxes.rankBox.h * 132);
+        }
+        if (boxes && boxes.suitBox) {
+            ctx.strokeStyle = '#ffa502';
+            ctx.lineWidth = 1.6;
+            ctx.strokeRect(4 + boxes.suitBox.x * 104, 4 + boxes.suitBox.y * 132, boxes.suitBox.w * 104, boxes.suitBox.h * 132);
+        }
+        if (editDrag && editDrag.w > 0.02 && editDrag.h > 0.02) {
+            ctx.strokeStyle = editDrag.target === 'suit' ? '#ffa502' : '#38bdf8';
+            ctx.lineWidth = 2;
+            ctx.setLineDash([3, 2]);
+            ctx.strokeRect(4 + editDrag.x * 104, 4 + editDrag.y * 132, editDrag.w * 104, editDrag.h * 132);
+            ctx.setLineDash([]);
+        }
+
+        const rGrid = activeFeats ? activeFeats.rank20x24 : (sm.rank20x24 ? new Float32Array(sm.rank20x24) : null);
+        const sGrid = activeFeats ? activeFeats.suit16x16 : (sm.suit16x16 ? new Float32Array(sm.suit16x16) : null);
+        const selSuit = $('selEditSuit').value;
+        const col = (selSuit === 'H' || selSuit === 'D') ? 'R' : (activeFeats ? activeFeats.color : ((sm.suit === 'H' || sm.suit === 'D') ? 'R' : 'B'));
+        drawFloatGridToCanvas(rGrid, M.RANK_W, M.RANK_H, 'cvEditRank', col);
+        drawFloatGridToCanvas(sGrid, M.SUIT_N, M.SUIT_N, 'cvEditSuit', col);
+
+        const pred = activeFeats
+            ? M.classifyCardFeatures(activeFeats, trainedModelHydrated, config, { ignoreValidator: true })
+            : classifySavedSample(sm);
+        if (pred) {
+            const pSuit = M.SUITS.includes(pred.suit) ? pred.suit : (pred.rawSuitGuess || '?');
+            $('lblEditSamplePred').textContent = `${pred.rank || '?'} (${Math.round((pred.rankConf || 0) * 100)}%) · ${GLYPHS[pSuit] || pSuit} (${Math.round((pred.pipConf || pred.suitConf || 0) * 100)}%)${activeFeats ? ' [re-extracted]' : ''}`;
+        } else {
+            $('lblEditSamplePred').textContent = activeFeats ? 'Re-extracted (train model to score)' : '—';
+        }
+
+        if ($('btnEditFlipRank180')) {
+            const rInv = activeFeats ? !!activeFeats.rankInverted : !!(editCustomFlip && editCustomFlip.rank);
+            $('btnEditFlipRank180').classList.toggle('active', rInv);
+        }
+        if ($('btnEditFlipSuit180')) {
+            const sInv = activeFeats ? !!activeFeats.suitInverted : !!(editCustomFlip && editCustomFlip.suit);
+            $('btnEditFlipSuit180').classList.toggle('active', sInv);
+        }
+
+        const isFixed = fixedSampleIds.has(sm.id);
+        const fixStatus = $('lblEditFixStatus');
+        const retrainBtn = $('btnEditGoRetrain');
+        if (fixStatus) {
+            if (isFixed && !editReextractedFeats) {
+                fixStatus.textContent = '✓ Fix saved to disk! Retrain the model in Tab 4 to update validation accuracy.';
+                fixStatus.style.display = 'block';
+            } else {
+                fixStatus.style.display = 'none';
+            }
+        }
+        if (retrainBtn) {
+            retrainBtn.style.display = (datasetDirtySinceTrain && trainedModelRaw && trainedModelRaw.trained) ? 'inline-block' : 'none';
+        }
+    }
+
+    function reextractEditingSample() {
+        if (!editPatchLoaded || editPatchCanvas.width < 6 || editPatchCanvas.height < 8) return;
+        const sm = editingSampleId ? (dataset.samples || []).find(x => x.id === editingSampleId) : null;
+        if (!sm) return;
+        const w = editPatchCanvas.width, h = editPatchCanvas.height;
+        const imgData = editPatchCtx.getImageData(0, 0, w, h);
+        const opts = {
+            config,
+            modelType: activeModelType,
+            zoneKey: sm.zone || 'player',
+            customAnchors: editCustomAnchors || null,
+            forceExtract: true
+        };
+        if (editCustomFlip && typeof editCustomFlip.rank === 'boolean') opts.rankFlip180 = editCustomFlip.rank;
+        if (editCustomFlip && typeof editCustomFlip.suit === 'boolean') opts.suitFlip180 = editCustomFlip.suit;
+        const feats = M.extractCardFeatures(imgData.data, w, h, { x: 0, y: 0, w, h }, opts);
+        if (feats) {
+            editReextractedFeats = feats;
+        }
+        renderSampleEditor();
+    }
+
+    function openSampleEditor(sid) {
+        const sm = (dataset.samples || []).find(x => x.id === sid);
+        if (!sm) return;
+        editingSampleId = sid;
+        editPatchLoaded = false;
+        editDrag = null;
+        editCustomAnchors = sm.customAnchors ? JSON.parse(JSON.stringify(sm.customAnchors)) : null;
+        editCustomFlip = sm.customFlip ? Object.assign({}, sm.customFlip) : (
+            (typeof sm.rankInverted === 'boolean' || typeof sm.suitInverted === 'boolean')
+                ? { rank: sm.rankInverted, suit: sm.suitInverted }
+                : null
+        );
+        editPreviewBoxes = (sm.rankBox || sm.suitBox)
+            ? { rankBox: sm.rankBox ? Object.assign({}, sm.rankBox) : null, suitBox: sm.suitBox ? Object.assign({}, sm.suitBox) : null }
+            : null;
+        editReextractedFeats = null;
+
+        const rSel = $('selEditRank');
+        if (rSel && rSel.options.length === 0) {
+            rSel.innerHTML = '<option value="">-</option>' + RANKS.map(r => `<option value="${r}">${r}</option>`).join('');
+        }
+        if (rSel) rSel.value = sm.isNegative ? '' : (sm.rank || '');
+        if ($('selEditSuit')) $('selEditSuit').value = sm.isNegative ? '' : (sm.suit || '');
+        if ($('chkEditNegative')) $('chkEditNegative').checked = !!sm.isNegative;
+
+        document.querySelectorAll('#sampleGallery .sample-card').forEach(el => {
+            el.classList.toggle('editing', el.dataset.sid === sid);
+        });
+        renderSampleEditor();
+        const panel = $('sampleEditorPanel');
+        if (panel) panel.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+
+        if (sm.patchFile) {
+            const img = new Image();
+            img.onload = () => {
+                if (editingSampleId !== sid) return;
+                editPatchCanvas.width = img.naturalWidth || img.width;
+                editPatchCanvas.height = img.naturalHeight || img.height;
+                editPatchCtx.clearRect(0, 0, editPatchCanvas.width, editPatchCanvas.height);
+                editPatchCtx.drawImage(img, 0, 0);
+                editPatchLoaded = true;
+                // Only fall back to auto-detection preview if this sample doesn't already have saved sub-boxes
+                if (!editPreviewBoxes) {
+                    const w = editPatchCanvas.width, h = editPatchCanvas.height;
+                    const imgData = editPatchCtx.getImageData(0, 0, w, h);
+                    const pf = M.extractCardFeatures(imgData.data, w, h, { x: 0, y: 0, w, h }, {
+                        config,
+                        modelType: activeModelType,
+                        zoneKey: sm.zone || 'player',
+                        customAnchors: editCustomAnchors || null,
+                        forceExtract: true
+                    });
+                    if (pf) editPreviewBoxes = { rankBox: pf.rankBox, suitBox: pf.suitBox };
+                }
+                renderSampleEditor();
+            };
+            img.src = `/api/scanner/${activeModelType}/patches/${encodeURIComponent(sm.patchFile)}`;
+        }
+    }
+
+    function renderSampleGalleryOnly() {
+        const mode = $('fltGalleryMode').value;
+        const rFlt = $('fltGalleryRank').value;
+        const sFlt = $('fltGallerySuit').value;
+        const errSet = new Set((trainedModelRaw && trainedModelRaw.metrics && trainedModelRaw.metrics.misclassifiedIds) || []);
+
+        const filtered = (dataset.samples || []).filter(sm => {
+            if (mode === 'errors' && !errSet.has(sm.id) && !fixedSampleIds.has(sm.id)) return false;
+            if (mode === 'neg' && !sm.isNegative) return false;
+            if (mode === 'pos' && sm.isNegative) return false;
+            if (rFlt && sm.rank !== rFlt) return false;
+            if (sFlt && sm.suit !== sFlt) return false;
+            return true;
+        }).slice().reverse();
+
+        const gal = $('sampleGallery');
+        if (filtered.length === 0) {
+            gal.innerHTML = '<span class="scanner-empty-hint">No matching samples in dataset.</span>';
+            return;
+        }
+
+        gal.innerHTML = filtered.slice(0, 160).map(sm => {
+            const isFixed = fixedSampleIds.has(sm.id);
+            const isErr = errSet.has(sm.id) && !isFixed;
+            const isEd = sm.id === editingSampleId;
+            const imgUrl = sm.patchFile ? `/api/scanner/${activeModelType}/patches/${encodeURIComponent(sm.patchFile)}` : '';
+            const rankOpts = '<option value="">-</option>' + RANKS.map(r => `<option value="${r}" ${sm.rank === r ? 'selected' : ''}>${r}</option>`).join('');
+            const suitOpts = '<option value="">-</option>' + SUITS.map(s => `<option value="${s}" ${sm.suit === s ? 'selected' : ''}>${GLYPHS[s]}</option>`).join('');
+            let statusBadgeHtml = '';
+            if (isFixed) {
+                statusBadgeHtml = '<div class="sample-fixed-badge">Fixed ✓ — Retrain</div>';
+            } else if (isErr && trainedModelHydrated) {
+                const pr = classifySavedSample(sm);
+                if (pr) {
+                    const ps = M.SUITS.includes(pr.suit) ? pr.suit : (pr.rawSuitGuess || '?');
+                    statusBadgeHtml = `<div class="sample-err-pred">Pred: ${pr.rank || '?'}${GLYPHS[ps] || ps}</div>`;
+                }
+            }
+            return `<div class="sample-card ${isFixed ? 'is-fixed' : (isErr ? 'is-err' : '')} ${sm.isNegative ? 'is-neg' : ''} ${isEd ? 'editing' : ''}" data-sid="${sm.id}">
+                <div class="sample-thumb-wrap" title="Click to inspect Rank/Suit crops, re-crop, or fix label">
+                    ${imgUrl ? `<img src="${imgUrl}" alt="">` : '<span>patch</span>'}
+                </div>
+                <div class="sample-meta-row">
+                    ${sm.isNegative
+                        ? '<strong style="color:var(--orange);">NOT CARD</strong>'
+                        : `<select class="sm-sel-rank">${rankOpts}</select><select class="sm-sel-suit">${suitOpts}</select>`}
+                    <button type="button" class="st-del sm-del-btn" title="Delete sample">✕</button>
+                </div>
+                ${statusBadgeHtml}
+                <div style="color:var(--muted); font-size:0.66rem;">${sm.zone || ''} · <a href="#" class="sm-edit-link" style="color:var(--accent); text-decoration:none;">Inspect/Fix</a></div>
+            </div>`;
+        }).join('');
+
+        gal.querySelectorAll('.sample-card').forEach(cardEl => {
+            const sid = cardEl.dataset.sid;
+            const sm = dataset.samples.find(x => x.id === sid);
+            if (!sm) return;
+            const thumb = cardEl.querySelector('.sample-thumb-wrap');
+            const editLink = cardEl.querySelector('.sm-edit-link');
+            const rSel = cardEl.querySelector('.sm-sel-rank');
+            const sSel = cardEl.querySelector('.sm-sel-suit');
+            const delBtn = cardEl.querySelector('.sm-del-btn');
+            if (thumb) {
+                thumb.addEventListener('click', () => openSampleEditor(sid));
+            }
+            if (editLink) {
+                editLink.addEventListener('click', (e) => {
+                    e.preventDefault();
+                    openSampleEditor(sid);
+                });
+            }
+            if (rSel) {
+                rSel.addEventListener('change', async () => {
+                    sm.rank = rSel.value;
+                    fixedSampleIds.add(sid);
+                    await saveDatasetToDisk();
+                    renderCoverageAndGallery();
+                    if (editingSampleId === sid) openSampleEditor(sid);
+                });
+            }
+            if (sSel) {
+                sSel.addEventListener('change', async () => {
+                    sm.suit = sSel.value;
+                    fixedSampleIds.add(sid);
+                    await saveDatasetToDisk();
+                    renderCoverageAndGallery();
+                    if (editingSampleId === sid) openSampleEditor(sid);
+                });
+            }
+            if (delBtn) {
+                delBtn.addEventListener('click', async () => {
+                    if (editingSampleId === sid) closeSampleEditor();
+                    fixedSampleIds.delete(sid);
+                    dataset.samples = dataset.samples.filter(x => x.id !== sid);
+                    if (sm.patchFile) {
+                        fetch(`/api/scanner/${activeModelType}/patches/${encodeURIComponent(sm.patchFile)}`, { method: 'DELETE' }).catch(() => {});
+                    }
+                    await saveDatasetToDisk();
+                    renderCoverageAndGallery();
+                });
+            }
+        });
+    }
+
+    // -----------------------------------------------------------------------
+    // Tab 4: Web Worker Training, Confusion Matrices & Clip Replay Benchmark
+    // -----------------------------------------------------------------------
+    function runModelTraining() {
+        const samples = dataset.samples || [];
+        const pos = samples.filter(s => !s.isNegative && (s.rank || s.suit));
+        if (pos.length < 2) {
+            alert('Please label at least a few card samples in Tab 2 before training.');
+            return;
+        }
+
+        if (trainWorker) { trainWorker.terminate(); trainWorker = null; }
+        trainWorker = new Worker('scanner_trainer_worker.js?v=45');
+        $('btnRunTraining').disabled = true;
+        $('btnPublishModel').disabled = true;
+        $('trainProgFill').style.width = '3%';
+        $('lblTrainStatus').textContent = 'Starting Web Worker training…';
+
+        trainWorker.onmessage = (e) => {
+            const msg = e.data || {};
+            if (msg.type === 'progress') {
+                $('trainProgFill').style.width = `${msg.pct || 0}%`;
+                const epTxt = msg.epoch ? ` (epoch ${msg.epoch}/${msg.totalEpochs} · loss ${msg.loss.toFixed(4)})` : '';
+                $('lblTrainStatus').textContent = `Training ${msg.stage} head… ${msg.pct}%${epTxt}`;
+            } else if (msg.type === 'done') {
+                $('btnRunTraining').disabled = false;
+                $('trainProgFill').style.width = '100%';
+                pendingPublishModel = msg.model;
+                trainedModelRaw = msg.model;
+                trainedModelHydrated = M.hydrateModel(msg.model);
+                fixedSampleIds.clear();
+                datasetDirtySinceTrain = false;
+                $('btnPublishModel').disabled = false;
+                $('lblTrainStatus').textContent = `Training completed in ${((msg.model.trainDurationMs || 0) / 1000).toFixed(2)}s! Click "Save & Publish to Dashboard" to persist.`;
+                renderTrainMetrics(msg.model);
+                updateStatusStrip();
+                renderCoverageAndGallery();
+                if (editingSampleId) renderSampleEditor();
+                if (isFrozen) rescoreFrozenCandidates();
+                if (activeTab === 'capture') renderCaptureCanvas();
+            } else if (msg.type === 'error') {
+                $('btnRunTraining').disabled = false;
+                $('lblTrainStatus').textContent = `Error: ${msg.message}`;
+            }
+        };
+
+        trainWorker.postMessage({
+            type: 'train',
+            samples,
+            options: {
+                modelType: activeModelType,
+                preset: $('selTrainPreset').value || 'balanced'
+            }
+        });
+    }
+
+    async function publishTrainedModel() {
+        const mod = pendingPublishModel || trainedModelRaw;
+        if (!mod || !mod.trained) return;
+        setDiskBadge('Publishing model…', false);
+        const r = await fetch(`/api/scanner/${activeModelType}/model`, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(mod)
+        });
+        if (r.ok) {
+            trainedModelRaw = mod;
+            trainedModelHydrated = M.hydrateModel(mod);
+            pendingPublishModel = null;
+            setDiskBadge('Model Published on Disk ✓', true);
+            $('lblTrainStatus').textContent = `Saved to data/scanner/${activeModelType}/model.json & hot-reloaded in Dashboard!`;
+            if (isFrozen) rescoreFrozenCandidates();
+            if (activeTab === 'capture') renderCaptureCanvas();
+            if (broadcastChan) broadcastChan.postMessage({ modelType: activeModelType, kind: 'model' });
+        } else {
+            setDiskBadge('Model Save Failed', false);
+        }
+    }
+
+    function renderTrainMetrics(mod) {
+        const fmtM = (v) => (v === null || v === undefined) ? '—' : `${(v * 100).toFixed(1)}%`;
+        const m = (mod && mod.metrics) || {};
+        $('metRankAcc').textContent = fmtM(m.rankValAcc);
+        $('metSuitAcc').textContent = fmtM(m.suitValAcc);
+        $('metValidAcc').textContent = fmtM(m.validAcc);
+
+        // Loss chart
+        const cv = $('cvLossChart');
+        const ctx = cv.getContext('2d');
+        ctx.fillStyle = '#0c0f15';
+        ctx.fillRect(0, 0, cv.width, cv.height);
+        const hist = (mod && mod.history) || {};
+        const series = [
+            { arr: hist.rankLoss || [], col: '#38bdf8', name: 'Rank' },
+            { arr: hist.suitLoss || [], col: '#00e676', name: 'Suit' },
+            { arr: hist.validLoss || [], col: '#ffa502', name: 'Validator' }
+        ];
+        let maxLoss = 0.5;
+        for (const s of series) for (const v of s.arr) if (v > maxLoss) maxLoss = v;
+        const pad = 22, pw = cv.width - pad * 2, ph = cv.height - pad * 2;
+        series.forEach((s, si) => {
+            if (s.arr.length < 2) return;
+            ctx.strokeStyle = s.col;
+            ctx.lineWidth = 2;
+            ctx.beginPath();
+            for (let i = 0; i < s.arr.length; i++) {
+                const x = pad + (i / (s.arr.length - 1)) * pw;
+                const y = pad + ph - (s.arr[i] / maxLoss) * ph;
+                if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+            }
+            ctx.stroke();
+            ctx.fillStyle = s.col;
+            ctx.font = '11px monospace';
+            ctx.fillText(s.name, pad + si * 90, 14);
+        });
+
+        // Rank Confusion Matrix
+        if (Array.isArray(m.rankConfusion) && m.rankConfusion.length === 13) {
+            let h = '<thead><tr><th>T\\P</th>' + RANKS.map(r => `<th>${r}</th>`).join('') + '</tr></thead><tbody>';
+            for (let r = 0; r < 13; r++) {
+                h += `<tr><th>${RANKS[r]}</th>`;
+                for (let c = 0; c < 13; c++) {
+                    const v = m.rankConfusion[r][c];
+                    const cls = v > 0 ? (r === c ? 'cm-diag' : 'cm-err') : '';
+                    h += `<td class="${cls}" data-true-rank="${RANKS[r]}">${v || '·'}</td>`;
+                }
+                h += '</tr>';
+            }
+            h += '</tbody>';
+            $('tblRankConf').innerHTML = h;
+            $('tblRankConf').querySelectorAll('.cm-err').forEach(td => {
+                td.addEventListener('click', () => {
+                    $('fltGalleryMode').value = 'errors';
+                    $('fltGalleryRank').value = td.dataset.trueRank || '';
+                    $('fltGallerySuit').value = '';
+                    switchTab('dataset');
+                    renderSampleGalleryOnly();
+                });
+            });
+        } else {
+            $('tblRankConf').innerHTML = '<tr><td>Train model to view 13×13 Rank Confusion Matrix.</td></tr>';
+        }
+
+        // Suit Confusion Matrix
+        if (Array.isArray(m.suitConfusion) && m.suitConfusion.length === 4) {
+            let h = '<thead><tr><th>T\\P</th>' + SUITS.map(s => `<th>${GLYPHS[s]}</th>`).join('') + '</tr></thead><tbody>';
+            for (let r = 0; r < 4; r++) {
+                h += `<tr><th>${GLYPHS[SUITS[r]]}</th>`;
+                for (let c = 0; c < 4; c++) {
+                    const v = m.suitConfusion[r][c];
+                    const cls = v > 0 ? (r === c ? 'cm-diag' : 'cm-err') : '';
+                    h += `<td class="${cls}" data-true-suit="${SUITS[r]}">${v || '·'}</td>`;
+                }
+                h += '</tr>';
+            }
+            h += '</tbody>';
+            $('tblSuitConf').innerHTML = h;
+            $('tblSuitConf').querySelectorAll('.cm-err').forEach(td => {
+                td.addEventListener('click', () => {
+                    $('fltGalleryMode').value = 'errors';
+                    $('fltGalleryRank').value = '';
+                    $('fltGallerySuit').value = td.dataset.trueSuit || '';
+                    switchTab('dataset');
+                    renderSampleGalleryOnly();
+                });
+            });
+        } else {
+            $('tblSuitConf').innerHTML = '<tr><td>Train model to view 4×4 Suit Confusion Matrix.</td></tr>';
+        }
+    }
+
+    function parseCardList(str) {
+        if (!str) return [];
+        const tokens = str.trim().split(/[\s,;]+/).filter(Boolean);
+        const symMap = { '♠': 'S', '♣': 'C', '♥': 'H', '♦': 'D', 's': 'S', 'c': 'C', 'h': 'H', 'd': 'D', 'S': 'S', 'C': 'C', 'H': 'H', 'D': 'D' };
+        const out = [];
+        for (const tok of tokens) {
+            const m = tok.match(/^(10|[2-9AJQKajqkTt])([♠♣♥♦sScChHdD])?$/);
+            if (!m) continue;
+            let r = m[1].toUpperCase();
+            if (r === 'T') r = '10';
+            const s = m[2] ? (symMap[m[2]] || '') : '';
+            out.push({ rank: r, suit: s });
+        }
+        return out;
+    }
+
+    async function runDeterministicClipBenchmark() {
+        const selId = $('selSavedClip').value;
+        let frames = burstFrames;
+        if (selId) {
+            const r = await fetch(`/api/scanner/${activeModelType}/clips/${encodeURIComponent(selId)}`, { cache: 'no-store' });
+            if (r.ok) {
+                const clip = await r.json();
+                frames = clip.frames || [];
+                if (!$('inpClipGroundTruth').value.trim() && clip.groundTruth) {
+                    $('inpClipGroundTruth').value = clip.groundTruth;
+                }
+            }
+        }
+        if (!frames || frames.length === 0) {
+            $('benchReport').textContent = 'No frames available. Record an 8s Burst Clip in Tab 2 or select a saved clip.';
+            return;
+        }
+
+        $('benchReport').textContent = `Replaying ${frames.length} frames…`;
+        const gt = parseCardList($('inpClipGroundTruth').value);
+
+        const infTr = M.createInfiniteSlotTracker(() => config, () => trainedModelHydrated);
+        const clsTr = M.createClassicSeatTracker(() => config, () => trainedModelHydrated);
+        const simCv = document.createElement('canvas');
+        const simCtx = simCv.getContext('2d', { willReadFrequently: true });
+        const zCv = document.createElement('canvas');
+        const zCtx = zCv.getContext('2d', { willReadFrequently: true });
+
+        const emittedLog = [];
+        let computeMsTotal = 0;
+
+        for (let fi = 0; fi < frames.length; fi++) {
+            const fr = frames[fi];
+            const img = new Image();
+            await new Promise(res => { img.onload = res; img.onerror = res; img.src = fr.dataUrl; });
+            simCv.width = fr.width; simCv.height = fr.height;
+            simCtx.drawImage(img, 0, 0);
+
+            const t0 = performance.now();
+            const nowMs = fr.dtMs ?? (fi * 95);
+            const extractZ = (z, maxD) => {
+                const sx = Math.round(z[0] * simCv.width), sy = Math.round(z[1] * simCv.height);
+                const sw = Math.max(16, Math.round(z[2] * simCv.width)), sh = Math.max(16, Math.round(z[3] * simCv.height));
+                const sc = maxD && Math.max(sw, sh) > maxD ? (maxD / Math.max(sw, sh)) : 1;
+                zCv.width = Math.max(16, Math.round(sw * sc));
+                zCv.height = Math.max(16, Math.round(sh * sc));
+                zCtx.drawImage(simCv, sx, sy, sw, sh, 0, 0, zCv.width, zCv.height);
+                return {
+                    rgba: zCtx.getImageData(0, 0, zCv.width, zCv.height).data,
+                    w: zCv.width, h: zCv.height,
+                    refW: simCv.width * sc, refH: simCv.height * sc
+                };
+            };
+
+            if (activeModelType === 'infinite') {
+                if (config.pauseHoleOnBets !== false && config.zones.bets) {
+                    const bz = extractZ(config.zones.bets, 360);
+                    infTr.stepBettingPhase(bz.rgba, bz.w, bz.h, nowMs, {});
+                }
+                if (config.monitorHole !== false && config.zones.hole) {
+                    const hz = extractZ(config.zones.hole, 140);
+                    for (const c of infTr.stepHole(hz.rgba, hz.w, hz.h, nowMs, {})) {
+                        emittedLog.push({ frame: fi + 1, dtMs: nowMs, zone: 'hole', rank: c.rank, suit: c.suit });
+                    }
+                }
+                for (const zk of ['dealer', 'player']) {
+                    if (!config.zones[zk]) continue;
+                    const oz = extractZ(config.zones[zk], 340);
+                    const res = infTr.stepOverlayZone(zk, oz.rgba, oz.w, oz.h, oz.refW, oz.refH, nowMs, {});
+                    for (const c of res.emitted) {
+                        emittedLog.push({ frame: fi + 1, dtMs: nowMs, zone: zk, rank: c.rank, suit: c.suit });
+                    }
+                }
+            } else {
+                for (const zk of ['dealerFelt', 'playerArc']) {
+                    if (!config.zones[zk]) continue;
+                    const cz = extractZ(config.zones[zk], zk === 'playerArc' ? 640 : 280);
+                    const res = clsTr.stepZone(zk, cz.rgba, cz.w, cz.h, cz.refW, cz.refH, nowMs, {});
+                    for (const c of res.emitted) {
+                        emittedLog.push({ frame: fi + 1, dtMs: nowMs, zone: zk, rank: c.rank, suit: c.suit });
+                    }
+                }
+            }
+            computeMsTotal += (performance.now() - t0);
+        }
+
+        const avgMs = computeMsTotal / Math.max(1, frames.length);
+        const emittedStr = emittedLog.map(e => `${e.rank || '?'}${GLYPHS[e.suit] || e.suit}@f${e.frame}`).join('  ') || '(none)';
+
+        // Match against Ground Truth to count Exact Matches, Suit Matches, Duplicates & Ghosts
+        const gtUsed = new Array(gt.length).fill(false);
+        let exactMatches = 0, suitMatches = 0, duplicates = 0, ghosts = 0;
+        const dupFrames = [];
+
+        for (let i = 0; i < emittedLog.length; i++) {
+            const e = emittedLog[i];
+            let matchedIdx = -1;
+            for (let g = 0; g < gt.length; g++) {
+                if (gtUsed[g]) continue;
+                const rOk = !gt[g].rank || e.rank === gt[g].rank;
+                const sOk = !gt[g].suit || e.suit === gt[g].suit;
+                if (rOk && sOk) { matchedIdx = g; break; }
+            }
+            if (matchedIdx >= 0) {
+                gtUsed[matchedIdx] = true;
+                exactMatches++;
+                suitMatches++;
+                continue;
+            }
+            // Check if duplicate of an already-matched card / previous emission
+            const isDup = emittedLog.slice(0, i).some(prev =>
+                prev.zone === e.zone && prev.suit === e.suit && (prev.rank === e.rank || !e.rank)
+            );
+            if (isDup) {
+                duplicates++;
+                dupFrames.push(`f${e.frame}(${e.rank || '?'}${GLYPHS[e.suit] || e.suit})`);
+            } else if (gt.length > 0) {
+                ghosts++;
+            }
+        }
+        const missed = gt.length > 0 ? gtUsed.filter(u => !u).length : 0;
+
+        $('benchReport').innerHTML =
+            `<div><strong>Frames Replayed:</strong> ${frames.length} · <strong>Speed:</strong> <span style="color:var(--green);">${avgMs.toFixed(2)} ms/frame</span></div>` +
+            `<div><strong>Emitted (${emittedLog.length}):</strong> ${emittedStr}</div>` +
+            (gt.length > 0
+                ? `<div><strong>Exact Rank+Suit Matches:</strong> ${exactMatches}/${gt.length} · <strong>Missed:</strong> ${missed} · <strong>False Positives:</strong> ${ghosts}</div>`
+                : `<div style="color:var(--muted);">Tip: Enter expected Ground-Truth cards above for exact recall/precision scoring.</div>`) +
+            `<div><strong>Duplicates Detected:</strong> <span style="color:${duplicates === 0 ? 'var(--green)' : 'var(--red)'}; font-weight:700;">${duplicates}</span> ${dupFrames.length ? `[${dupFrames.join(', ')}]` : '✓ Zero Duplicates'}</div>`;
+    }
+
+    // -----------------------------------------------------------------------
+    // UI Wiring & Interactive Canvas Dragging
+    // -----------------------------------------------------------------------
+    function switchTab(tab) {
+        activeTab = tab;
+        document.querySelectorAll('.tr-tab-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
+        document.querySelectorAll('.tr-pane').forEach(p => p.classList.toggle('active', p.id === `pane-${tab}`));
+        if (tab === 'dataset') renderCoverageAndGallery();
+        if (tab === 'capture') renderCaptureCanvas();
+        if (tab === 'label' && isFrozen) {
+            renderFrozenLabelCanvas();
+            renderInspector();
+        }
+    }
+
+    function bindAllEvents() {
+        // Model Switcher
+        document.querySelectorAll('.model-sw-btn').forEach(btn => {
+            btn.addEventListener('click', () => {
+                const next = btn.dataset.model === 'classic' ? 'classic' : 'infinite';
+                if (next === activeModelType) return;
+                activeModelType = next;
+                localStorage.setItem('bj_trainer_model', next);
+                document.querySelectorAll('.model-sw-btn').forEach(b => b.classList.toggle('active', b.dataset.model === next));
+                unfreezeFrame();
+                burstFrames = [];
+                $('burstScrubber').style.display = 'none';
+                loadModelStateFromDisk(next);
+            });
+        });
+        document.querySelectorAll('.model-sw-btn').forEach(b => b.classList.toggle('active', b.dataset.model === activeModelType));
+
+        // Tabs
+        document.querySelectorAll('.tr-tab-btn').forEach(btn => {
+            btn.addEventListener('click', () => switchTab(btn.dataset.tab));
+        });
+
+        // Inbox
+        $('btnImportInbox').addEventListener('click', importInboxItems);
+        $('btnClearInbox').addEventListener('click', async () => {
+            await fetch(`/api/scanner/${activeModelType}/inbox`, { method: 'DELETE' });
+            inboxItems = [];
+            renderInboxBanner();
+        });
+
+        // Export / Import Backup Bundle
+        $('btnExportBundle').addEventListener('click', () => {
+            const bundle = {
+                bundleVersion: 2,
+                exportedAt: new Date().toISOString(),
+                modelType: activeModelType,
+                config,
+                dataset,
+                model: trainedModelRaw
+            };
+            const blob = new Blob([JSON.stringify(bundle)], { type: 'application/json' });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = `scanner_${activeModelType}_backup_${new Date().toISOString().slice(0, 10)}.json`;
+            a.click();
+            setTimeout(() => URL.revokeObjectURL(url), 1000);
+        });
+        $('btnImportBundle').addEventListener('click', () => $('inpImportBundle').click());
+        $('inpImportBundle').addEventListener('change', async () => {
+            const f = $('inpImportBundle').files && $('inpImportBundle').files[0];
+            if (!f) return;
+            try {
+                const txt = await f.text();
+                const bundle = JSON.parse(txt);
+                if (bundle.config) { config = M.mergeConfig(activeModelType, bundle.config); await saveConfigToDisk(); }
+                if (bundle.dataset && Array.isArray(bundle.dataset.samples)) { dataset = bundle.dataset; await saveDatasetToDisk(); }
+                if (bundle.model && bundle.model.trained) {
+                    trainedModelRaw = bundle.model;
+                    trainedModelHydrated = M.hydrateModel(bundle.model);
+                    await publishTrainedModel();
+                }
+                await loadModelStateFromDisk(activeModelType);
+            } catch (err) {
+                alert('Invalid backup JSON file: ' + err.message);
+            }
+            $('inpImportBundle').value = '';
+        });
+
+        // Tab 1 Controls & Live Monitor User-Gesture Playback
+        $('btnTrCapture').addEventListener('click', startLiveCapture);
+        if ($('btnTrPlayGesture')) {
+            $('btnTrPlayGesture').addEventListener('click', async () => {
+                await resumeStreamFromUserGesture();
+            });
+        }
+        if ($('btnTrPauseGesture')) {
+            $('btnTrPauseGesture').addEventListener('click', async () => {
+                if (!videoEl) return;
+                if (videoEl.paused) {
+                    await resumeStreamFromUserGesture();
+                } else {
+                    try { videoEl.pause(); } catch (_) {}
+                    await new Promise(r => setTimeout(r, 80));
+                    await resumeStreamFromUserGesture();
+                }
+            });
+        }
+        $('btnTrLoadMedia').addEventListener('click', () => $('inpTrMedia').click());
+        $('inpTrMedia').addEventListener('change', () => {
+            const f = $('inpTrMedia').files && $('inpTrMedia').files[0];
+            if (f) startLocalMedia(f);
+            $('inpTrMedia').value = '';
+        });
+        $('btnTrStopCapture').addEventListener('click', stopSource);
+        $('btnTrStepCrop').addEventListener('click', () => {
+            calibStep = 'crop';
+            $('btnTrStepCrop').classList.add('active');
+            $('btnTrStepZones').classList.remove('active');
+            renderCaptureCanvas();
+        });
+        $('btnTrStepZones').addEventListener('click', () => {
+            calibStep = 'zones';
+            $('btnTrStepZones').classList.add('active');
+            $('btnTrStepCrop').classList.remove('active');
+            renderCaptureCanvas();
+        });
+        $('btnTrFullCrop').addEventListener('click', () => {
+            config.gameCrop = [0, 0, 1, 1];
+            calibStep = 'zones';
+            $('btnTrStepZones').classList.add('active');
+            $('btnTrStepCrop').classList.remove('active');
+            renderCaptureCanvas();
+        });
+        $('btnTrSnap169').addEventListener('click', () => {
+            const dim = getSourceDimensions();
+            if (!dim) return;
+            const gc = config.gameCrop;
+            let px = gc[0] * dim.w, py = gc[1] * dim.h, pw = gc[2] * dim.w, ph = gc[3] * dim.h;
+            const cx = px + pw * 0.5, cy = py + ph * 0.5;
+            let tw = pw, th = tw * (9 / 16);
+            if (th > dim.h) { th = dim.h; tw = th * (16 / 9); }
+            if (tw > dim.w) { tw = dim.w; th = tw * (9 / 16); }
+            config.gameCrop = [
+                Math.max(0, Math.min(dim.w - tw, cx - tw * 0.5)) / dim.w,
+                Math.max(0, Math.min(dim.h - th, cy - th * 0.5)) / dim.h,
+                tw / dim.w, th / dim.h
+            ];
+            renderCaptureCanvas();
+        });
+        $('btnTrAutoCrop').addEventListener('click', () => {
+            const dim = getSourceDimensions();
+            if (!dim) return;
+            const sw = 320, sh = Math.max(120, Math.round((dim.h / dim.w) * 320));
+            workCanvas.width = sw; workCanvas.height = sh;
+            workCtx.drawImage(dim.el, 0, 0, dim.w, dim.h, 0, 0, sw, sh);
+            const rgba = workCtx.getImageData(0, 0, sw, sh).data;
+            const rich = new Uint8Array(sw * sh);
+            for (let y = 1; y < sh - 1; y++) {
+                for (let x = 1; x < sw - 1; x++) {
+                    const p = y * sw + x, i = p * 4;
+                    const lum = 0.299 * rgba[i] + 0.587 * rgba[i + 1] + 0.114 * rgba[i + 2];
+                    const chr = Math.max(rgba[i], rgba[i + 1], rgba[i + 2]) - Math.min(rgba[i], rgba[i + 1], rgba[i + 2]);
+                    if (lum >= 8 && lum <= 236 && chr >= 10) rich[p] = 1;
+                }
+            }
+            let x0 = sw, x1 = 0, y0 = sh, y1 = 0;
+            for (let y = 0; y < sh; y++) {
+                let rowCnt = 0;
+                for (let x = 0; x < sw; x++) if (rich[y * sw + x]) rowCnt++;
+                if (rowCnt > sw * 0.15) { if (y < y0) y0 = y; if (y > y1) y1 = y; }
+            }
+            for (let x = 0; x < sw; x++) {
+                let colCnt = 0;
+                for (let y = y0; y <= y1; y++) if (rich[y * sw + x]) colCnt++;
+                if (colCnt > Math.max(1, y1 - y0) * 0.14) { if (x < x0) x0 = x; if (x > x1) x1 = x; }
+            }
+            if (x1 - x0 > sw * 0.25 && y1 - y0 > sh * 0.22) {
+                config.gameCrop = [x0 / sw, y0 / sh, (x1 - x0 + 1) / sw, (y1 - y0 + 1) / sh];
+                calibStep = 'zones';
+                $('btnTrStepZones').classList.add('active');
+                $('btnTrStepCrop').classList.remove('active');
+                renderCaptureCanvas();
+            }
+        });
+        $('btnTrResetZones').addEventListener('click', () => {
+            config.zones = M.createDefaultConfig(activeModelType).zones;
+            renderCaptureCanvas();
+        });
+        $('btnTrEmptyFelt').addEventListener('click', () => {
+            const dim = getSourceDimensions();
+            if (!dim) return;
+            const gc = config.gameCrop;
+            for (const zk of ['dealerFelt', 'playerArc']) {
+                const z = config.zones[zk];
+                const maxD = zk === 'playerArc' ? 640 : 280;
+                const sx = Math.round((gc[0] + z[0] * gc[2]) * dim.w);
+                const sy = Math.round((gc[1] + z[1] * gc[3]) * dim.h);
+                const sw = Math.max(16, Math.round(z[2] * gc[2] * dim.w));
+                const sh = Math.max(16, Math.round(z[3] * gc[3] * dim.h));
+                const sc = Math.min(1, maxD / Math.max(sw, sh));
+                workCanvas.width = Math.max(16, Math.round(sw * sc));
+                workCanvas.height = Math.max(16, Math.round(sh * sc));
+                workCtx.drawImage(dim.el, sx, sy, sw, sh, 0, 0, workCanvas.width, workCanvas.height);
+                classicEmptyFelt[zk] = new Uint8ClampedArray(workCtx.getImageData(0, 0, workCanvas.width, workCanvas.height).data);
+            }
+            setDiskBadge('Empty Felt Captured ✓', true);
+        });
+
+        document.querySelectorAll('#debugViewGroup .seg-btn').forEach(btn => {
+            btn.addEventListener('click', () => {
+                debugMode = btn.dataset.dbg;
+                document.querySelectorAll('#debugViewGroup .seg-btn').forEach(b => b.classList.toggle('active', b === btn));
+                renderCaptureCanvas();
+            });
+        });
+
+        $('btnJumpFreeze').addEventListener('click', () => {
+            switchTab('label');
+            freezeCurrentFrame();
+        });
+
+        // Color & Tracker Sliders (immediately re-render live Tab 1 canvas & Tab 2 if frozen!)
+        const bindSld = (id, lblId, targetObjKey, prop, isFloat, dec, isTab1Calib) => {
+            const el = $(id);
+            if (!el) return;
+            el.addEventListener('input', () => {
+                const v = isFloat ? parseFloat(el.value) : parseInt(el.value, 10);
+                config[targetObjKey][prop] = v;
+                if (prop === 'redRatioRed') {
+                    config.colorCalib.redRatioBlack = Math.max(0.10, Math.round((v - 0.14) * 100) / 100);
+                }
+                $(lblId).textContent = dec ? v.toFixed(dec) : String(v);
+                if (isTab1Calib && activeTab === 'capture' && hasMediaSource()) {
+                    if (calibStep === 'crop') {
+                        calibStep = 'zones';
+                        $('btnTrStepZones').classList.add('active');
+                        $('btnTrStepCrop').classList.remove('active');
+                    }
+                    renderCaptureCanvas();
+                } else if (activeTab === 'label' && isFrozen) {
+                    detectCandidatesOnFrozenFrame();
+                }
+            });
+        };
+        bindSld('sldPaperLum', 'valPaperLum', 'colorCalib', 'paperLumMin', false, 0, true);
+        bindSld('sldPaperSat', 'valPaperSat', 'colorCalib', 'paperSatMax', false, 0, true);
+        bindSld('sldRedness', 'valRedness', 'colorCalib', 'rednessMin', false, 0, true);
+        bindSld('sldBlackOff', 'valBlackOff', 'colorCalib', 'blackLumOffset', false, 0, true);
+        bindSld('sldRedRatio', 'valRedRatio', 'colorCalib', 'redRatioRed', true, 2, true);
+        bindSld('sldSuitConf', 'valSuitConf', 'tracker', 'suitConfMin', true, 2, true);
+        bindSld('sldRankConf', 'valRankConf', 'tracker', 'rankConfMin', true, 2, true);
+        bindSld('sldCardConf', 'valCardConf', 'tracker', 'cardConfMin', true, 2, true);
+
+        bindSld('sldConfirmFrames', 'valConfirmFrames', 'tracker', 'confirmFrames', false, 0, false);
+        bindSld('sldSameNcc', 'valSameNcc', 'tracker', 'sameSlotNccMin', true, 2, false);
+        bindSld('sldCooldownMs', 'valCooldownMs', 'tracker', 'sameCardCooldownMs', false, 0, false);
+        bindSld('sldMotionMean', 'valMotionMean', 'tracker', 'motionMeanMax', true, 1, false);
+        bindSld('sldMotionBlock', 'valMotionBlock', 'tracker', 'motionBlockMax', true, 1, false);
+        bindSld('sldEmptyClear', 'valEmptyClear', 'tracker', 'emptyClearMs', false, 0, false);
+
+        $('chkTrMonitorHole').addEventListener('change', () => {
+            config.monitorHole = $('chkTrMonitorHole').checked;
+            if (activeTab === 'capture') renderCaptureCanvas();
+        });
+        if ($('chkTrPauseHoleOnBets')) {
+            $('chkTrPauseHoleOnBets').addEventListener('change', () => {
+                config.pauseHoleOnBets = $('chkTrPauseHoleOnBets').checked;
+                if (activeTab === 'capture') renderCaptureCanvas();
+            });
+        }
+
+        $('btnSaveConfigDisk').addEventListener('click', saveConfigToDisk);
+        $('btnSaveTrackerDisk').addEventListener('click', saveConfigToDisk);
+        $('btnResetColorDefaults').addEventListener('click', () => {
+            const def = M.createDefaultConfig(activeModelType);
+            config.colorCalib = def.colorCalib;
+            config.tracker = def.tracker;
+            syncSlidersFromConfig();
+            if (activeTab === 'capture') renderCaptureCanvas();
+        });
+
+        // Tab 1 Calibration Canvas Drag
+        const calCv = $('trCalibCanvas');
+        const normPt = (cv, e) => {
+            const r = cv.getBoundingClientRect();
+            return {
+                x: Math.max(0, Math.min(1, (e.clientX - r.left) / Math.max(1, r.width))),
+                y: Math.max(0, Math.min(1, (e.clientY - r.top) / Math.max(1, r.height)))
+            };
+        };
+        calCv.addEventListener('mousedown', (e) => {
+            if (videoEl && videoEl.paused) {
+                resumeStreamFromUserGesture();
+            }
+            const pt = normPt(calCv, e);
+            if (calibStep === 'crop') {
+                const [cx, cy, cw, ch] = config.gameCrop;
+                const corners = [
+                    { id: 'nw', x: cx, y: cy }, { id: 'ne', x: cx + cw, y: cy },
+                    { id: 'sw', x: cx, y: cy + ch }, { id: 'se', x: cx + cw, y: cy + ch }
+                ];
+                for (const c of corners) {
+                    if (Math.abs(pt.x - c.x) < 0.03 && Math.abs(pt.y - c.y) < 0.04) {
+                        calibDrag = { type: 'crop_corner', corner: c.id, orig: config.gameCrop.slice() };
+                        return;
+                    }
+                }
+                if ((cw < 0.97 || ch < 0.97) && pt.x >= cx && pt.x <= cx + cw && pt.y >= cy && pt.y <= cy + ch) {
+                    calibDrag = { type: 'crop_move', orig: config.gameCrop.slice(), sx: pt.x, sy: pt.y };
+                    return;
+                }
+                calibDrag = { type: 'crop_new', sx: pt.x, sy: pt.y };
+            } else {
+                for (const zk of Object.keys(config.zones)) {
+                    if (zk === 'hole' && config.monitorHole === false) continue;
+                    if (zk === 'bets' && config.pauseHoleOnBets === false) continue;
+                    const z = config.zones[zk];
+                    if (Math.abs(pt.x - (z[0] + z[2])) < 0.025 && Math.abs(pt.y - (z[1] + z[3])) < 0.035) {
+                        calibDrag = { type: 'resize', key: zk, orig: z.slice(), sx: pt.x, sy: pt.y };
+                        return;
+                    }
+                    if (pt.x >= z[0] && pt.x <= z[0] + z[2] && pt.y >= z[1] && pt.y <= z[1] + z[3]) {
+                        calibDrag = { type: 'move', key: zk, orig: z.slice(), sx: pt.x, sy: pt.y };
+                        return;
+                    }
+                }
+            }
+        });
+        window.addEventListener('mousemove', (e) => {
+            if (calibDrag && activeTab === 'capture') {
+                const pt = normPt(calCv, e);
+                if (calibDrag.type === 'crop_new') {
+                    const x0 = Math.min(calibDrag.sx, pt.x), y0 = Math.min(calibDrag.sy, pt.y);
+                    config.gameCrop = [x0, y0, Math.max(0.1, Math.min(1 - x0, Math.abs(pt.x - calibDrag.sx))), Math.max(0.1, Math.min(1 - y0, Math.abs(pt.y - calibDrag.sy)))];
+                } else if (calibDrag.type === 'crop_move') {
+                    const c = calibDrag.orig;
+                    config.gameCrop = [Math.max(0, Math.min(1 - c[2], c[0] + pt.x - calibDrag.sx)), Math.max(0, Math.min(1 - c[3], c[1] + pt.y - calibDrag.sy)), c[2], c[3]];
+                } else if (calibDrag.type === 'crop_corner') {
+                    const [ox, oy, ow, oh] = calibDrag.orig;
+                    let x0 = ox, y0 = oy, x1 = ox + ow, y1 = oy + oh;
+                    if (calibDrag.corner.includes('w')) x0 = Math.min(x1 - 0.1, pt.x);
+                    if (calibDrag.corner.includes('e')) x1 = Math.max(x0 + 0.1, pt.x);
+                    if (calibDrag.corner.includes('n')) y0 = Math.min(y1 - 0.1, pt.y);
+                    if (calibDrag.corner.includes('s')) y1 = Math.max(y0 + 0.1, pt.y);
+                    config.gameCrop = [x0, y0, x1 - x0, y1 - y0];
+                } else if (calibDrag.type === 'move') {
+                    const z = calibDrag.orig;
+                    config.zones[calibDrag.key] = [Math.max(0, Math.min(1 - z[2], z[0] + pt.x - calibDrag.sx)), Math.max(0, Math.min(1 - z[3], z[1] + pt.y - calibDrag.sy)), z[2], z[3]];
+                } else if (calibDrag.type === 'resize') {
+                    const z = calibDrag.orig;
+                    config.zones[calibDrag.key] = [z[0], z[1], Math.max(0.04, Math.min(1 - z[0], z[2] + pt.x - calibDrag.sx)), Math.max(0.05, Math.min(1 - z[1], z[3] + pt.y - calibDrag.sy))];
+                }
+                renderCaptureCanvas();
+            }
+            if (labelDrag && activeTab === 'label') {
+                const lblCv = $('trLabelCanvas');
+                const r = lblCv.getBoundingClientRect();
+                const fw = frozenGameCanvas.width || lblCv.width;
+                const fh = frozenGameCanvas.height || lblCv.height;
+                const cx = Math.max(0, Math.min(fw, (e.clientX - r.left) * (fw / Math.max(1, r.width))));
+                const cy = Math.max(0, Math.min(fh, (e.clientY - r.top) * (fh / Math.max(1, r.height))));
+                labelDrag.x = Math.min(labelDrag.sx, cx);
+                labelDrag.y = Math.min(labelDrag.sy, cy);
+                labelDrag.w = Math.abs(cx - labelDrag.sx);
+                labelDrag.h = Math.abs(cy - labelDrag.sy);
+                renderFrozenLabelCanvas();
+            }
+        });
+        window.addEventListener('mouseup', () => {
+            calibDrag = null;
+            if (labelDrag) {
+                const d = labelDrag;
+                labelDrag = null;
+                if (d.w >= 8 && d.h >= 10) {
+                    // Determine zone from drawn box center
+                    let zone = $('selManualZone').value;
+                    if (zone === 'auto') {
+                        const nx = (d.x + d.w * 0.5) / frozenGameCanvas.width;
+                        const ny = (d.y + d.h * 0.5) / frozenGameCanvas.height;
+                        zone = activeModelType === 'classic' ? 'seat' : 'player';
+                        for (const zk of Object.keys(config.zones)) {
+                            const z = config.zones[zk];
+                            if (nx >= z[0] && nx <= z[0] + z[2] && ny >= z[1] && ny <= z[1] + z[3]) {
+                                zone = zk;
+                                break;
+                            }
+                        }
+                    }
+                    const { feats, pred } = extractFeaturesFromFrozenBox({ x: d.x, y: d.y, w: d.w, h: d.h }, zone);
+                    if (feats) {
+                        candidates.push({
+                            box: { x: d.x, y: d.y, w: d.w, h: d.h },
+                            zone,
+                            feats,
+                            predRank: (pred && pred.rank) || '',
+                            predRankConf: (pred && pred.rankConf) || 0,
+                            predSuit: (pred && M.SUITS.includes(pred.suit) ? pred.suit : (pred && pred.rawSuitGuess)) || '',
+                            predSuitConf: (pred && pred.pipConf) || 0,
+                            cardProb: (pred && pred.cardProb) ?? 0.9,
+                            labelRank: (pred && pred.rank) || '',
+                            labelSuit: (pred && M.SUITS.includes(pred.suit) ? pred.suit : (pred && pred.rawSuitGuess)) || '',
+                            isNegative: false,
+                            saved: false
+                        });
+                        selectedCandIdx = candidates.length - 1;
+                    }
+                }
+                renderFrozenLabelCanvas();
+                renderCandidateStrip();
+                renderInspector();
+            }
+        });
+
+        // Tab 2 Label Canvas Click / Draw
+        const lblCv = $('trLabelCanvas');
+        lblCv.addEventListener('mousedown', (e) => {
+            if (!isFrozen) {
+                freezeCurrentFrame();
+                return;
+            }
+            const r = lblCv.getBoundingClientRect();
+            const fw = frozenGameCanvas.width || lblCv.width;
+            const fh = frozenGameCanvas.height || lblCv.height;
+            const px = (e.clientX - r.left) * (fw / Math.max(1, r.width));
+            const py = (e.clientY - r.top) * (fh / Math.max(1, r.height));
+            // Check if clicking inside an existing unsaved candidate box
+            for (let i = candidates.length - 1; i >= 0; i--) {
+                if (candidates[i].saved) continue;
+                const b = candidates[i].box;
+                if (px >= b.x && px <= b.x + b.w && py >= b.y && py <= b.y + b.h) {
+                    selectedCandIdx = i;
+                    renderFrozenLabelCanvas();
+                    renderCandidateStrip();
+                    renderInspector();
+                    return;
+                }
+            }
+            labelDrag = { sx: px, sy: py, x: px, y: py, w: 0, h: 0 };
+        });
+
+        // Tab 2 Buttons
+        $('btnFreezeToggle').addEventListener('click', toggleFreeze);
+        $('btnRecordBurst').addEventListener('click', toggleBurstRecording);
+        $('btnRedetectFrame').addEventListener('click', () => { if (isFrozen) detectCandidatesOnFrozenFrame(); });
+        $('btnAcceptHighConf').addEventListener('click', acceptAllHighConfidence);
+        $('btnBurstPrev').addEventListener('click', () => loadBurstFrameAtIndex(Math.max(0, currentBurstIdx - 1)));
+        $('btnBurstNext').addEventListener('click', () => loadBurstFrameAtIndex(Math.min(burstFrames.length - 1, currentBurstIdx + 1)));
+        $('rngBurstFrame').addEventListener('input', () => loadBurstFrameAtIndex(parseInt($('rngBurstFrame').value, 10) || 0));
+        $('btnSaveBurstToClips').addEventListener('click', saveCurrentBurstToDisk);
+
+        document.querySelectorAll('#lblRankGrid .lbl-btn').forEach(btn => {
+            btn.addEventListener('click', () => {
+                if (selectedCandIdx < 0 || !candidates[selectedCandIdx] || candidates[selectedCandIdx].saved) return;
+                candidates[selectedCandIdx].isNegative = false;
+                candidates[selectedCandIdx].labelRank = btn.dataset.rank;
+                renderFrozenLabelCanvas();
+                renderCandidateStrip();
+                renderInspector();
+            });
+        });
+        document.querySelectorAll('#lblSuitGrid .lbl-btn').forEach(btn => {
+            btn.addEventListener('click', () => {
+                if (selectedCandIdx < 0 || !candidates[selectedCandIdx] || candidates[selectedCandIdx].saved) return;
+                candidates[selectedCandIdx].isNegative = false;
+                candidates[selectedCandIdx].labelSuit = btn.dataset.suit;
+                renderFrozenLabelCanvas();
+                renderCandidateStrip();
+                renderInspector();
+            });
+        });
+        $('btnToggleNegative').addEventListener('click', () => {
+            if (selectedCandIdx < 0 || !candidates[selectedCandIdx] || candidates[selectedCandIdx].saved) return;
+            const c = candidates[selectedCandIdx];
+            c.isNegative = !c.isNegative;
+            renderFrozenLabelCanvas();
+            renderCandidateStrip();
+            renderInspector();
+        });
+        $('btnSaveSample').addEventListener('click', saveSelectedCandidateToDisk);
+        $('btnDeleteCand').addEventListener('click', () => {
+            if (selectedCandIdx < 0 || selectedCandIdx >= candidates.length) return;
+            const oldIdx = selectedCandIdx;
+            candidates.splice(oldIdx, 1);
+            advanceToNextUnsavedCandidate(oldIdx - 1);
+            renderFrozenLabelCanvas();
+            renderCandidateStrip();
+            renderInspector();
+        });
+
+        // Live Fine-tune Rank / Suit Sub-Boxes (Sliders + Direct Drag on Card Patch)
+        document.querySelectorAll('#inspDrawModeGroup .seg-btn').forEach(btn => {
+            btn.addEventListener('click', () => {
+                inspDrawMode = btn.dataset.draw === 'suit' ? 'suit' : 'rank';
+                document.querySelectorAll('#inspDrawModeGroup .seg-btn').forEach(b => b.classList.toggle('active', b === btn));
+            });
+        });
+
+        const bindSubBoxGroup = (which) => {
+            const prefix = which === 'suit' ? 'Suit' : 'Rank';
+            const ids = [`sldAnc${prefix}X`, `sldAnc${prefix}Y`, `sldAnc${prefix}W`, `sldAnc${prefix}H`];
+            for (const id of ids) {
+                const el = $(id);
+                if (!el) continue;
+                el.addEventListener('input', () => {
+                    if (!isFrozen || selectedCandIdx < 0 || !candidates[selectedCandIdx] || candidates[selectedCandIdx].saved) return;
+                    const c = candidates[selectedCandIdx];
+                    const nextBox = clampSubBox([
+                        parseFloat($(`sldAnc${prefix}X`).value),
+                        parseFloat($(`sldAnc${prefix}Y`).value),
+                        parseFloat($(`sldAnc${prefix}W`).value),
+                        parseFloat($(`sldAnc${prefix}H`).value)
+                    ]);
+                    const prev = c.customAnchors || {};
+                    const nextAnchors = {
+                        rank: which === 'rank' ? nextBox : (prev.rank || null),
+                        suit: which === 'suit' ? nextBox : (prev.suit || null)
+                    };
+                    applyCustomSubBoxesToSelectedCandidate(nextAnchors, true);
+                    // Update labels live while keeping slider focus smooth
+                    $(`valAnc${prefix}X`).textContent = `${Math.round(nextBox[0] * 100)}%`;
+                    $(`valAnc${prefix}Y`).textContent = `${Math.round(nextBox[1] * 100)}%`;
+                    $(`valAnc${prefix}W`).textContent = `${Math.round(nextBox[2] * 100)}%`;
+                    $(`valAnc${prefix}H`).textContent = `${Math.round(nextBox[3] * 100)}%`;
+                });
+            }
+        };
+        bindSubBoxGroup('rank');
+        bindSubBoxGroup('suit');
+
+        const inspCv = $('cvInspCard');
+        const inspNormPt = (e) => {
+            const r = inspCv.getBoundingClientRect();
+            const cx = (e.clientX - r.left) * (inspCv.width / Math.max(1, r.width));
+            const cy = (e.clientY - r.top) * (inspCv.height / Math.max(1, r.height));
+            return {
+                x: Math.max(0, Math.min(1, (cx - 4) / 104)),
+                y: Math.max(0, Math.min(1, (cy - 4) / 132))
+            };
+        };
+        inspCv.addEventListener('contextmenu', (e) => e.preventDefault());
+        inspCv.addEventListener('mousedown', (e) => {
+            if (!isFrozen || selectedCandIdx < 0 || !candidates[selectedCandIdx] || candidates[selectedCandIdx].saved) return;
+            e.preventDefault();
+            const pt = inspNormPt(e);
+            const target = (e.button === 2 || e.shiftKey) ? 'suit' : inspDrawMode;
+            inspDrag = { target, sx: pt.x, sy: pt.y, x: pt.x, y: pt.y, w: 0, h: 0 };
+        });
+        window.addEventListener('mousemove', (e) => {
+            if (!inspDrag || activeTab !== 'label') return;
+            const pt = inspNormPt(e);
+            inspDrag.x = Math.min(inspDrag.sx, pt.x);
+            inspDrag.y = Math.min(inspDrag.sy, pt.y);
+            inspDrag.w = Math.abs(pt.x - inspDrag.sx);
+            inspDrag.h = Math.abs(pt.y - inspDrag.sy);
+            if (inspDrag.w >= 0.08 && inspDrag.h >= 0.08) {
+                const c = candidates[selectedCandIdx];
+                if (c && !c.saved) {
+                    const boxArr = clampSubBox([inspDrag.x, inspDrag.y, inspDrag.w, inspDrag.h]);
+                    const prev = c.customAnchors || {};
+                    applyCustomSubBoxesToSelectedCandidate({
+                        rank: inspDrag.target === 'rank' ? boxArr : (prev.rank || null),
+                        suit: inspDrag.target === 'suit' ? boxArr : (prev.suit || null)
+                    }, false);
+                }
+            } else {
+                renderInspector(true);
+            }
+        });
+        window.addEventListener('mouseup', () => {
+            if (!inspDrag) return;
+            const d = inspDrag;
+            inspDrag = null;
+            if (d.w >= 0.08 && d.h >= 0.08 && selectedCandIdx >= 0 && candidates[selectedCandIdx] && !candidates[selectedCandIdx].saved) {
+                const c = candidates[selectedCandIdx];
+                const boxArr = clampSubBox([d.x, d.y, d.w, d.h]);
+                const prev = c.customAnchors || {};
+                applyCustomSubBoxesToSelectedCandidate({
+                    rank: d.target === 'rank' ? boxArr : (prev.rank || null),
+                    suit: d.target === 'suit' ? boxArr : (prev.suit || null)
+                }, false);
+            } else {
+                renderInspector(true);
+            }
+        });
+
+        if ($('btnFlipRank180')) {
+            $('btnFlipRank180').addEventListener('click', () => {
+                if (!isFrozen || selectedCandIdx < 0 || !candidates[selectedCandIdx] || candidates[selectedCandIdx].saved) return;
+                const c = candidates[selectedCandIdx];
+                const cur = !!(c.feats && c.feats.rankInverted);
+                const prev = c.customFlip || {};
+                applyCustomSubBoxesToSelectedCandidate(undefined, true, { rank: !cur, suit: prev.suit });
+            });
+        }
+        if ($('btnFlipSuit180')) {
+            $('btnFlipSuit180').addEventListener('click', () => {
+                if (!isFrozen || selectedCandIdx < 0 || !candidates[selectedCandIdx] || candidates[selectedCandIdx].saved) return;
+                const c = candidates[selectedCandIdx];
+                const cur = !!(c.feats && c.feats.suitInverted);
+                const prev = c.customFlip || {};
+                applyCustomSubBoxesToSelectedCandidate(undefined, true, { rank: prev.rank, suit: !cur });
+            });
+        }
+
+        if ($('btnResetCardSubBox')) {
+            $('btnResetCardSubBox').addEventListener('click', () => {
+                applyCustomSubBoxesToSelectedCandidate(null, false, null);
+            });
+        }
+
+        // Zone Sub-Box Anchor Lock
+        $('btnSaveZoneAnchor').addEventListener('click', async () => {
+            if (selectedCandIdx < 0 || !candidates[selectedCandIdx]) return;
+            const c = candidates[selectedCandIdx];
+            const boxes = readSubBoxesFromSliders();
+            const zk = activeModelType === 'classic'
+                ? ((c.zone === 'dealer' || c.zone === 'dealerFelt') ? 'dealerFelt' : 'seat')
+                : c.zone;
+            config.anchors[zk] = {
+                rank: boxes.rank,
+                suit: boxes.suit
+            };
+            await saveConfigToDisk();
+            detectCandidatesOnFrozenFrame();
+        });
+        $('btnClearZoneAnchor').addEventListener('click', async () => {
+            for (const k of Object.keys(config.anchors)) config.anchors[k] = null;
+            await saveConfigToDisk();
+            if (isFrozen) detectCandidatesOnFrozenFrame();
+        });
+
+        // Tab 3 Filters & Interactive Sample Inspector / Editor
+        ['fltGalleryMode', 'fltGalleryRank', 'fltGallerySuit'].forEach(id => {
+            $(id).addEventListener('change', renderSampleGalleryOnly);
+        });
+        if ($('btnDedupDataset')) $('btnDedupDataset').addEventListener('click', deduplicateDatasetSamples);
+        $('btnGoTrainFromDataset').addEventListener('click', () => switchTab('train'));
+
+        if ($('btnCloseSampleEditor')) $('btnCloseSampleEditor').addEventListener('click', closeSampleEditor);
+        document.querySelectorAll('#editDrawModeGroup .seg-btn').forEach(btn => {
+            btn.addEventListener('click', () => {
+                editDrawMode = btn.dataset.draw === 'suit' ? 'suit' : 'rank';
+                document.querySelectorAll('#editDrawModeGroup .seg-btn').forEach(b => b.classList.toggle('active', b === btn));
+            });
+        });
+
+        const editCv = $('cvEditPatch');
+        if (editCv) {
+            const editNormPt = (e) => {
+                const r = editCv.getBoundingClientRect();
+                const cx = (e.clientX - r.left) * (editCv.width / Math.max(1, r.width));
+                const cy = (e.clientY - r.top) * (editCv.height / Math.max(1, r.height));
+                return {
+                    x: Math.max(0, Math.min(1, (cx - 4) / 104)),
+                    y: Math.max(0, Math.min(1, (cy - 4) / 132))
+                };
+            };
+            editCv.addEventListener('contextmenu', (e) => e.preventDefault());
+            editCv.addEventListener('mousedown', (e) => {
+                if (!editingSampleId || !editPatchLoaded) return;
+                e.preventDefault();
+                const pt = editNormPt(e);
+                const target = (e.button === 2 || e.shiftKey) ? 'suit' : editDrawMode;
+                editDrag = { target, sx: pt.x, sy: pt.y, x: pt.x, y: pt.y, w: 0, h: 0 };
+            });
+            window.addEventListener('mousemove', (e) => {
+                if (!editDrag || activeTab !== 'dataset') return;
+                const pt = editNormPt(e);
+                editDrag.x = Math.min(editDrag.sx, pt.x);
+                editDrag.y = Math.min(editDrag.sy, pt.y);
+                editDrag.w = Math.abs(pt.x - editDrag.sx);
+                editDrag.h = Math.abs(pt.y - editDrag.sy);
+                if (editDrag.w >= 0.08 && editDrag.h >= 0.08) {
+                    const boxArr = clampSubBox([editDrag.x, editDrag.y, editDrag.w, editDrag.h]);
+                    const prev = editCustomAnchors || {};
+                    editCustomAnchors = {
+                        rank: editDrag.target === 'rank' ? boxArr : (prev.rank || null),
+                        suit: editDrag.target === 'suit' ? boxArr : (prev.suit || null)
+                    };
+                    reextractEditingSample();
+                } else {
+                    renderSampleEditor();
+                }
+            });
+            window.addEventListener('mouseup', () => {
+                if (!editDrag) return;
+                const d = editDrag;
+                editDrag = null;
+                if (d.w >= 0.08 && d.h >= 0.08) {
+                    const boxArr = clampSubBox([d.x, d.y, d.w, d.h]);
+                    const prev = editCustomAnchors || {};
+                    editCustomAnchors = {
+                        rank: d.target === 'rank' ? boxArr : (prev.rank || null),
+                        suit: d.target === 'suit' ? boxArr : (prev.suit || null)
+                    };
+                    reextractEditingSample();
+                } else {
+                    renderSampleEditor();
+                }
+            });
+        }
+
+        if ($('btnEditFlipRank180')) {
+            $('btnEditFlipRank180').addEventListener('click', () => {
+                if (!editingSampleId || !editPatchLoaded) return;
+                const cur = editReextractedFeats ? !!editReextractedFeats.rankInverted : !!(editCustomFlip && editCustomFlip.rank);
+                const prev = editCustomFlip || {};
+                editCustomFlip = { rank: !cur, suit: prev.suit };
+                reextractEditingSample();
+            });
+        }
+        if ($('btnEditFlipSuit180')) {
+            $('btnEditFlipSuit180').addEventListener('click', () => {
+                if (!editingSampleId || !editPatchLoaded) return;
+                const cur = editReextractedFeats ? !!editReextractedFeats.suitInverted : !!(editCustomFlip && editCustomFlip.suit);
+                const prev = editCustomFlip || {};
+                editCustomFlip = { rank: prev.rank, suit: !cur };
+                reextractEditingSample();
+            });
+        }
+        if ($('btnEditAutoExtract')) {
+            $('btnEditAutoExtract').addEventListener('click', () => {
+                if (!editingSampleId || !editPatchLoaded) return;
+                editCustomAnchors = null;
+                editCustomFlip = null;
+                reextractEditingSample();
+            });
+        }
+        if ($('selEditSuit')) $('selEditSuit').addEventListener('change', renderSampleEditor);
+        if ($('chkEditNegative')) {
+            $('chkEditNegative').addEventListener('change', () => {
+                if ($('chkEditNegative').checked) {
+                    if ($('selEditRank')) $('selEditRank').value = '';
+                    if ($('selEditSuit')) $('selEditSuit').value = '';
+                }
+                renderSampleEditor();
+            });
+        }
+        if ($('btnSaveSampleEdit')) {
+            $('btnSaveSampleEdit').addEventListener('click', async () => {
+                const sm = editingSampleId ? (dataset.samples || []).find(x => x.id === editingSampleId) : null;
+                if (!sm) return;
+                const isNeg = !!($('chkEditNegative') && $('chkEditNegative').checked);
+                const rVal = isNeg ? '' : ($('selEditRank') ? $('selEditRank').value : sm.rank);
+                const sVal = isNeg ? '' : ($('selEditSuit') ? $('selEditSuit').value : sm.suit);
+                if (!isNeg && !rVal && !sVal) {
+                    alert('Select a Rank or Suit (or check NOT A CARD) before saving.');
+                    return;
+                }
+                sm.isNegative = isNeg;
+                sm.rank = rVal;
+                sm.suit = sVal;
+                if (editReextractedFeats) {
+                    const round4 = (arr) => Array.from(arr, v => Math.round(v * 10000) / 10000);
+                    const roundBox = (bx) => bx ? {
+                        x: Math.round(bx.x * 1000) / 1000,
+                        y: Math.round(bx.y * 1000) / 1000,
+                        w: Math.round(bx.w * 1000) / 1000,
+                        h: Math.round(bx.h * 1000) / 1000
+                    } : null;
+                    const f = editReextractedFeats;
+                    sm.rank20x24 = f.rank20x24 ? round4(f.rank20x24) : sm.rank20x24;
+                    sm.suit16x16 = f.suit16x16 ? round4(f.suit16x16) : sm.suit16x16;
+                    sm.rankFeat = f.rankFeat ? round4(f.rankFeat) : sm.rankFeat;
+                    sm.suitFeat = f.suitFeat ? round4(f.suitFeat) : sm.suitFeat;
+                    sm.validFeat = f.validFeat ? round4(f.validFeat) : sm.validFeat;
+                    sm.rankBox = roundBox(f.rankBox);
+                    sm.suitBox = roundBox(f.suitBox);
+                    sm.rankInverted = !!f.rankInverted;
+                    sm.suitInverted = !!f.suitInverted;
+                    sm.customAnchors = editCustomAnchors ? JSON.parse(JSON.stringify(editCustomAnchors)) : null;
+                    sm.customFlip = editCustomFlip ? Object.assign({}, editCustomFlip) : null;
+                    editPreviewBoxes = { rankBox: sm.rankBox, suitBox: sm.suitBox };
+                    editReextractedFeats = null;
+                }
+                fixedSampleIds.add(sm.id);
+                await saveDatasetToDisk();
+                renderCoverageAndGallery();
+                setDiskBadge('Fix Saved ✓ (Retrain Needed)', true);
+                renderSampleEditor();
+            });
+        }
+        if ($('btnDeleteSampleEdit')) {
+            $('btnDeleteSampleEdit').addEventListener('click', async () => {
+                const sid = editingSampleId;
+                const sm = sid ? (dataset.samples || []).find(x => x.id === sid) : null;
+                if (!sm) return;
+                closeSampleEditor();
+                fixedSampleIds.delete(sid);
+                dataset.samples = dataset.samples.filter(x => x.id !== sid);
+                if (sm.patchFile) {
+                    fetch(`/api/scanner/${activeModelType}/patches/${encodeURIComponent(sm.patchFile)}`, { method: 'DELETE' }).catch(() => {});
+                }
+                await saveDatasetToDisk();
+                renderCoverageAndGallery();
+            });
+        }
+        if ($('btnEditGoRetrain')) {
+            $('btnEditGoRetrain').addEventListener('click', () => switchTab('train'));
+        }
+        if ($('btnBannerGoRetrain')) {
+            $('btnBannerGoRetrain').addEventListener('click', () => switchTab('train'));
+        }
+
+        // Tab 4 Training & Benchmark
+        $('btnRunTraining').addEventListener('click', runModelTraining);
+        $('btnPublishModel').addEventListener('click', publishTrainedModel);
+        $('btnRunClipBenchmark').addEventListener('click', runDeterministicClipBenchmark);
+        $('btnDeleteClip').addEventListener('click', async () => {
+            const id = $('selSavedClip').value;
+            if (!id) return;
+            await fetch(`/api/scanner/${activeModelType}/clips/${encodeURIComponent(id)}`, { method: 'DELETE' });
+            savedClipIds = savedClipIds.filter(x => x !== id);
+            populateSavedClipsDropdown();
+        });
+
+        // Fast Keyboard Labeling Shortcuts in Tab 2
+        window.addEventListener('keydown', (e) => {
+            if (e.target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(e.target.tagName)) return;
+            if (e.key === ' ') {
+                e.preventDefault();
+                if (activeTab !== 'label') switchTab('label');
+                toggleFreeze();
+                return;
+            }
+            if (activeTab !== 'label' || !isFrozen) return;
+
+            if (e.key === 'Tab' || e.key === ']' || e.key === '[') {
+                const unsavedIndices = candidates.map((c, i) => (c.saved ? -1 : i)).filter(i => i >= 0);
+                if (unsavedIndices.length === 0) return;
+                e.preventDefault();
+                const delta = (e.key === '[' || e.shiftKey) ? -1 : 1;
+                const pos = unsavedIndices.indexOf(selectedCandIdx);
+                const nextPos = pos < 0 ? 0 : (pos + delta + unsavedIndices.length) % unsavedIndices.length;
+                selectedCandIdx = unsavedIndices[nextPos];
+                renderFrozenLabelCanvas();
+                renderCandidateStrip();
+                renderInspector();
+                return;
+            }
+            if (selectedCandIdx < 0 || !candidates[selectedCandIdx] || candidates[selectedCandIdx].saved) return;
+            const cand = candidates[selectedCandIdx];
+
+            if (e.key === 'n' || e.key === 'N') {
+                e.preventDefault();
+                cand.isNegative = !cand.isNegative;
+                renderFrozenLabelCanvas();
+                renderCandidateStrip();
+                renderInspector();
+                return;
+            }
+            if (SUIT_KEYS[e.key]) {
+                e.preventDefault();
+                cand.isNegative = false;
+                cand.labelSuit = SUIT_KEYS[e.key];
+                renderFrozenLabelCanvas();
+                renderCandidateStrip();
+                renderInspector();
+                return;
+            }
+            if (RANK_KEYS[e.key]) {
+                e.preventDefault();
+                cand.isNegative = false;
+                cand.labelRank = RANK_KEYS[e.key];
+                renderFrozenLabelCanvas();
+                renderCandidateStrip();
+                renderInspector();
+                return;
+            }
+            if (e.key === 'Enter') {
+                e.preventDefault();
+                saveSelectedCandidateToDisk();
+            }
+        });
+    }
+
+    bindAllEvents();
+    loadModelStateFromDisk(activeModelType);
+})();

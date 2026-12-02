@@ -850,6 +850,447 @@ function testSplitHandShearAndDimmedPeer(ctx) {
         assert(dets[2].shearSlope > 0.10 && dets[3].shearSlope > 0.10, 'Right split hand un-sheared positively');
     }
     console.log('  [PASS] Split-hand perspective un-shear (Left / vs Right \\), smaller split scale & bright+dimmed peer detection verified');
+
+    // Regression test: Red digit ('6') touching BOTH top & left edges of Card #2 in a 2-card Player fan
+    // walls off the top-left white triangle from cMask — walk-left MUST recover the full Card #2 width!
+    {
+        const s = createRgba(240, 140, [24, 28, 32]);
+        drawInfiniteCard(s, 240, 140, 50, 62, 46, 54, '7', 'D', 240);
+        // Card #2 (6♦) at (74, 42): stamp red '6' right near top-left border (y0+1, x0+1) to wall off the corner!
+        fillRect(s, 240, 140, 74, 42, 46, 54, [242, 242, 244]);
+        stampRank(s, 240, 140, 75, 43, '6', 2, [215, 34, 42]);
+        // Extend red ink across top & left border 1px so 4-connected white mask walls off the corner just like real 6♦
+        fillRect(s, 240, 140, 74, 48, 3, 4, [215, 34, 42]);
+        fillRect(s, 240, 140, 79, 42, 4, 2, [215, 34, 42]);
+        stampSuitPip(s, 240, 140, 74 + 46 * 0.72, 42 + 11, 6.2, 'D', [215, 34, 42]);
+
+        const dets = M.detectInfinitePlayerZone(s, 240, 140, 800, 560, hydratedInf, infCfg, {});
+        assert.strictEqual(dets.length, 2, `Expected 2 cards in [7D + top-edge 6D], got ${dets.length}`);
+        const c6 = dets[1];
+        assert(c6.box.x <= 76 && c6.box.w >= 43, `6♦ box must not clip top-left '6' (got x=${c6.box.x}, w=${c6.box.w})`);
+        assert.strictEqual(`${c6.rank}${c6.suit}`, '6D', `Expected full 6D recognition, got ${c6.rank}${c6.suit}`);
+        console.log('  [PASS] Top-left border-touching digit (6♦) corner recovery verified (full box, exact 6D)');
+    }
+
+    // Regression test: Single slanted left-split card (2♦ leaning '/') right after clicking Split
+    // must stay ONE single card (never false-split into 2 boxes even when refGameH underestimates zoom!)
+    {
+        const s = createRgba(zw, zh, [24, 28, 32]);
+        blitShearedCard(s, 48, 52, 46, 54, '2', 'D', 240, -0.20, 79);
+        blitShearedCard(s, 200, 52, 46, 54, '2', 'S', 240, +0.20, 79);
+        for (const testRefH of [560, 720, 920]) {
+            const dets = M.detectInfinitePlayerZone(s, zw, zh, testRefH * 1.77, testRefH, hydratedInf, infCfg, {});
+            assert.strictEqual(dets.length, 2, `Expected exactly 2 cards for 1-vs-1 Split [2D | 2S] at refH=${testRefH}, got ${dets.length}: ${JSON.stringify(dets.map(d => d.rank + d.suit))}`);
+            assert.deepStrictEqual(dets.map(d => `${d.rank}${d.suit}`), ['2D', '2S'], `Expected [2D, 2S] at refH=${testRefH}`);
+        }
+        console.log('  [PASS] Single-card 1-vs-1 Split [2♦ | 2♠] never false-splits across zoom levels (refH 560..920)');
+    }
+
+    // Regression test: 4-card Right Split Hand with flat/small-step 4th card (exact user screenshot:
+    // Left [2♦, 7♠] + Right [2♣, 2♦, 9♦, 10♣] where 10♣ steps almost horizontally right with dy = -3px!)
+    {
+        const s = createRgba(360, 170, [24, 28, 32]);
+        const blitCard = (x0, y0, cw, ch, rank, suit, slope, yRef) => {
+            const tmp = createRgba(cw, ch, [24, 28, 34]);
+            drawInfiniteCard(tmp, cw, ch, 0, 0, cw, ch, rank, suit, 240);
+            const isRed = (suit === 'H' || suit === 'D');
+            const ink = isRed ? [215, 34, 42] : [24, 27, 33];
+            // Subtle left card drop-shadow border (matching Evolution 2D overlay)
+            for (let y = 1; y < ch - 1; y++) {
+                const li = (y * cw + 0) * 4;
+                tmp[li] = 178; tmp[li + 1] = 180; tmp[li + 2] = 184;
+            }
+            stampSuitPip(tmp, cw, ch, cw * 0.24, ch * 0.76, 5.2, suit, ink);
+            const py0 = Math.max(0, Math.floor(ch * 0.76 - 6)), py1 = Math.min(ch - 1, Math.ceil(ch * 0.76 + 6));
+            const px0 = Math.max(0, Math.floor(cw * 0.24 - 6)), px1 = Math.min(cw - 1, Math.ceil(cw * 0.24 + 6));
+            const subCopy = new Uint8ClampedArray(tmp);
+            for (let py = py0; py <= py1; py++) {
+                for (let px = px0; px <= px1; px++) {
+                    const si = ((py1 - (py - py0)) * cw + (px1 - (px - px0))) * 4;
+                    const di = (py * cw + px) * 4;
+                    tmp[di] = subCopy[si]; tmp[di + 1] = subCopy[si + 1]; tmp[di + 2] = subCopy[si + 2];
+                }
+            }
+            for (let y = 0; y < ch; y++) {
+                const ty = y0 + y;
+                if (ty < 0 || ty >= 170) continue;
+                const sxShift = slope * (ty - yRef);
+                for (let x = 0; x < cw; x++) {
+                    const tx = Math.round(x0 + x + sxShift);
+                    if (tx < 0 || tx >= 360) continue;
+                    const si = (y * cw + x) * 4, di = (ty * 360 + tx) * 4;
+                    s[di] = tmp[si]; s[di + 1] = tmp[si + 1]; s[di + 2] = tmp[si + 2]; s[di + 3] = 255;
+                }
+            }
+        };
+        // Left split hand (2 cards, '/' slope -0.18): 2♦ + 7♠
+        blitCard(28, 86, 44, 48, '2', 'D', -0.18, 88);
+        blitCard(48, 68, 44, 48, '7', 'S', -0.18, 88);
+        // Right split hand (4 cards, '\' slope +0.18): 2♣, 2♦, 9♦, and flat-stepped 10♣ (dy = -3px!)
+        blitCard(168, 92, 44, 48, '2', 'C', +0.18, 88);
+        blitCard(188, 74, 44, 48, '2', 'D', +0.18, 88);
+        blitCard(208, 56, 44, 48, '9', 'D', +0.18, 88);
+        blitCard(228, 53, 44, 48, '10', 'C', +0.18, 88);
+
+        const dets = M.detectInfinitePlayerZone(s, 360, 170, 1480, 920, hydratedInf, infCfg, {});
+        const lbls = dets.map(d => `${d.rank}${d.suit}`);
+        assert.strictEqual(dets.length, 6, `Expected 6 cards (2 Left + 4 Right with 10C tail), got ${dets.length}: ${JSON.stringify(lbls)}`);
+        assert.deepStrictEqual(lbls, ['2D', '7S', '2C', '2D', '9D', '10C'], `Expected exact split 2+4 cards, got ${JSON.stringify(lbls)}`);
+
+        // Regression test: 3+4 Split Hand [2♦, 7♠, 10♠ | 2♣, 2♦, 9♦, 10♣] (exact user screenshot)
+        // Must NEVER over-split 10♠ on Left or shrink box width/height on either hand across zoom levels!
+        blitCard(68, 50, 44, 48, '10', 'S', -0.18, 88);
+        for (const testRefH of [720, 820, 920]) {
+            const dets34 = M.detectInfinitePlayerZone(s, 360, 170, testRefH * 1.77, testRefH, hydratedInf, infCfg, {});
+            const lbls34 = dets34.map(d => `${d.rank}${d.suit}`);
+            assert.strictEqual(dets34.length, 7, `Expected 7 cards (3 Left + 4 Right) at refH=${testRefH}, got ${dets34.length}: ${JSON.stringify(lbls34)}`);
+            assert.deepStrictEqual(lbls34, ['2D', '7S', '10S', '2C', '2D', '9D', '10C'], `Expected exact split 3+4 cards at refH=${testRefH}, got ${JSON.stringify(lbls34)}`);
+            for (const d of dets34) {
+                assert(d.box.w >= 38 && d.box.h >= 44, `Card ${d.rank}${d.suit} box must remain full-size at refH=${testRefH}, got ${d.box.w}x${d.box.h}`);
+            }
+        }
+        console.log('  [PASS] Split 2+4 & 3+4 hands with horizontal-tail 4th card [2♦,7♠,10♠ | 2♣,2♦,9♦,10♣] verified (full-size boxes across zoom)');
+    }
+
+    // Regression test: Up to 6 cards (Six Card Charlie) on BOTH Left & Right Split hands AND Normal hand!
+    {
+        const drawShadowCard = (dst, W, H, x0, y0, cw, ch, rank, suit, slope, yRef) => {
+            const tmp = createRgba(cw, ch, [24, 28, 34]);
+            drawInfiniteCard(tmp, cw, ch, 0, 0, cw, ch, rank, suit, 240);
+            const isRed = (suit === 'H' || suit === 'D');
+            const ink = isRed ? [215, 34, 42] : [24, 27, 33];
+            for (let y = 1; y < ch - 1; y++) {
+                const li = (y * cw) * 4;
+                tmp[li] = 176; tmp[li + 1] = 178; tmp[li + 2] = 182;
+            }
+            stampSuitPip(tmp, cw, ch, cw * 0.24, ch * 0.76, 5.2, suit, ink);
+            const py0 = Math.max(0, Math.floor(ch * 0.76 - 6)), py1 = Math.min(ch - 1, Math.ceil(ch * 0.76 + 6));
+            const px0 = Math.max(0, Math.floor(cw * 0.24 - 6)), px1 = Math.min(cw - 1, Math.ceil(cw * 0.24 + 6));
+            const subCopy = new Uint8ClampedArray(tmp);
+            for (let py = py0; py <= py1; py++) {
+                for (let px = px0; px <= px1; px++) {
+                    const si = ((py1 - (py - py0)) * cw + (px1 - (px - px0))) * 4;
+                    const di = (py * cw + px) * 4;
+                    tmp[di] = subCopy[si]; tmp[di + 1] = subCopy[si + 1]; tmp[di + 2] = subCopy[si + 2];
+                }
+            }
+            for (let y = 0; y < ch; y++) {
+                const ty = y0 + y;
+                if (ty < 0 || ty >= H) continue;
+                const sxShift = slope ? slope * (ty - yRef) : 0;
+                for (let x = 0; x < cw; x++) {
+                    const tx = Math.round(x0 + x + sxShift);
+                    if (tx < 0 || tx >= W) continue;
+                    const si = (y * cw + x) * 4, di = (ty * W + tx) * 4;
+                    dst[di] = tmp[si]; dst[di + 1] = tmp[si + 1]; dst[di + 2] = tmp[si + 2]; dst[di + 3] = 255;
+                }
+            }
+        };
+
+        // A. Normal 6-card hand (3 diagonal climb + 3 horizontal tail = 6 cards)
+        const nw = 320, nh = 180;
+        const norm6 = createRgba(nw, nh, [24, 28, 32]);
+        const normSeq = [
+            ['A', 'S', 40, 106], ['2', 'H', 61, 86], ['3', 'C', 82, 66],
+            ['4', 'D', 103, 63], ['5', 'S', 124, 60], ['6', 'H', 145, 57]
+        ];
+        for (const [r, su, x, y] of normSeq) drawShadowCard(norm6, nw, nh, x, y, 46, 52, r, su, 0, 90);
+        const detNorm6 = M.detectInfinitePlayerZone(norm6, nw, nh, 1280, 760, hydratedInf, infCfg, {});
+        assert.strictEqual(detNorm6.length, 6, `Expected 6 cards in Normal 6-card fan, got ${detNorm6.length}: ${JSON.stringify(detNorm6.map(d => d.rank + d.suit))}`);
+        assert.deepStrictEqual(detNorm6.map(d => `${d.rank}${d.suit}`), ['AS', '2H', '3C', '4D', '5S', '6H']);
+
+        // B. Normal 6-card 2-row stack (3 cards on Row 1 + 3 cards on Row 2)
+        const stack6 = createRgba(nw, nh, [24, 28, 32]);
+        const row1 = [['2', 'C', 60, 96], ['3', 'D', 82, 96], ['4', 'H', 104, 96]];
+        const row2 = [['5', 'S', 60, 42], ['A', 'D', 82, 42], ['6', 'C', 104, 42]];
+        for (const [r, su, x, y] of row1) drawShadowCard(stack6, nw, nh, x, y, 46, 52, r, su, 0, 90);
+        // Subtle horizontal seam shadow between Row 1 and Row 2
+        fillRect(stack6, nw, nh, 60, 94, 92, 2, [130, 134, 140]);
+        for (const [r, su, x, y] of row2) drawShadowCard(stack6, nw, nh, x, y, 46, 52, r, su, 0, 90);
+        const detStack6 = M.detectInfinitePlayerZone(stack6, nw, nh, 1280, 760, hydratedInf, infCfg, {});
+        assert.strictEqual(detStack6.length, 6, `Expected 6 cards in Normal 3+3 stacked hand, got ${detStack6.length}: ${JSON.stringify(detStack6.map(d => d.rank + d.suit))}`);
+        assert.deepStrictEqual(detStack6.map(d => `${d.rank}${d.suit}`).sort(), ['2C', '3D', '4H', '5S', '6C', 'AD']);
+
+        // C. Both Split Hands with 6 cards EACH (Left '/' 6 cards + Right '\' 6 cards = 12 cards!)
+        const sw = 440, sh = 180;
+        const split6x6 = createRgba(sw, sh, [24, 28, 32]);
+        const left6 = [
+            ['2', 'D', 20, 102], ['3', 'S', 40, 84], ['4', 'H', 60, 66],
+            ['5', 'C', 80, 63], ['A', 'H', 100, 60], ['6', 'S', 120, 57]
+        ];
+        const right6 = [
+            ['2', 'C', 220, 102], ['3', 'H', 240, 84], ['4', 'S', 260, 66],
+            ['5', 'D', 280, 63], ['A', 'C', 300, 60], ['10', 'S', 320, 57]
+        ];
+        for (const [r, su, x, y] of left6) drawShadowCard(split6x6, sw, sh, x, y, 44, 48, r, su, -0.18, 90);
+        for (const [r, su, x, y] of right6) drawShadowCard(split6x6, sw, sh, x, y, 44, 48, r, su, +0.18, 90);
+        const detSplit6 = M.detectInfinitePlayerZone(split6x6, sw, sh, 1480, 920, hydratedInf, infCfg, {});
+        assert.strictEqual(detSplit6.length, 12, `Expected 12 cards in 6-vs-6 Split hands, got ${detSplit6.length}: ${JSON.stringify(detSplit6.map(d => d.rank + d.suit))}`);
+        assert.deepStrictEqual(
+            detSplit6.map(d => `${d.rank}${d.suit}`),
+            ['2D', '3S', '4H', '5C', 'AH', '6S', '2C', '3H', '4S', '5D', 'AC', '10S']
+        );
+        console.log('  [PASS] Up to 6-card hands verified: Normal 6-card fan, Normal 3+3 stack, and 6-vs-6 Left+Right Split (12/12 exact)');
+    }
+
+    // Regression test: Hard Min Box Conf cutoff drops <50% boxes in live play while keepLowConf preserves Tab 2 labeling
+    {
+        const s = createRgba(240, 140, [24, 28, 32]);
+        // Draw a white card-sized rectangle containing a noisy non-rank blob (scores well below 50% rank conf)
+        fillRect(s, 240, 140, 90, 40, 46, 52, [242, 242, 244]);
+        fillRect(s, 240, 140, 96, 46, 12, 12, [24, 27, 33]);
+        fillRect(s, 240, 140, 118, 48, 9, 9, [24, 27, 33]);
+
+        const strictCfg = M.mergeConfig('infinite', { tracker: { minBoxConf: 0.50 } });
+        const liveDets = M.detectInfinitePlayerZone(s, 240, 140, 1280, 760, hydratedInf, strictCfg, {});
+        const labelDets = M.detectInfinitePlayerZone(s, 240, 140, 1280, 760, hydratedInf, strictCfg, { keepLowConf: true });
+        assert(labelDets.length === 1, `Tab 2 keepLowConf must still show low-conf box for labeling, got ${labelDets.length}`);
+        if (labelDets[0].rankConf < 0.50 || (labelDets[0].pipConf || labelDets[0].suitConf) < 0.50) {
+            assert.strictEqual(liveDets.length, 0, `Live minBoxConf=0.50 must drop <50% box, got ${liveDets.length}`);
+        }
+        // Raising minBoxConf above a real card's confidence drops it; setting 0 disables cutoff
+        const sReal = createRgba(240, 140, [24, 28, 32]);
+        drawInfiniteCard(sReal, 240, 140, 90, 40, 46, 52, '7', 'H', 240);
+        const ok50 = M.detectInfinitePlayerZone(sReal, 240, 140, 1280, 760, hydratedInf, strictCfg, {});
+        assert.strictEqual(ok50.length, 1, 'Clean 7H must pass minBoxConf=0.50');
+        const hiCfg = M.mergeConfig('infinite', { tracker: { minBoxConf: 0.999 } });
+        const drop999 = M.detectInfinitePlayerZone(sReal, 240, 140, 1280, 760, hydratedInf, hiCfg, {});
+        assert.strictEqual(drop999.length, 0, 'minBoxConf=0.999 must drop boxes below 99.9%');
+        const keep999 = M.detectInfinitePlayerZone(sReal, 240, 140, 1280, 760, hydratedInf, hiCfg, { keepLowConf: true });
+        assert.strictEqual(keep999.length, 1, 'keepLowConf=true must keep box even when minBoxConf=0.999');
+        console.log('  [PASS] Min Box Conf live cutoff (drop < threshold, keepLowConf for Tab 2) verified');
+    }
+
+    // Regression test: Steady Hole lock-in, Flicker/Rejection Resistance (minBoxConf=0.80),
+    // live card cropRgba snapshot & bidirectional Hole<->Player dedup (including Q♥,Q♥ pair)
+    {
+        const cfgFlicker = M.mergeConfig('infinite', {
+            tracker: { confirmFrames: 5, minBoxConf: 0.80, rankConfMin: 0.80, suitConfMin: 0.82 }
+        });
+        const trk = M.createInfiniteSlotTracker(() => cfgFlicker, () => hydratedInf);
+        const hw = 90, hh = 90;
+        const emptyH = createRgba(hw, hh, [28, 26, 24]);
+        const cardH = createRgba(hw, hh, [28, 26, 24]);
+        drawInfiniteCard(cardH, hw, hh, 18, 16, 46, 54, 'Q', 'H', 240);
+        // White card paper still present in Hole, but glyph area temporarily obscured/rejected (minBoxConf=0.80 dip!)
+        const occludedCardH = createRgba(hw, hh, [28, 26, 24]);
+        fillRect(occludedCardH, hw, hh, 18, 16, 46, 54, [238, 238, 240]);
+
+        let now = 2000;
+        const emitted = [];
+        // Card sits in Hole for ~1.5s while flickering between crisp frames, rejected frames, and a brief 140ms shadow dip!
+        // MUST commit ONLY ONCE (ZERO same-card duplicates!).
+        for (let f = 0; f < 6; f++) { now += 55; emitted.push(...trk.stepHole(cardH, hw, hh, now, {})); }
+        for (let f = 0; f < 4; f++) { now += 55; emitted.push(...trk.stepHole(occludedCardH, hw, hh, now, {})); }
+        for (let f = 0; f < 6; f++) { now += 55; emitted.push(...trk.stepHole(cardH, hw, hh, now, {})); }
+        // Brief 120ms empty dip (< holeEmptyClearMs=320ms) then card still there -> STILL MUST NOT re-trigger!
+        for (let f = 0; f < 2; f++) { now += 60; emitted.push(...trk.stepHole(emptyH, hw, hh, now, {})); }
+        for (let f = 0; f < 6; f++) { now += 55; emitted.push(...trk.stepHole(cardH, hw, hh, now, {})); }
+        // Now card exits and hole stays empty for 2.4s -> single Hole emit releases at ~1.9s with live cropRgba!
+        for (let f = 0; f < 40; f++) { now += 60; emitted.push(...trk.stepHole(emptyH, hw, hh, now, {})); }
+
+        assert.strictEqual(emitted.length, 1, `Flickering/occluded card in Hole with minBoxConf=0.80 MUST emit exactly 1 card, got ${emitted.length}`);
+        assert.strictEqual(`${emitted[0].rank}${emitted[0].suit}`, 'QH', `Expected QH from Hole, got ${emitted[0].rank}${emitted[0].suit}`);
+        assert(emitted[0].cropRgba && emitted[0].cropW >= 40 && emitted[0].cropH >= 48, 'Hole emit must carry live card cropRgba snapshot');
+        let whitePx = 0;
+        for (let i = 0; i < emitted[0].cropRgba.length; i += 4) {
+            if (emitted[0].cropRgba[i] > 200 && emitted[0].cropRgba[i + 1] > 200 && emitted[0].cropRgba[i + 2] > 200) whitePx++;
+        }
+        assert(whitePx >= 500, `Expected real card pixels in Hole cropRgba, got only ${whitePx} white px`);
+
+        // Player overlay confirms THAT SAME Q♥ AFTER Hole already emitted -> ZERO duplicate!
+        const pw = 220, ph = 160;
+        const playerQH = createRgba(pw, ph, [28, 26, 24]);
+        drawInfiniteCard(playerQH, pw, ph, 44, 68, 46, 54, 'Q', 'H', 240);
+        for (let f = 0; f < 8; f++) {
+            now += 70;
+            const pr = trk.stepOverlayZone('player', playerQH, pw, ph, 800, 560, now, {});
+            emitted.push(...pr.emitted);
+        }
+        assert.strictEqual(emitted.length, 1, `Delayed Player overlay for same Q♥ MUST NOT duplicate Hole emit, got ${emitted.length}: ${JSON.stringify(emitted.map(e => e.rank + e.suit))}`);
+
+        // Real 2nd Q♥ (8-deck pair!) slides over Hole -> Player overlay confirms at ~1.1s (BEFORE 1.9s Hole delay expires!)
+        // -> Overlay absorbs pending Hole emit and emits ONCE (total 2, ZERO duplicates!)
+        for (let f = 0; f < 6; f++) {
+            now += 55;
+            emitted.push(...trk.stepHole(cardH, hw, hh, now, {}));
+        }
+        const playerPairQH = new Uint8ClampedArray(playerQH);
+        drawInfiniteCard(playerPairQH, pw, ph, 68, 48, 46, 54, 'Q', 'H', 242);
+        for (let f = 0; f < 36; f++) {
+            now += 65;
+            emitted.push(...trk.stepHole(emptyH, hw, hh, now, {}));
+            if (f >= 8) {
+                const pr = trk.stepOverlayZone('player', playerPairQH, pw, ph, 800, 560, now, {});
+                emitted.push(...pr.emitted);
+            }
+        }
+        assert.strictEqual(emitted.length, 2, `Real 2nd Q♥ pair (Hole -> Player absorbed before 1.9s) must emit total 2 cards (0 duplicates), got ${emitted.length}: ${JSON.stringify(emitted.map(e => e.rank + e.suit))}`);
+        console.log('  [PASS] Steady Hole lock-in (0 flicker/minBoxConf duplicates), live cropRgba & bidirectional Hole<->Player dedup verified');
+    }
+
+    // 10. Tab 1 Calibration Controls Respected (paperLumMin, paperSatMax, rankConfMin, suitConfMin)
+    {
+        const pw = 220, ph = 160;
+        // 10a. paperLumMin genuinely shifts Player zone luminance cutoff (no hard clamp at 176..206)
+        const midCard = createRgba(pw, ph, [28, 26, 24]);
+        drawInfiniteCard(midCard, pw, ph, 54, 58, 46, 54, '8', 'S', 188);
+        const cfgLowLum = M.createDefaultConfig('infinite');
+        cfgLowLum.colorCalib.paperLumMin = 150;
+        cfgLowLum.tracker.minBoxConf = 0;
+        const detLow = M.detectInfinitePlayerZone(midCard, pw, ph, 800, 560, ctx.infModel, cfgLowLum, {});
+        assert.strictEqual(detLow.length, 1, `paperLumMin=150 should detect 188-lum Player card, got ${detLow.length}`);
+
+        const cfgHighLum = M.createDefaultConfig('infinite');
+        cfgHighLum.colorCalib.paperLumMin = 216;
+        cfgHighLum.tracker.minBoxConf = 0;
+        const detHigh = M.detectInfinitePlayerZone(midCard, pw, ph, 800, 560, ctx.infModel, cfgHighLum, {});
+        assert.strictEqual(detHigh.length, 0, `paperLumMin=216 must reject 188-lum Player card, got ${detHigh.length}`);
+
+        // 10b. paperSatMax genuinely controls Player zone saturation tolerance
+        const warmCard = createRgba(pw, ph, [28, 26, 24]);
+        drawInfiniteCard(warmCard, pw, ph, 54, 58, 46, 54, 'K', 'H', 230);
+        // Tint white card paper slightly warm (saturation ~48)
+        for (let i = 0; i < warmCard.length; i += 4) {
+            if (warmCard[i] > 200 && warmCard[i + 1] > 200 && warmCard[i + 2] > 200) {
+                warmCard[i + 1] = Math.max(0, warmCard[i + 1] - 12);
+                warmCard[i + 2] = Math.max(0, warmCard[i + 2] - 48);
+            }
+        }
+        const cfgStrictSat = M.createDefaultConfig('infinite');
+        cfgStrictSat.colorCalib.paperSatMax = 24;
+        cfgStrictSat.tracker.minBoxConf = 0;
+        const detStrictSat = M.detectInfinitePlayerZone(warmCard, pw, ph, 800, 560, ctx.infModel, cfgStrictSat, {});
+        assert.strictEqual(detStrictSat.length, 0, `paperSatMax=24 must reject sat=48 warm paper, got ${detStrictSat.length}`);
+
+        const cfgWideSat = M.createDefaultConfig('infinite');
+        cfgWideSat.colorCalib.paperSatMax = 68;
+        cfgWideSat.tracker.minBoxConf = 0;
+        const detWideSat = M.detectInfinitePlayerZone(warmCard, pw, ph, 800, 560, ctx.infModel, cfgWideSat, {});
+        assert.strictEqual(detWideSat.length, 1, `paperSatMax=68 should accept sat=48 warm paper, got ${detWideSat.length}`);
+
+        // 10c. rankConfMin & suitConfMin respected in classification & fallback
+        const cfgStrictConf = M.createDefaultConfig('infinite');
+        cfgStrictConf.tracker.minBoxConf = 0;
+        cfgStrictConf.tracker.rankConfMin = 1.01;
+        cfgStrictConf.tracker.suitConfMin = 1.01;
+        const detStrictConf = M.detectInfinitePlayerZone(midCard, pw, ph, 800, 560, ctx.infModel, cfgStrictConf, {});
+        assert.strictEqual(detStrictConf.length, 1, 'Card box stays detected when minBoxConf=0');
+        assert.strictEqual(detStrictConf[0].rank, '', `rankConfMin=1.01 must withhold rank, got "${detStrictConf[0].rank}"`);
+        assert.strictEqual(detStrictConf[0].suit, 'B', `suitConfMin=1.01 must fall back black suit to "B", got "${detStrictConf[0].suit}"`);
+
+        console.log('  [PASS] Tab 1 calibration thresholds (paperLumMin, paperSatMax, rankConfMin, suitConfMin) respected end-to-end');
+    }
+
+    // 11. Split-Hand Relocation Anti-Duplicate Test (Center Pair -> Far Left/Right Split -> Hit -> Real 8-Deck Duplicate)
+    {
+        const cfgSplit = M.mergeConfig('infinite', {
+            tracker: { confirmFrames: 3, emptyClearMs: 550, minBoxConf: 0.50 }
+        });
+        const trk = M.createInfiniteSlotTracker(() => cfgSplit, () => hydratedInf);
+        const dw = 180, dh = 120;
+        const dealerUp = createRgba(dw, dh, [24, 28, 34]);
+        drawInfiniteCard(dealerUp, dw, dh, 28, 30, 44, 58, 'A', 'D', 240);
+
+        const emptyP = createRgba(zw, zh, [24, 28, 34]);
+
+        // Phase A: Initial center pair [2♦, 2♠] dealt in center of Player zone
+        const centerPair = createRgba(zw, zh, [24, 28, 34]);
+        blitShearedCard(centerPair, 126, 62, 46, 56, '2', 'D', 240, 0, 62);
+        blitShearedCard(centerPair, 152, 44, 46, 56, '2', 'S', 242, 0, 44);
+
+        let now = 1000;
+        const playerEmits = [];
+        for (let f = 0; f < 6; f++) {
+            now += 70;
+            trk.stepOverlayZone('dealer', dealerUp, dw, dh, 960, 720, now, {});
+            playerEmits.push(...trk.stepOverlayZone('player', centerPair, zw, zh, 960, 720, now, {}).emitted);
+        }
+        assert.deepStrictEqual(
+            playerEmits.map(c => `${c.rank}${c.suit}`).sort(),
+            ['2D', '2S'],
+            `Initial center pair must emit [2D, 2S], got ${JSON.stringify(playerEmits.map(c => c.rank + c.suit))}`
+        );
+
+        // Brief 800ms split transition gap while Dealer up-card is STILL active -> Player slots MUST survive!
+        for (let f = 0; f < 12; f++) {
+            now += 70;
+            trk.stepOverlayZone('dealer', dealerUp, dw, dh, 960, 720, now, {});
+            playerEmits.push(...trk.stepOverlayZone('player', emptyP, zw, zh, 960, 720, now, {}).emitted);
+        }
+
+        // Phase B: Player SPLITS! Both cards jump far apart to Left (slanted '/', smaller) & Right (slanted '\', smaller & dimmed)!
+        const splitFrame = createRgba(zw, zh, [24, 28, 34]);
+        blitShearedCard(splitFrame, 30, 88, 38, 42, '2', 'D', 238, -0.22, 88);
+        blitShearedCard(splitFrame, 246, 88, 38, 42, '2', 'S', 148, +0.22, 88);
+        for (let f = 0; f < 8; f++) {
+            now += 70;
+            trk.stepOverlayZone('dealer', dealerUp, dw, dh, 960, 720, now, {});
+            playerEmits.push(...trk.stepOverlayZone('player', splitFrame, zw, zh, 960, 720, now, {}).emitted);
+        }
+        assert.strictEqual(
+            playerEmits.length, 2,
+            `Splitting [2D, 2S] far Left/Right MUST produce ZERO duplicates (expected 2 total), got ${playerEmits.length}: ${JSON.stringify(playerEmits.map(c => c.rank + c.suit))}`
+        );
+
+        // Phase C: Left split hand receives Hit #1 (7♠) -> MUST emit ONLY 7♠ (total 3)!
+        const splitHit1 = createRgba(zw, zh, [24, 28, 34]);
+        blitShearedCard(splitHit1, 30, 88, 38, 42, '2', 'D', 238, -0.22, 88);
+        blitShearedCard(splitHit1, 56, 62, 38, 42, '7', 'S', 240, -0.22, 62);
+        blitShearedCard(splitHit1, 246, 88, 38, 42, '2', 'S', 148, +0.22, 88);
+        for (let f = 0; f < 8; f++) {
+            now += 70;
+            trk.stepOverlayZone('dealer', dealerUp, dw, dh, 960, 720, now, {});
+            playerEmits.push(...trk.stepOverlayZone('player', splitHit1, zw, zh, 960, 720, now, {}).emitted);
+        }
+        assert.strictEqual(
+            playerEmits.length, 3,
+            `Hit 7♠ on split hand must emit exactly 1 new card (total 3), got ${playerEmits.length}: ${JSON.stringify(playerEmits.map(c => c.rank + c.suit))}`
+        );
+        assert.strictEqual(`${playerEmits[2].rank}${playerEmits[2].suit}`, '7S', '3rd emitted card must be 7♠');
+
+        // Phase D: Left split hand receives a REAL 2nd 2♦ (8-deck shoe!) -> MUST emit 2♦ (total 4)!
+        const splitHit2 = createRgba(zw, zh, [24, 28, 34]);
+        blitShearedCard(splitHit2, 30, 88, 38, 42, '2', 'D', 238, -0.22, 88);
+        blitShearedCard(splitHit2, 56, 62, 38, 42, '7', 'S', 240, -0.22, 62);
+        blitShearedCard(splitHit2, 82, 36, 38, 42, '2', 'D', 242, -0.22, 36);
+        blitShearedCard(splitHit2, 246, 88, 38, 42, '2', 'S', 148, +0.22, 88);
+        for (let f = 0; f < 8; f++) {
+            now += 70;
+            trk.stepOverlayZone('dealer', dealerUp, dw, dh, 960, 720, now, {});
+            playerEmits.push(...trk.stepOverlayZone('player', splitHit2, zw, zh, 960, 720, now, {}).emitted);
+        }
+        assert.strictEqual(
+            playerEmits.length, 4,
+            `Real 2nd 2♦ drawn onto split hand MUST emit (total 4), got ${playerEmits.length}: ${JSON.stringify(playerEmits.map(c => c.rank + c.suit))}`
+        );
+        assert.strictEqual(`${playerEmits[3].rank}${playerEmits[3].suit}`, '2D', '4th emitted card must be real 2nd 2♦');
+
+        // Phase E: Identical same-suit pair split [8♥, 8♥] -> 0 duplicates on split!
+        const trkSame = M.createInfiniteSlotTracker(() => cfgSplit, () => hydratedInf);
+        const center8H = createRgba(zw, zh, [24, 28, 34]);
+        blitShearedCard(center8H, 126, 62, 46, 56, '8', 'H', 240, 0, 62);
+        blitShearedCard(center8H, 152, 44, 46, 56, '8', 'H', 242, 0, 44);
+        const split8H = createRgba(zw, zh, [24, 28, 34]);
+        blitShearedCard(split8H, 30, 88, 38, 42, '8', 'H', 238, -0.22, 88);
+        blitShearedCard(split8H, 246, 88, 38, 42, '8', 'H', 148, +0.22, 88);
+        const sameEmits = [];
+        let t2 = 1000;
+        for (let f = 0; f < 6; f++) {
+            t2 += 70;
+            sameEmits.push(...trkSame.stepOverlayZone('player', center8H, zw, zh, 960, 720, t2, {}).emitted);
+        }
+        for (let f = 0; f < 8; f++) {
+            t2 += 70;
+            sameEmits.push(...trkSame.stepOverlayZone('player', split8H, zw, zh, 960, 720, t2, {}).emitted);
+        }
+        assert.strictEqual(
+            sameEmits.length, 2,
+            `Identical-suit split [8H, 8H] MUST emit exactly 2 total (0 duplicates), got ${sameEmits.length}: ${JSON.stringify(sameEmits.map(c => c.rank + c.suit))}`
+        );
+
+        console.log('  [PASS] Split-hand relocation anti-duplicate ([2♦,2♠] & [8♥,8♥] split -> 0 dups, hits + real 8-deck 2♦ emitted)');
+    }
 }
 
 async function main() {

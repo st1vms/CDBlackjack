@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Blackjack CD Advantage Engine</title>
-    <link rel="stylesheet" href="style.css?v=28">
+    <link rel="stylesheet" href="style.css?v=29">
 </head>
 <body class="wf-stream preset-infinite">
     <div class="app">
@@ -108,12 +108,12 @@
                         <button type="button" class="act-btn act-danger" id="btnScanStop" disabled title="Stop screen capture or video stream">Stop</button>
                     </div>
                     <div class="scanner-modes">
-                        <div class="seg-group" title="Confirm Queue recognizes full Rank + Suit and queues each card for confirmation (never auto-feeds). Paired Queue pairs scanned suits with typed ranks. Suit Auto counts suits only.">
-                            <button type="button" class="seg-btn active" id="btnSyncConfirm">Confirm Queue</button>
+                        <div class="seg-group" title="Auto Queue counts full Rank + Suit immediately into stats while letting you cancel (✕/⊘) or edit any card from the queue. Paired Queue pairs scanned suits with typed ranks. Suit Auto counts suits only.">
+                            <button type="button" class="seg-btn active" id="btnSyncConfirm">Auto Queue</button>
                             <button type="button" class="seg-btn" id="btnSyncPaired">Paired</button>
                             <button type="button" class="seg-btn" id="btnSyncAuto">Suit Auto</button>
                         </div>
-                        <button type="button" class="act-btn act-played" id="btnConfirmAllQueue" disabled title="Confirm all queued Rank+Suit detections into the engine (Shift+C)">Confirm All (⇧C)</button>
+                        <button type="button" class="act-btn act-played" id="btnConfirmAllQueue" disabled title="Clear all counted chips from the queue (and count any pending ones) (Shift+C)">Clear / OK (⇧C)</button>
                         <div class="seg-group" title="4-Suit classifies ♠ ♣ ♥ ♦ with automatic Red/Black fallback when uncertain. R/B Only tracks strictly Red vs Black.">
                             <button type="button" class="seg-btn active" id="btnTier4Suit">4-Suit + R/B</button>
                             <button type="button" class="seg-btn" id="btnTierColor">R/B Only</button>
@@ -670,8 +670,94 @@
                 </label>
             </div>
             <div class="calib-hint" id="calibHintText">Step 1: Drag over the 16:9 YouTube video player or game iframe (or click "Auto-Detect Player" / "Snap 16:9").</div>
-            <div class="calib-canvas-wrap">
-                <canvas id="scannerCalibCanvas"></canvas>
+            <div class="calib-body-grid">
+                <div class="calib-canvas-col">
+                    <div class="calib-overlay-bar">
+                        <span class="calib-overlay-lbl">Overlay View:</span>
+                        <div class="seg-group" id="calibDebugViewGroup">
+                            <button type="button" class="seg-btn active" data-dbg="normal">Live Boxes + Predictions</button>
+                            <button type="button" class="seg-btn" data-dbg="white">White Card Mask</button>
+                            <button type="button" class="seg-btn" data-dbg="ink">Red / Black Ink Mask</button>
+                        </div>
+                        <span class="sb-suit-mode" id="calibDiskBadge" style="margin-left:auto;">Synced to config.json</span>
+                    </div>
+                    <div class="calib-canvas-wrap">
+                        <canvas id="scannerCalibCanvas"></canvas>
+                    </div>
+                </div>
+                <aside class="calib-tune-panel">
+                    <div class="calib-tune-hdr">
+                        <h3>Color, Geometry &amp; Thresholds</h3>
+                        <span class="calib-tune-model" id="calibCfgModelTag">infinite</span>
+                    </div>
+                    <p class="calib-tune-note">Shared live with Trainer Studio (<code>data/scanner/<span id="calibCfgModelPath">infinite</span>/config.json</code>).</p>
+                    <div class="calib-slider-grid">
+                        <label class="calib-slider-item">
+                            <span class="calib-slider-hdr"><span>Paper Lum Min</span><b id="calibValPaperLum">178</b></span>
+                            <input type="range" id="calibSldPaperLum" min="130" max="230" step="2" value="178">
+                        </label>
+                        <label class="calib-slider-item">
+                            <span class="calib-slider-hdr"><span>Paper Sat Max</span><b id="calibValPaperSat">44</b></span>
+                            <input type="range" id="calibSldPaperSat" min="18" max="75" step="1" value="44">
+                        </label>
+                        <label class="calib-slider-item">
+                            <span class="calib-slider-hdr"><span>Redness Cutoff</span><b id="calibValRedness">30</b></span>
+                            <input type="range" id="calibSldRedness" min="14" max="60" step="1" value="30">
+                        </label>
+                        <label class="calib-slider-item">
+                            <span class="calib-slider-hdr"><span>Black Contrast Off</span><b id="calibValBlackOff">44</b></span>
+                            <input type="range" id="calibSldBlackOff" min="24" max="85" step="2" value="44">
+                        </label>
+                        <label class="calib-slider-item">
+                            <span class="calib-slider-hdr"><span>Red Ink Ratio Min</span><b id="calibValRedRatio">0.38</b></span>
+                            <input type="range" id="calibSldRedRatio" min="0.25" max="0.60" step="0.01" value="0.38">
+                        </label>
+                        <label class="calib-slider-item">
+                            <span class="calib-slider-hdr"><span>Suit Conf Min</span><b id="calibValSuitConf">0.65</b></span>
+                            <input type="range" id="calibSldSuitConf" min="0.40" max="0.92" step="0.02" value="0.65">
+                        </label>
+                        <label class="calib-slider-item">
+                            <span class="calib-slider-hdr"><span>Rank Conf Min</span><b id="calibValRankConf">0.50</b></span>
+                            <input type="range" id="calibSldRankConf" min="0.30" max="0.90" step="0.02" value="0.50">
+                        </label>
+                        <label class="calib-slider-item">
+                            <span class="calib-slider-hdr"><span>Card Validator Min</span><b id="calibValCardConf">0.50</b></span>
+                            <input type="range" id="calibSldCardConf" min="0.25" max="0.85" step="0.02" value="0.50">
+                        </label>
+                        <label class="calib-slider-item calib-slider-span" title="Live-play hard cutoff: hide and ignore any detection whose Rank or Suit confidence is below this value (0.00 = off).">
+                            <span class="calib-slider-hdr"><span>Min Box Conf</span><b id="calibValMinBoxConf">0.50</b></span>
+                            <input type="range" id="calibSldMinBoxConf" min="0.00" max="0.90" step="0.02" value="0.50">
+                        </label>
+                    </div>
+                    <div id="calibClassicSeatsBox" style="display:none; margin-top:10px;">
+                        <div class="calib-subhdr">7-Seat Nominal Card Tilt Angles (S7 → S1)</div>
+                        <div class="calib-slider-grid" id="calibClassicSeatsGrid"></div>
+                    </div>
+                    <div id="calibInfiniteHoleBox" class="calib-hole-opts">
+                        <label class="scan-chk" title="Enable/disable Fast Hole center scanner and live hole detection">
+                            <input type="checkbox" id="chkCalibMonitorHole" checked>
+                            <span>Enable Fast Center Hole Zone (Infinite)</span>
+                        </label>
+                        <label class="scan-chk" title="Automatically pause Fast Hole while the PLACE YOUR BETS bar is visible to prevent discard re-scans">
+                            <input type="checkbox" id="chkCalibPauseHoleOnBets" checked>
+                            <span>Pause Hole on <strong>PLACE YOUR BETS</strong> bar</span>
+                        </label>
+                        <div class="calib-slider-grid" style="margin-top:4px;">
+                            <label class="calib-slider-item" title="Number of crisp settled frames required in Hole before locking in a card (higher = fewer flickers/duplicates)">
+                                <span class="calib-slider-hdr"><span>Hole Frames</span><b id="calibValHoleFrames">4</b></span>
+                                <input type="range" id="calibSldHoleFrames" min="2" max="8" step="1" value="4">
+                            </label>
+                            <label class="calib-slider-item" title="Wait time before emitting a Hole-only card so crisp Dealer/Player overlays absorb duplicates first">
+                                <span class="calib-slider-hdr"><span>Hole Delay (ms)</span><b id="calibValHoleDelay">1900</b></span>
+                                <input type="range" id="calibSldHoleDelay" min="800" max="3500" step="100" value="1900">
+                            </label>
+                        </div>
+                    </div>
+                    <div class="calib-tune-actions">
+                        <button type="button" class="act-btn act-primary" id="btnCalibSaveConfig">Save Calibration</button>
+                        <button type="button" class="act-btn" id="btnCalibResetThresholds" title="Reset color &amp; confidence thresholds to preset defaults">Reset Thresholds</button>
+                    </div>
+                </aside>
             </div>
             <div class="scanner-modal-ftr">
                 <button type="button" class="act-btn act-primary" id="btnCalibDone">Start Scanning</button>
@@ -679,8 +765,8 @@
         </div>
     </div>
 
-    <script src="scanner_model.js?v=45"></script>
-    <script src="scanner.js?v=45"></script>
-    <script src="app.js?v=45"></script>
+    <script src="scanner_model.js?v=58"></script>
+    <script src="scanner.js?v=58"></script>
+    <script src="app.js?v=58"></script>
 </body>
 </html>

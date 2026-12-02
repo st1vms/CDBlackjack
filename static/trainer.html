@@ -4,8 +4,8 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Scanner Trainer Studio — Blackjack CD Engine</title>
-    <link rel="stylesheet" href="style.css?v=28">
-    <link rel="stylesheet" href="trainer.css?v=35">
+    <link rel="stylesheet" href="style.css?v=29">
+    <link rel="stylesheet" href="trainer.css?v=36">
 </head>
 <body>
     <div class="trainer-app">
@@ -70,7 +70,7 @@
         <nav class="trainer-tabs">
             <button type="button" class="tr-tab-btn active" data-tab="capture">1. Capture &amp; Calibrate</button>
             <button type="button" class="tr-tab-btn" data-tab="label">2. Freeze-Frame &amp; Label</button>
-            <button type="button" class="tr-tab-btn" data-tab="dataset">3. Dataset &amp; Coverage</button>
+            <button type="button" class="tr-tab-btn" data-tab="dataset">3. Dataset &amp; Coverage <span class="tab-new-pill" id="tabDatasetNewBadge" style="display:none;"></span></button>
             <button type="button" class="tr-tab-btn" data-tab="train">4. Train &amp; Dedup Benchmark</button>
         </nav>
 
@@ -154,6 +154,10 @@
                             <span class="tr-slider-hdr"><span>Card Validator Min</span><b id="valCardConf">0.50</b></span>
                             <input type="range" id="sldCardConf" min="0.25" max="0.85" step="0.02" value="0.50">
                         </label>
+                        <label class="tr-slider-item" title="Live-play hard cutoff: hide and ignore any detection whose Rank or Suit confidence is below this value (0.00 = off). Tab 2 Freeze-Frame still shows low-confidence boxes with dashed borders so you can label them.">
+                            <span class="tr-slider-hdr"><span>Min Box Conf</span><b id="valMinBoxConf">0.50</b></span>
+                            <input type="range" id="sldMinBoxConf" min="0.00" max="0.90" step="0.02" value="0.50">
+                        </label>
                     </div>
 
                     <div id="classicSeatsAngleBox" style="display:none; margin-top:12px;">
@@ -170,6 +174,16 @@
                             <input type="checkbox" id="chkTrPauseHoleOnBets" checked>
                             <span>Pause Hole on <strong>PLACE YOUR BETS</strong> bar (stops dealer discard re-scans)</span>
                         </label>
+                        <div class="tr-slider-grid" style="margin-top:8px;">
+                            <label class="tr-slider-item" title="Number of crisp settled frames required in Hole before locking in a card (higher = fewer flickers/duplicates)">
+                                <span class="tr-slider-hdr"><span>Hole Frames</span><b id="valHoleFrames">4</b></span>
+                                <input type="range" id="sldHoleFrames" min="2" max="8" step="1" value="4">
+                            </label>
+                            <label class="tr-slider-item" title="Wait time before emitting a Hole-only card so crisp Dealer/Player overlays absorb duplicates first">
+                                <span class="tr-slider-hdr"><span>Hole Delay (ms)</span><b id="valHoleDelay">1900</b></span>
+                                <input type="range" id="sldHoleDelay" min="800" max="3500" step="100" value="1900">
+                            </label>
+                        </div>
                     </div>
 
                     <div class="tr-toolbar" style="margin-top:14px;">
@@ -352,6 +366,8 @@
                     <h2 style="margin:0; margin-right:12px;">Persisted Sample Gallery</h2>
                     <select id="fltGalleryMode" class="pen-select">
                         <option value="all">All Samples</option>
+                        <option value="live_new">New Live Imports (Needs Review)</option>
+                        <option value="live_all">All Live Session Imports</option>
                         <option value="errors">Validation Errors Only</option>
                         <option value="neg">NOT A CARD (Negatives)</option>
                         <option value="pos">Positive Cards Only</option>
@@ -427,11 +443,20 @@
                             </div>
                             <div class="tr-toolbar">
                                 <button type="button" class="act-btn act-primary" id="btnSaveSampleEdit">Save Changes to Disk</button>
+                                <button type="button" class="act-btn act-played" id="btnMarkSampleReviewed" style="display:none;" title="Keep this imported live sample as-is and clear its New Live highlight">Looks Good ✓</button>
                                 <button type="button" class="act-btn act-danger" id="btnDeleteSampleEdit">Delete Sample</button>
                                 <button type="button" class="act-btn needs-retrain" id="btnEditGoRetrain" style="display:none; margin-left:auto;">Retrain Model Now →</button>
                             </div>
                             <div id="lblEditFixStatus" style="margin-top:8px; font-size:0.78rem; color:var(--green); font-weight:600; display:none;"></div>
                         </div>
+                    </div>
+                </div>
+
+                <div id="liveReviewBannerTab3" class="live-review-banner" style="display:none;">
+                    <span id="lblLiveReviewText"><strong>New live-session imports</strong> waiting for review.</span>
+                    <div class="quick-actions">
+                        <button type="button" class="act-btn" id="btnFilterNewLive">Show Only New Live</button>
+                        <button type="button" class="act-btn act-played" id="btnMarkAllLiveReviewed">Mark All Reviewed ✓</button>
                     </div>
                 </div>
 
@@ -569,7 +594,7 @@
         </div>
     </div>
 
-    <script src="scanner_model.js?v=45"></script>
-    <script src="trainer.js?v=45"></script>
+    <script src="scanner_model.js?v=58"></script>
+    <script src="trainer.js?v=58"></script>
 </body>
 </html>

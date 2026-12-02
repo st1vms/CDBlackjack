@@ -92,6 +92,7 @@
     );
 
     let lastOverlayTickMs = 0;
+    let lastHoleTickMs = 0;
     let lastBetTickMs = 0;
     let bettingPhaseActive = false;
     let bettingPhaseColor = 'none';
@@ -181,19 +182,57 @@
                     modelMeta[mType] = { trained: false, rankSamples: 0, suitSamples: 0, rankValAcc: null, suitValAcc: null, trainedAt: null };
                 }
             }
+            if (calibOpen) {
+                syncModalControls();
+                renderCalibrationPreview();
+            }
             notifyUi();
         } catch (_) {}
     }
 
+    let persistConfigTimer = null;
+
+    function setCalibDiskBadge(text, ok) {
+        const el = document.getElementById('calibDiskBadge');
+        if (!el) return;
+        el.textContent = text;
+        el.classList.toggle('live', !!ok);
+    }
+
     async function persistConfigToServer(mType) {
         const target = mType || presetMode;
+        if (persistConfigTimer) {
+            clearTimeout(persistConfigTimer);
+            persistConfigTimer = null;
+        }
+        setCalibDiskBadge('Saving…', false);
         try {
-            await fetch(`/api/scanner/${target}/config`, {
+            const res = await fetch(`/api/scanner/${target}/config`, {
                 method: 'PUT',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify(configs[target])
             });
-        } catch (_) {}
+            if (res.ok) {
+                setCalibDiskBadge('Saved ✓', true);
+                if (broadcastChan) {
+                    try { broadcastChan.postMessage({ modelType: target, kind: 'config' }); } catch (_) {}
+                }
+            } else {
+                setCalibDiskBadge('Save Failed', false);
+            }
+        } catch (_) {
+            setCalibDiskBadge('Save Error', false);
+        }
+    }
+
+    function schedulePersistConfig(mType) {
+        const target = mType || presetMode;
+        setCalibDiskBadge('Unsaved…', false);
+        if (persistConfigTimer) clearTimeout(persistConfigTimer);
+        persistConfigTimer = setTimeout(() => {
+            persistConfigTimer = null;
+            persistConfigToServer(target);
+        }, 220);
     }
 
     async function postInboxFeedback(mType, payload) {
@@ -242,10 +281,31 @@
         bettingPhaseActive = false;
         bettingPhaseColor = 'none';
         lastBetTickMs = 0;
+        lastHoleTickMs = 0;
         confirmQueue = [];
         pairedQueue = [];
         pendingManualRanks = [];
         selectedQueueId = null;
+    }
+
+    const rgbaThumbCanvas = document.createElement('canvas');
+    const rgbaThumbCtx = rgbaThumbCanvas.getContext('2d');
+
+    function makeThumbnailFromRgba(rgba, w, h) {
+        try {
+            if (!rgba || !w || !h) return '';
+            rgbaThumbCanvas.width = w;
+            rgbaThumbCanvas.height = h;
+            const imgData = rgbaThumbCtx.createImageData(w, h);
+            imgData.data.set(rgba);
+            rgbaThumbCtx.putImageData(imgData, 0, 0);
+            thumbCtx.fillStyle = '#141820';
+            thumbCtx.fillRect(0, 0, thumbCanvas.width, thumbCanvas.height);
+            thumbCtx.drawImage(rgbaThumbCanvas, 0, 0, w, h, 1, 1, thumbCanvas.width - 2, thumbCanvas.height - 2);
+            return thumbCanvas.toDataURL('image/png');
+        } catch (_) {
+            return '';
+        }
     }
 
     function makeThumbnailDataUrl(sourceCanvas, box) {
@@ -286,9 +346,14 @@
         pendingManualRanks = pendingManualRanks.filter(m => (now - m.ts) <= 3800);
 
         const cfg = activeConfig();
-        const rankThresh = (cfg.tracker && cfg.tracker.rankConfMin) || 0.50;
-        const predRank = (det.rank && (det.rankConf || 0) >= rankThresh) ? det.rank : (det.rank || '');
-        const predSuit = colorOnlyMode ? det.color : det.suit;
+        const tr = cfg.tracker || {};
+        const rankThresh = typeof tr.rankConfMin === 'number' ? tr.rankConfMin : 0.50;
+        const suitThresh = typeof tr.suitConfMin === 'number' ? tr.suitConfMin : 0.65;
+        const predRank = (det.rank && (det.rankConf || 0) >= rankThresh) ? det.rank : '';
+        let predSuit = colorOnlyMode ? det.color : det.suit;
+        if (!colorOnlyMode && SUITS.includes(predSuit) && (det.suitConf || 0) < suitThresh) {
+            predSuit = det.color || predSuit;
+        }
 
         const item = {
             id: nextDetId++,
@@ -319,9 +384,32 @@
         }
 
         if (syncMode === 'confirm') {
+            // Auto-count recognized Rank+Suit cards immediately into engine stats while keeping
+            // the chip in the live review queue so the user can still Cancel (✕/⊘) or Edit inline!
+            if (RANKS.includes(item.rank)) {
+                const mode = resolveInputModeForDetection(item);
+                sendWs({
+                    type: 'card_input',
+                    clientId: item.id,
+                    mode,
+                    value: item.rank,
+                    suit: item.suit || ''
+                });
+                item.counted = true;
+                item.countedMode = mode;
+                item.boundRank = item.rank;
+            } else {
+                item.counted = false;
+                item.countedMode = '';
+            }
+            item.feedbackLogged = false;
             confirmQueue.push(item);
             if (confirmQueue.length > 24) {
-                confirmQueue.shift();
+                const dropped = confirmQueue.shift();
+                if (dropped && dropped.counted) {
+                    recentDetections.unshift(dropped);
+                    if (recentDetections.length > 10) recentDetections.pop();
+                }
             }
             if (!selectedQueueId && confirmQueue.length > 0) {
                 selectedQueueId = confirmQueue[0].id;
@@ -398,13 +486,26 @@
             selectedQueueId = confirmQueue.length > 0 ? confirmQueue[0].id : null;
         }
 
-        const mode = resolveInputModeForDetection(item);
-        sendWs({
-            type: 'card_input',
-            mode,
-            value: finalRank,
-            suit: finalSuit || ''
-        });
+        const mode = item.countedMode || resolveInputModeForDetection(item);
+        if (!item.counted) {
+            sendWs({
+                type: 'card_input',
+                clientId: item.id,
+                mode,
+                value: finalRank,
+                suit: finalSuit || ''
+            });
+            item.counted = true;
+            item.countedMode = mode;
+        } else if (finalRank !== item.rank || finalSuit !== item.suit) {
+            sendWs({
+                type: 'replace_card',
+                clientId: item.id,
+                mode,
+                value: finalRank,
+                suit: finalSuit || ''
+            });
+        }
 
         item.rank = finalRank;
         item.suit = finalSuit;
@@ -412,7 +513,8 @@
         recentDetections.unshift(item);
         if (recentDetections.length > 10) recentDetections.pop();
 
-        if (wasEdited && item.featsSnapshot) {
+        if (wasEdited && !item.feedbackLogged && item.featsSnapshot) {
+            item.feedbackLogged = true;
             postInboxFeedback(item.modelType || presetMode, {
                 id: `live_fix_${Date.now()}_${item.id}`,
                 source: 'live_correction',
@@ -469,6 +571,45 @@
             item.color = (patch.suit === 'H' || patch.suit === 'D' || patch.suit === 'R') ? 'R' : 'B';
             item.edited = true;
         }
+        if (syncMode === 'confirm' && RANKS.includes(item.rank)) {
+            if (item.counted) {
+                sendWs({
+                    type: 'replace_card',
+                    clientId: item.id,
+                    mode: item.countedMode || resolveInputModeForDetection(item),
+                    value: item.rank,
+                    suit: item.suit || ''
+                });
+            } else {
+                const mode = resolveInputModeForDetection(item);
+                sendWs({
+                    type: 'card_input',
+                    clientId: item.id,
+                    mode,
+                    value: item.rank,
+                    suit: item.suit || ''
+                });
+                item.counted = true;
+                item.countedMode = mode;
+                item.boundRank = item.rank;
+            }
+            if (item.edited && !item.feedbackLogged && item.featsSnapshot) {
+                item.feedbackLogged = true;
+                postInboxFeedback(item.modelType || presetMode, {
+                    id: `live_fix_${Date.now()}_${item.id}`,
+                    source: 'live_correction',
+                    createdAt: new Date().toISOString(),
+                    isNegative: false,
+                    rank: item.rank,
+                    suit: SUITS.includes(item.suit) ? item.suit : '',
+                    predRank: item.rawPredRank,
+                    predSuit: item.rawPredSuit,
+                    zone: item.zone,
+                    thumbUrl: item.thumbUrl,
+                    feats: item.featsSnapshot
+                });
+            }
+        }
         notifyUi();
         return true;
     }
@@ -492,6 +633,14 @@
                 const removed = list.splice(idx, 1)[0];
                 if (selectedQueueId === id) {
                     selectedQueueId = list.length > 0 ? list[0].id : null;
+                }
+                // If already auto-counted into engine stats, immediately revert that exact card!
+                if (removed.counted) {
+                    sendWs({
+                        type: 'undo',
+                        clientId: removed.id,
+                        mode: removed.countedMode || ''
+                    });
                 }
                 if (reason === 'not_card' && removed.featsSnapshot) {
                     postInboxFeedback(removed.modelType || presetMode, {
@@ -673,12 +822,15 @@
             }
         }
 
-        // A. Fast Center Hole path (Infinite preset)
-        if (presetMode === 'infinite' && cfg.monitorHole && cfg.zones.hole) {
+        // A. Fast Center Hole path (Infinite preset, ~22 FPS so inter-frame motion gating sees true slide speed)
+        if (presetMode === 'infinite' && cfg.monitorHole && cfg.zones.hole && (nowMs - lastHoleTickMs >= 45)) {
+            lastHoleTickMs = nowMs;
             const zp = extractZonePixels(gameRect, cfg.zones.hole, holeCanvas, holeCtx, 140);
             const readyHoleCards = infiniteTracker.stepHole(zp.rgba, zp.w, zp.h, nowMs, opts);
             for (const hc of readyHoleCards) {
-                const thumbUrl = makeThumbnailDataUrl(holeCanvas, hc.box || { x: 0, y: 0, w: zp.w, h: zp.h });
+                const thumbUrl = (hc.cropRgba && hc.cropW && hc.cropH)
+                    ? makeThumbnailFromRgba(hc.cropRgba, hc.cropW, hc.cropH)
+                    : makeThumbnailDataUrl(holeCanvas, hc.box || { x: 0, y: 0, w: zp.w, h: zp.h });
                 emitConfirmedCard(hc, 'hole', thumbUrl);
             }
         }
@@ -1183,7 +1335,110 @@
     // --- Interactive Calibration Modal ---
     let calibOpen = false;
     let calibStep = 'crop';
+    let calibDebugMode = 'normal'; // 'normal' | 'white' | 'ink'
     let calibDrag = null;
+
+    function applyCalibDebugShader(ctx, w, h, cfg) {
+        if (calibDebugMode === 'normal') return;
+        const img = ctx.getImageData(0, 0, w, h);
+        const d = img.data;
+        const cc = (cfg && cfg.colorCalib) || {};
+        const lumMin = cc.paperLumMin ?? 178;
+        const satMax = cc.paperSatMax ?? 44;
+        const redMinR = cc.redMinR ?? 100;
+        const rednessMin = cc.rednessMin ?? 30;
+        const blkOff = cc.blackLumOffset ?? 44;
+
+        for (let i = 0; i < d.length; i += 4) {
+            const r = d[i], g = d[i + 1], b = d[i + 2];
+            const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+            const mx = Math.max(r, g, b), mn = Math.min(r, g, b);
+            const isW = lum >= lumMin && (mx - mn) <= satMax;
+            if (calibDebugMode === 'white') {
+                if (isW) { d[i] = 0; d[i + 1] = 230; d[i + 2] = 118; }
+                else { d[i] = r * 0.22; d[i + 1] = g * 0.22; d[i + 2] = b * 0.22; }
+            } else if (calibDebugMode === 'ink') {
+                const redness = r - Math.max(g, b);
+                const isR = r >= redMinR && redness >= rednessMin && lum < 215;
+                const isB = lum <= (230 - blkOff) && redness < rednessMin - 4 && !(g > r + 12);
+                if (isR) { d[i] = 255; d[i + 1] = 55; d[i + 2] = 75; }
+                else if (isB) { d[i] = 56; d[i + 1] = 189; d[i + 2] = 248; }
+                else if (isW) { d[i] = 235; d[i + 1] = 238; d[i + 2] = 244; }
+                else { d[i] = r * 0.2; d[i + 1] = g * 0.2; d[i + 2] = b * 0.2; }
+            }
+        }
+        ctx.putImageData(img, 0, 0);
+    }
+
+    function syncCalibTuningControls() {
+        const cfg = activeConfig();
+        const cc = cfg.colorCalib || {};
+        const tr = cfg.tracker || {};
+
+        const tagEl = document.getElementById('calibCfgModelTag');
+        const pathEl = document.getElementById('calibCfgModelPath');
+        if (tagEl) tagEl.textContent = presetMode;
+        if (pathEl) pathEl.textContent = presetMode;
+
+        const setSld = (sldId, lblId, val, dec) => {
+            const s = document.getElementById(sldId);
+            const l = document.getElementById(lblId);
+            if (s && val !== undefined) s.value = String(val);
+            if (l && val !== undefined) l.textContent = dec ? Number(val).toFixed(dec) : String(val);
+        };
+        setSld('calibSldPaperLum', 'calibValPaperLum', cc.paperLumMin ?? 178, 0);
+        setSld('calibSldPaperSat', 'calibValPaperSat', cc.paperSatMax ?? 44, 0);
+        setSld('calibSldRedness', 'calibValRedness', cc.rednessMin ?? 30, 0);
+        setSld('calibSldBlackOff', 'calibValBlackOff', cc.blackLumOffset ?? 44, 0);
+        setSld('calibSldRedRatio', 'calibValRedRatio', cc.redRatioRed ?? 0.38, 2);
+        setSld('calibSldSuitConf', 'calibValSuitConf', tr.suitConfMin ?? 0.65, 2);
+        setSld('calibSldRankConf', 'calibValRankConf', tr.rankConfMin ?? 0.50, 2);
+        setSld('calibSldCardConf', 'calibValCardConf', tr.cardConfMin ?? 0.50, 2);
+        setSld('calibSldMinBoxConf', 'calibValMinBoxConf', tr.minBoxConf ?? 0.50, 2);
+        setSld('calibSldHoleFrames', 'calibValHoleFrames', tr.holeConfirmFrames ?? 4, 0);
+        setSld('calibSldHoleDelay', 'calibValHoleDelay', tr.holeEmitDelayMs ?? 1900, 0);
+
+        const isClassic = (presetMode === 'classic');
+        const classicBox = document.getElementById('calibClassicSeatsBox');
+        const infBox = document.getElementById('calibInfiniteHoleBox');
+        if (classicBox) classicBox.style.display = isClassic ? 'block' : 'none';
+        if (infBox) infBox.style.display = isClassic ? 'none' : 'flex';
+
+        if (!isClassic) {
+            const chkHole = document.getElementById('chkCalibMonitorHole');
+            const chkBets = document.getElementById('chkCalibPauseHoleOnBets');
+            if (chkHole) chkHole.checked = !!configs.infinite.monitorHole;
+            if (chkBets) chkBets.checked = configs.infinite.pauseHoleOnBets !== false;
+        } else if (Array.isArray(cfg.seats)) {
+            const grid = document.getElementById('calibClassicSeatsGrid');
+            if (grid) {
+                grid.innerHTML = cfg.seats.map((st, idx) => `
+                    <label class="calib-slider-item">
+                        <span class="calib-slider-hdr"><span>Seat ${st.seat} Angle</span><b id="calibValSeatAng_${idx}">${st.angleDeg}°</b></span>
+                        <input type="range" data-calib-seat-idx="${idx}" min="-45" max="45" step="1" value="${st.angleDeg}">
+                    </label>
+                `).join('');
+                grid.querySelectorAll('input[data-calib-seat-idx]').forEach(inp => {
+                    inp.addEventListener('input', () => {
+                        const idx = parseInt(inp.dataset.calibSeatIdx, 10);
+                        const deg = parseInt(inp.value, 10) || 0;
+                        configs.classic.seats[idx].angleDeg = deg;
+                        const lbl = document.getElementById('calibValSeatAng_' + idx);
+                        if (lbl) lbl.textContent = `${deg}°`;
+                        if (calibStep === 'crop') { calibStep = 'zones'; syncModalControls(); }
+                        classicTracker.reset(true);
+                        renderCalibrationPreview();
+                        schedulePersistConfig('classic');
+                    });
+                    inp.addEventListener('change', () => persistConfigToServer('classic'));
+                });
+            }
+        }
+
+        document.querySelectorAll('#calibDebugViewGroup .seg-btn').forEach(btn => {
+            btn.classList.toggle('active', btn.dataset.dbg === calibDebugMode);
+        });
+    }
 
     function openCalibrationModal() {
         const modal = document.getElementById('scannerModal');
@@ -1214,6 +1469,7 @@
         if (warnEl) warnEl.style.display = streamIsBlack ? 'block' : 'none';
         const btnEmptyFelt = document.getElementById('btnCalibEmptyFelt');
         if (btnEmptyFelt) btnEmptyFelt.style.display = (presetMode === 'classic') ? 'inline-block' : 'none';
+        syncCalibTuningControls();
         const hint = document.getElementById('calibHintText');
         if (hint) {
             hint.textContent = calibStep === 'crop'
@@ -1284,6 +1540,7 @@
             const zw = Math.round(sw * zScale), zh = Math.round(sh * zScale);
             if (canvas.width !== zw || canvas.height !== zh) { canvas.width = zw; canvas.height = zh; }
             ctx.drawImage(dr.el, sx, sy, sw, sh, 0, 0, zw, zh);
+            applyCalibDebugShader(ctx, zw, zh, cfg);
 
             const activeZones = cfg.zones;
             const zoneColors = { dealer: '#38bdf8', player: '#00e676', hole: '#ffa502', bets: '#a855f7', dealerFelt: '#38bdf8', playerArc: '#00e676' };
@@ -1301,44 +1558,62 @@
                 const gameRect = getGameRectPx();
                 if (gameRect) {
                     const bp = extractZonePixels(gameRect, activeZones.bets, zoneCanvas, zoneCtx, 360);
-                    previewBettingInfo = ModelCore.detectInfiniteBettingPhase(bp.rgba, bp.w, bp.h, cfg);
+                    const bDet = ModelCore.detectInfiniteBettingPhase(bp.rgba, bp.w, bp.h, cfg);
+                    previewBettingInfo = Object.assign({ dh: bp.h }, bDet);
                 }
             }
 
+            const placedTags = [];
             for (const key of Object.keys(activeZones)) {
-                if (key === 'hole' && !cfg.monitorHole) continue;
-                if (key === 'bets' && cfg.pauseHoleOnBets === false) continue;
                 const z = activeZones[key];
                 const rx = z[0] * zw, ry = z[1] * zh, rw = z[2] * zw, rh = z[3] * zh;
-                const isBetsActive = (key === 'bets' && previewBettingInfo && previewBettingInfo.active);
-                const isHolePaused = (key === 'hole' && previewBettingInfo && previewBettingInfo.active);
-                const col = isBetsActive ? '#00e676' : (zoneColors[key] || '#38bdf8');
+                const isHoleDisabled = (key === 'hole' && !cfg.monitorHole);
+                const isBetsDisabled = (key === 'bets' && cfg.pauseHoleOnBets === false);
+                const isBetsActive = (key === 'bets' && !isBetsDisabled && previewBettingInfo && previewBettingInfo.active);
+                const isHolePaused = (key === 'hole' && !isHoleDisabled && previewBettingInfo && previewBettingInfo.active);
+                const col = isHoleDisabled
+                    ? 'rgba(255, 165, 2, 0.55)'
+                    : (isBetsDisabled
+                        ? 'rgba(168, 85, 247, 0.50)'
+                        : (isBetsActive ? '#00e676' : (zoneColors[key] || '#38bdf8')));
                 ctx.strokeStyle = col;
-                ctx.lineWidth = isBetsActive ? 2.5 : 2;
-                if (isHolePaused) ctx.setLineDash([5, 4]);
+                ctx.lineWidth = isBetsActive ? 2.5 : ((isHoleDisabled || isBetsDisabled) ? 1.6 : 2);
+                if (isHolePaused || isHoleDisabled || isBetsDisabled) ctx.setLineDash([5, 4]);
                 ctx.strokeRect(rx, ry, rw, rh);
                 ctx.setLineDash([]);
                 ctx.fillStyle = col;
                 ctx.fillRect(rx + rw - 8, ry + rh - 8, 8, 8);
+                if (isBetsActive && previewBettingInfo.barRowY >= 0 && previewBettingInfo.dh > 0) {
+                    const by = ry + (previewBettingInfo.barRowY / previewBettingInfo.dh) * rh;
+                    const bh = Math.max(2, (previewBettingInfo.barH / previewBettingInfo.dh) * rh);
+                    ctx.fillStyle = 'rgba(0, 230, 118, 0.28)';
+                    ctx.fillRect(rx + 2, by, Math.max(4, rw - 4), bh);
+                }
                 ctx.font = 'bold 11px monospace';
                 ctx.textAlign = 'left';
                 let lbl = zoneLabels[key] || key;
-                if (key === 'bets' && previewBettingInfo) {
-                    lbl = previewBettingInfo.active
-                        ? `BETS [ACTIVE · ${previewBettingInfo.barColor.toUpperCase()} ${Math.round(previewBettingInfo.barFrac * 100)}% — HOLE PAUSED]`
-                        : 'PLACE BETS BAR [idle]';
+                if (key === 'bets') {
+                    if (isBetsDisabled) {
+                        lbl = 'PLACE BETS BAR [OFF]';
+                    } else if (previewBettingInfo) {
+                        lbl = previewBettingInfo.active
+                            ? `BETS [ACTIVE · ${previewBettingInfo.barColor.toUpperCase()} ${Math.round(previewBettingInfo.barFrac * 100)}% — HOLE PAUSED]`
+                            : 'PLACE BETS BAR [idle]';
+                    }
+                } else if (isHoleDisabled) {
+                    lbl = 'FAST HOLE [OFF — enable Fast Hole]';
                 } else if (isHolePaused) {
                     lbl = 'FAST HOLE [PAUSED: BETTING]';
                 }
                 ctx.fillText(lbl, rx + 4, Math.max(12, ry - 4));
-                if (key !== 'bets' && !isHolePaused) {
-                    drawLivePreviewDetections(ctx, key, z, zw, zh);
+                if (key !== 'bets' && !isHolePaused && !isHoleDisabled) {
+                    drawLivePreviewDetections(ctx, key, z, zw, zh, placedTags);
                 }
             }
         }
     }
 
-    function drawLivePreviewDetections(ctx, zoneKey, normZone, zw, zh) {
+    function drawLivePreviewDetections(ctx, zoneKey, normZone, zw, zh, sharedPlaced) {
         const gameRect = getGameRectPx();
         if (!gameRect) return;
         const cfg = activeConfig();
@@ -1378,11 +1653,15 @@
             ctx.lineWidth = 1.6;
             ctx.strokeRect(item.x, item.y, item.w, item.h);
         }
-        const placed = [];
+        const placed = sharedPlaced || [];
         ctx.font = 'bold 11px monospace';
+        const showPct = !!(mod && mod.trained && !colorOnlyMode);
         for (const item of boxes) {
             const isRed = (item.c.color === 'R');
-            const lbl = `${item.c.rank || '?'}${SUIT_GLYPHS[item.c.suit] || item.c.suit}`;
+            const rPct = Math.round((item.c.rankConf || 0) * 100);
+            const sPct = Math.round((item.c.pipConf || item.c.suitConf || 0) * 100);
+            const baseLbl = `${item.c.rank || '?'}${SUIT_GLYPHS[item.c.suit] || item.c.suit}`;
+            const lbl = showPct ? `${baseLbl} ${rPct}/${sPct}%` : baseLbl;
             const tw = Math.max(26, Math.ceil(ctx.measureText(lbl).width) + 8);
             const th = 16;
             const clampX = (x) => Math.max(1, Math.min(zw - tw - 1, x));
@@ -1457,14 +1736,17 @@
                 calibDrag = { type: 'crop_new', sx: pt.x, sy: pt.y };
             } else {
                 const activeZones = cfg.zones;
-                for (const key of Object.keys(activeZones)) {
-                    if (key === 'hole' && !cfg.monitorHole) continue;
-                    if (key === 'bets' && cfg.pauseHoleOnBets === false) continue;
+                const visibleKeys = Object.keys(activeZones)
+                    .sort((a, b) => (activeZones[a][2] * activeZones[a][3]) - (activeZones[b][2] * activeZones[b][3]));
+                for (const key of visibleKeys) {
                     const z = activeZones[key];
                     if (Math.abs(pt.x - (z[0] + z[2])) < 0.025 && Math.abs(pt.y - (z[1] + z[3])) < 0.035) {
                         calibDrag = { type: 'resize', key, orig: z.slice(), sx: pt.x, sy: pt.y };
                         return;
                     }
+                }
+                for (const key of visibleKeys) {
+                    const z = activeZones[key];
                     if (pt.x >= z[0] && pt.x <= z[0] + z[2] && pt.y >= z[1] && pt.y <= z[1] + z[3]) {
                         calibDrag = { type: 'move', key, orig: z.slice(), sx: pt.x, sy: pt.y };
                         return;
@@ -1583,6 +1865,10 @@
         const btnAutoFrame = document.getElementById('btnCalibAutoFrame');
         const btnSnap169 = document.getElementById('btnCalibSnap169');
         const btnResetZones = document.getElementById('btnCalibResetZones');
+        const chkCalibHole = document.getElementById('chkCalibMonitorHole');
+        const chkCalibBets = document.getElementById('chkCalibPauseHoleOnBets');
+        const btnCalibSaveCfg = document.getElementById('btnCalibSaveConfig');
+        const btnCalibResetThresh = document.getElementById('btnCalibResetThresholds');
         const btnEmptyFelt = document.getElementById('btnCalibEmptyFelt');
         const btnSaveProf = document.getElementById('btnCalibSaveProfile');
         const selProf = document.getElementById('calibProfileSelect');
@@ -1629,6 +1915,73 @@
             resetZonesToDefault();
             renderCalibrationPreview();
         });
+        if (chkCalibHole) chkCalibHole.addEventListener('change', () => {
+            setMonitorHole(chkCalibHole.checked);
+        });
+        if (chkCalibBets) chkCalibBets.addEventListener('change', () => {
+            setPauseHoleOnBets(chkCalibBets.checked);
+        });
+        if (btnCalibSaveCfg) btnCalibSaveCfg.addEventListener('click', () => {
+            persistConfigToServer(presetMode);
+        });
+        if (btnCalibResetThresh) btnCalibResetThresh.addEventListener('click', () => {
+            const def = ModelCore.createDefaultConfig(presetMode);
+            const cfg = activeConfig();
+            cfg.colorCalib = def.colorCalib;
+            cfg.tracker = def.tracker;
+            infiniteTracker.reset();
+            classicTracker.reset(true);
+            syncModalControls();
+            renderCalibrationPreview();
+            persistConfigToServer(presetMode);
+            notifyUi();
+        });
+        document.querySelectorAll('#calibDebugViewGroup .seg-btn').forEach(btn => {
+            btn.addEventListener('click', () => {
+                calibDebugMode = btn.dataset.dbg || 'normal';
+                if (calibStep === 'crop' && calibDebugMode !== 'normal') calibStep = 'zones';
+                syncModalControls();
+                renderCalibrationPreview();
+            });
+        });
+
+        const bindCalibSlider = (id, lblId, sec, prop, isFloat, dec) => {
+            const el = document.getElementById(id);
+            if (!el) return;
+            el.addEventListener('input', () => {
+                const v = isFloat ? parseFloat(el.value) : parseInt(el.value, 10);
+                const cfg = activeConfig();
+                if (!cfg[sec]) cfg[sec] = {};
+                cfg[sec][prop] = v;
+                if (sec === 'colorCalib' && prop === 'redRatioRed') {
+                    cfg.colorCalib.redRatioBlack = Math.max(0.10, Math.round((v - 0.14) * 100) / 100);
+                }
+                const lbl = document.getElementById(lblId);
+                if (lbl) lbl.textContent = dec ? v.toFixed(dec) : String(v);
+                if (calibStep === 'crop') {
+                    calibStep = 'zones';
+                    syncModalControls();
+                }
+                infiniteTracker.reset();
+                classicTracker.reset(true);
+                renderCalibrationPreview();
+                schedulePersistConfig(presetMode);
+            });
+            el.addEventListener('change', () => {
+                persistConfigToServer(presetMode);
+            });
+        };
+        bindCalibSlider('calibSldPaperLum', 'calibValPaperLum', 'colorCalib', 'paperLumMin', false, 0);
+        bindCalibSlider('calibSldPaperSat', 'calibValPaperSat', 'colorCalib', 'paperSatMax', false, 0);
+        bindCalibSlider('calibSldRedness', 'calibValRedness', 'colorCalib', 'rednessMin', false, 0);
+        bindCalibSlider('calibSldBlackOff', 'calibValBlackOff', 'colorCalib', 'blackLumOffset', false, 0);
+        bindCalibSlider('calibSldRedRatio', 'calibValRedRatio', 'colorCalib', 'redRatioRed', true, 2);
+        bindCalibSlider('calibSldSuitConf', 'calibValSuitConf', 'tracker', 'suitConfMin', true, 2);
+        bindCalibSlider('calibSldRankConf', 'calibValRankConf', 'tracker', 'rankConfMin', true, 2);
+        bindCalibSlider('calibSldCardConf', 'calibValCardConf', 'tracker', 'cardConfMin', true, 2);
+        bindCalibSlider('calibSldMinBoxConf', 'calibValMinBoxConf', 'tracker', 'minBoxConf', true, 2);
+        bindCalibSlider('calibSldHoleFrames', 'calibValHoleFrames', 'tracker', 'holeConfirmFrames', false, 0);
+        bindCalibSlider('calibSldHoleDelay', 'calibValHoleDelay', 'tracker', 'holeEmitDelayMs', false, 0);
         if (btnEmptyFelt) btnEmptyFelt.addEventListener('click', () => {
             captureEmptyClassicFeltNow();
             renderCalibrationPreview();
@@ -1696,6 +2049,21 @@
         configs.infinite.monitorHole = !!flag;
         if (!flag) infiniteTracker.reset();
         persistConfigToServer('infinite');
+        syncModalControls();
+        if (calibOpen) renderCalibrationPreview();
+        notifyUi();
+    }
+
+    function setPauseHoleOnBets(flag) {
+        configs.infinite.pauseHoleOnBets = !!flag;
+        if (!flag) {
+            bettingPhaseActive = false;
+            bettingPhaseColor = 'none';
+            infiniteTracker.setBettingPhase(false, performance.now());
+        }
+        persistConfigToServer('infinite');
+        syncModalControls();
+        if (calibOpen) renderCalibrationPreview();
         notifyUi();
     }
 
@@ -1772,6 +2140,7 @@
         setSyncMode,
         setColorOnlyMode,
         setMonitorHole,
+        setPauseHoleOnBets,
         setLogCorrections,
         selectQueueItem,
         confirmQueueItem,

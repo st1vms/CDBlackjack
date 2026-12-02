@@ -104,7 +104,8 @@
                     conservationRatio: 0.40,
                     cardConfMin: 0.50,
                     suitConfMin: 0.66,
-                    rankConfMin: 0.50
+                    rankConfMin: 0.50,
+                    minBoxConf: 0.50
                 }
             };
         }
@@ -154,7 +155,13 @@
                 cardConfMin: 0.50,
                 suitConfMin: 0.65,
                 rankConfMin: 0.50,
-                holeDedupWindowMs: 3200,
+                minBoxConf: 0.50,
+                holeConfirmFrames: 4,
+                holeSettleMs: 260,
+                holeEmptyClearMs: 320,
+                holeCooldownMs: 1400,
+                holeEmitDelayMs: 1900,
+                holeDedupWindowMs: 3800,
                 bettingHoleGraceMs: 1400
             }
         };
@@ -962,7 +969,10 @@
                 }
                 const bw = bx1 - bx0 + 1;
                 const bh = by1 - by0 + 1;
-                if (bArea >= 5 && bw >= 2 && bh >= 4) {
+                // Ignore 1-2px anti-aliased dark card-edge stripes glued to the outer left/right border
+                // (common on perspective-sheared Split cards after bilinear un-shearing!)
+                const isOuterEdgeStripe = ((bx0 === 0 || bx1 === rw - 1) && bw <= 2);
+                if (!isOuterEdgeStripe && bArea >= 5 && bw >= 2 && bh >= 4) {
                     const holes = countComponentHoles(pixels, bx0, by0, bw, bh);
                     blobs.push({ bx0, by0, bx1, by1, bw, bh, area: bArea, holes, pixels });
                 }
@@ -1783,7 +1793,9 @@
         if (m && m.trained && m.validatorMlp && m.hasNegativeSamples) {
             const vp = mlpForward(m.validatorMlp, feats.validFeat);
             cardProb = vp[1];
-            const minCardConf = typeof o.cardConfMin === 'number' ? o.cardConfMin : (tr.cardConfMin || 0.50);
+            const minCardConf = typeof o.cardConfMin === 'number'
+                ? o.cardConfMin
+                : (typeof tr.cardConfMin === 'number' ? tr.cardConfMin : 0.50);
             if (!o.ignoreValidator && cardProb < minCardConf) {
                 return {
                     rejected: true,
@@ -1895,6 +1907,33 @@
                     ? o.rankConfThreshold
                     : (typeof tr.rankConfMin === 'number' ? tr.rankConfMin : 0.45);
                 rank = (o.rawRank || rankConf >= rankThresh) ? rawRankGuess : '';
+            }
+        }
+
+        // 4. Hard Minimum Recognition Cutoff (live play / Tab 1 preview):
+        // Drop detections below minBoxConf on either Rank or Suit so low-confidence boxes are not drawn or tracked.
+        // Bypassed in colorOnly mode, untrained models, when minBoxConf <= 0, or in Tab 2/3 labeling (keepLowConf).
+        const minBoxConf = typeof o.minBoxConf === 'number'
+            ? o.minBoxConf
+            : (typeof tr.minBoxConf === 'number' ? tr.minBoxConf : 0.50);
+        if (!o.keepLowConf && !o.colorOnly && minBoxConf > 0 && m && m.trained && (m.rankMlp || m._rankProtos)) {
+            if (rankConf < minBoxConf || suitConf < minBoxConf) {
+                return {
+                    rejected: true,
+                    lowConfRejected: true,
+                    cardProb,
+                    color: feats.color,
+                    colorConf: feats.colorConf,
+                    suit,
+                    rawSuitGuess,
+                    suitConf: SUITS.includes(suit) ? suitConf : feats.colorConf,
+                    pipConf: suitConf,
+                    rank,
+                    rawRankGuess,
+                    rankConf,
+                    top2Rank,
+                    top2Conf
+                };
             }
         }
 
@@ -2337,6 +2376,7 @@
         const hydrated = hydrateModel(modelObj);
         const evalCfg = createDefaultConfig(modelType);
         evalCfg.tracker.suitConfMin = 0.0; // Evaluate raw top-1 4-suit accuracy in confusion matrix
+        evalCfg.tracker.minBoxConf = 0.0;
 
         const rankConfMat = Array.from({ length: 13 }, () => new Array(13).fill(0));
         let rankCorrect = 0, rankEvalTotal = 0;
@@ -2354,7 +2394,7 @@
                 validFeat: s.vf || new Float32Array(VALID_FEAT_DIM),
                 appearanceHash: new Float32Array(144)
             };
-            const pred = classifyCardFeatures(fakeFeats, hydrated, evalCfg, { ignoreValidator: true });
+            const pred = classifyCardFeatures(fakeFeats, hydrated, evalCfg, { ignoreValidator: true, keepLowConf: true });
             const trueIdx = RANKS.indexOf(s.rank);
             const predIdx = RANKS.indexOf(pred.rank);
             if (trueIdx >= 0 && predIdx >= 0) {
@@ -2379,7 +2419,7 @@
                 validFeat: s.vf || new Float32Array(VALID_FEAT_DIM),
                 appearanceHash: new Float32Array(144)
             };
-            const pred = classifyCardFeatures(fakeFeats, hydrated, evalCfg, { ignoreValidator: true });
+            const pred = classifyCardFeatures(fakeFeats, hydrated, evalCfg, { ignoreValidator: true, keepLowConf: true });
             const trueIdx = SUITS.indexOf(s.suit);
             const predIdx = SUITS.indexOf(pred.rawSuitGuess || pred.suit);
             if (trueIdx >= 0 && predIdx >= 0) {
@@ -2711,6 +2751,10 @@
         const segs = extractStraightRuns(false).concat(extractStraightRuns(true));
         if (segs.length < 2) return 0;
 
+        // Ignore steep corner/ink-notch runs (|slope| > 0.34); real table-perspective card edges stay within +-0.32
+        const validSegs = segs.filter(s => Math.abs(s.slope) <= 0.34);
+        if (validSegs.length < 2) return 0;
+
         const weightedMedian = (arr) => {
             const sorted = arr.slice().sort((a, b) => a.slope - b.slope);
             let totW = 0;
@@ -2723,9 +2767,9 @@
             return sorted[sorted.length >> 1].slope;
         };
 
-        const neg = segs.filter(s => s.slope <= -0.07);
-        const pos = segs.filter(s => s.slope >= 0.07);
-        const flat = segs.filter(s => Math.abs(s.slope) < 0.07);
+        const neg = validSegs.filter(s => s.slope <= -0.07);
+        const pos = validSegs.filter(s => s.slope >= 0.07);
+        const flat = validSegs.filter(s => Math.abs(s.slope) < 0.07);
 
         // Require at least 2 agreeing slanted edges with no contradicting opposite-sign edges
         if (neg.length >= 2 && pos.length === 0 && neg.length >= flat.length) {
@@ -2759,12 +2803,32 @@
         const uRgba = new Uint8ClampedArray(uW * uH * 4);
         const uMask = new Uint8Array(uW * uH);
 
+        // Precompute per-row horizontal extent of srcMask so bilinear interpolation NEVER bleeds
+        // exterior dark table background into a card's left/right border (prevents false black edge bars!).
+        const rowMinX = new Int16Array(comp.h);
+        const rowMaxX = new Int16Array(comp.h);
+        for (let ry = 0; ry < comp.h; ry++) {
+            const sy = comp.y0 + ry;
+            const ro = sy * sw;
+            let lo = sw, hi = -1;
+            for (let x = comp.x0; x <= comp.x1; x++) {
+                if (srcMask[ro + x]) {
+                    if (x < lo) lo = x;
+                    hi = x;
+                }
+            }
+            rowMinX[ry] = lo;
+            rowMaxX[ry] = hi;
+        }
+
         let ux0 = uW, uy0 = uH, ux1 = -1, uy1 = -1, uArea = 0;
         for (let uy = 0; uy < uH; uy++) {
             const srcY = comp.y0 + uy - pad;
             const syInt = Math.round(srcY);
             const inY = (syInt >= 0 && syInt < sh);
             const inCompY = (syInt >= comp.y0 && syInt <= comp.y1);
+            const rMin = inCompY ? rowMinX[syInt - comp.y0] : sw;
+            const rMax = inCompY ? rowMaxX[syInt - comp.y0] : -1;
             const shearDx = slope * (srcY - yMid);
             for (let ux = 0; ux < uW; ux++) {
                 const srcX = uOriginX + ux + shearDx;
@@ -2773,13 +2837,21 @@
                     const ix = Math.floor(srcX);
                     const ix1 = Math.min(sw - 1, ix + 1);
                     const fx = srcX - ix;
+                    const sxNear = Math.round(srcX);
+                    const ext0 = (ix < rMin || ix > rMax);
+                    const ext1 = (ix1 < rMin || ix1 > rMax);
                     const i0 = (syInt * sw + ix) * 4;
                     const i1 = (syInt * sw + ix1) * 4;
-                    uRgba[di]     = Math.round(srcRgba[i0]     * (1 - fx) + srcRgba[i1]     * fx);
-                    uRgba[di + 1] = Math.round(srcRgba[i0 + 1] * (1 - fx) + srcRgba[i1 + 1] * fx);
-                    uRgba[di + 2] = Math.round(srcRgba[i0 + 2] * (1 - fx) + srcRgba[i1 + 2] * fx);
+                    if (ext0 && !ext1 && sxNear === ix1) {
+                        uRgba[di] = srcRgba[i1]; uRgba[di + 1] = srcRgba[i1 + 1]; uRgba[di + 2] = srcRgba[i1 + 2];
+                    } else if (!ext0 && ext1 && sxNear === ix) {
+                        uRgba[di] = srcRgba[i0]; uRgba[di + 1] = srcRgba[i0 + 1]; uRgba[di + 2] = srcRgba[i0 + 2];
+                    } else {
+                        uRgba[di]     = Math.round(srcRgba[i0]     * (1 - fx) + srcRgba[i1]     * fx);
+                        uRgba[di + 1] = Math.round(srcRgba[i0 + 1] * (1 - fx) + srcRgba[i1 + 1] * fx);
+                        uRgba[di + 2] = Math.round(srcRgba[i0 + 2] * (1 - fx) + srcRgba[i1 + 2] * fx);
+                    }
                     uRgba[di + 3] = 255;
-                    const sxNear = Math.round(srcX);
                     if (inCompY && sxNear >= comp.x0 && sxNear <= comp.x1 && srcMask[syInt * sw + sxNear]) {
                         uMask[uy * uW + ux] = 1;
                         uArea++;
@@ -2872,17 +2944,22 @@
         };
 
         const baseLum = typeof cc.paperLumMin === 'number' ? cc.paperLumMin : 178;
-        const brightSeed = Math.max(176, Math.min(206, baseLum + 20));
-        let comps = collectPlayerComps(brightSeed, 36, Math.max(142, brightSeed - 48), 34, false, mask);
+        const baseSat = typeof cc.paperSatMax === 'number' ? cc.paperSatMax : 44;
+        const seedSat = Math.max(16, Math.min(75, Math.round(baseSat * 0.85)));
+        const growSat = Math.max(14, Math.min(75, Math.round(baseSat * 0.80)));
+        const dimSeedSat = Math.max(14, Math.min(60, Math.round(baseSat * 0.72)));
+        const dimGrowSat = Math.max(14, Math.min(62, Math.round(baseSat * 0.75)));
+        const brightSeed = Math.max(130, Math.min(238, baseLum + 18));
+        let comps = collectPlayerComps(brightSeed, seedSat, Math.max(112, brightSeed - 48), growSat, false, mask);
         // Automatic dimmed-card fallback when sitting out ("WAIT FOR NEXT GAME") OR during a split
         // when one split hand is active (bright) and the waiting split hand is dimmed!
         if (baseLum <= 195 && comps.length === 0) {
-            const dimSeed = Math.max(126, baseLum - 44);
-            comps = collectPlayerComps(dimSeed, 30, Math.max(114, dimSeed - 16), 32, true, mask);
+            const dimSeed = Math.max(118, baseLum - 44);
+            comps = collectPlayerComps(dimSeed, dimSeedSat, Math.max(106, dimSeed - 16), dimGrowSat, true, mask);
         } else if (baseLum <= 195 && comps.length === 1) {
-            const dimSeed = Math.max(126, baseLum - 44);
+            const dimSeed = Math.max(118, baseLum - 44);
             const dimMask = new Uint8Array(areaTot);
-            const dimComps = collectPlayerComps(dimSeed, 30, Math.max(114, dimSeed - 16), 32, true, dimMask);
+            const dimComps = collectPlayerComps(dimSeed, dimSeedSat, Math.max(106, dimSeed - 16), dimGrowSat, true, dimMask);
             const c0 = comps[0];
             for (const dc of dimComps) {
                 const horizGap = Math.max(dc.x0 - c0.x1, c0.x0 - dc.x1);
@@ -2926,6 +3003,160 @@
         const singleCardW = Math.round(singleCardH * (geo.playerCardAspect || 0.90));
         const seamWhiteLum = Math.max(120, Math.min(185, baseLum - 12));
 
+        // Find vertical card left-edge cuts across a horizontally fanned span [x0..x1] at vertical band [y0..y1]
+        // (supports 2..6 horizontally fanned cards in both Split hands and Normal hands, e.g. 9♦ + 10♣ tail!).
+        const findHorizontalCardCuts = (bufRgba, bw, bh, x0, x1, y0, y1, rawTopY, compX0, expCardW, expCardH, prefStepDx, maxCuts) => {
+            const spanW = x1 - x0 + 1;
+            const bandH = y1 - y0 + 1;
+            const refH = Math.max(16, expCardH || Math.round(expCardW / 0.90));
+            const stopSpanW = Math.max(Math.round(expCardW * 1.32), Math.round(refH * 1.27));
+            const cutLimit = Math.max(2, Math.min(6, maxCuts || 6));
+            if (spanW <= stopSpanW || bandH < 12) return [x0];
+
+            // Estimate local peak paper brightness so dimmed cards cut identically to bright cards
+            let peakLum = 185;
+            {
+                const hist = new Uint32Array(256);
+                let nCnt = 0;
+                const yA = Math.max(0, y0 + 2), yB = Math.min(bh - 1, y1 - 2);
+                const xA = Math.max(0, x0), xB = Math.min(bw - 1, x1);
+                for (let y = yA; y <= yB; y += 2) {
+                    for (let x = xA; x <= xB; x += 2) {
+                        const i = (y * bw + x) * 4;
+                        const r = bufRgba[i], g = bufRgba[i + 1], b = bufRgba[i + 2];
+                        const sat = Math.max(r, g, b) - Math.min(r, g, b);
+                        if (sat <= 36) {
+                            hist[Math.max(0, Math.min(255, Math.round(pixelLum(r, g, b))))]++;
+                            nCnt++;
+                        }
+                    }
+                }
+                if (nCnt > 0) {
+                    const tgt = Math.max(1, Math.floor(nCnt * 0.85));
+                    let acc = 0;
+                    for (let l = 0; l < 256; l++) {
+                        acc += hist[l];
+                        if (acc >= tgt) { peakLum = l; break; }
+                    }
+                }
+            }
+            const dimScale = Math.min(1.0, Math.max(0.58, peakLum / 225));
+            const inkLumCut = Math.min(155, Math.round(peakLum * 0.68));
+            const redCut = Math.max(20, Math.round(34 * dimScale));
+            const redRMin = Math.max(80, Math.round(115 * dimScale));
+
+            const colMidLum = new Float32Array(spanW);
+            const colHasInk = new Uint8Array(spanW);
+            const yB = Math.min(bh - 1, y1 - 2);
+            for (let lx = 0; lx < spanW; lx++) {
+                const x = Math.max(0, Math.min(bw - 1, x0 + lx));
+                const ck = (x0 - compX0) + lx;
+                const colTopY = (rawTopY && ck >= 0 && ck < rawTopY.length) ? Math.max(y0, rawTopY[ck]) : y0;
+                const yStart = Math.max(0, colTopY + 2);
+                const colBandH = Math.max(1, y1 - colTopY + 1);
+                let sumMid = 0, cntMid = 0, inkPx = 0;
+                for (let y = yStart; y <= yB; y++) {
+                    const i = (y * bw + x) * 4;
+                    const r = bufRgba[i], g = bufRgba[i + 1], b = bufRgba[i + 2];
+                    const lum = pixelLum(r, g, b);
+                    const relY = (y - colTopY) / colBandH;
+                    if (relY >= 0.36 && relY <= 0.64) { sumMid += lum; cntMid++; }
+                    if (relY <= 0.62 && (lum < inkLumCut || (r > redRMin && (r - (g > b ? g : b)) > redCut))) inkPx++;
+                }
+                colMidLum[lx] = cntMid > 0 ? (sumMid / cntMid) : 240;
+                if (inkPx >= 2) colHasInk[lx] = 1;
+            }
+
+            const minStepK = Math.max(10, Math.round(refH * 0.39));
+            const rawMaxStepK = Math.max(minStepK + 4, Math.round(refH * 0.68));
+            const hasPrefStep = (typeof prefStepDx === 'number' && prefStepDx >= minStepK && prefStepDx <= rawMaxStepK);
+            const maxStepK = hasPrefStep
+                ? Math.max(minStepK + 4, Math.min(rawMaxStepK, Math.round(prefStepDx * 1.42)))
+                : rawMaxStepK;
+            const minLastW = Math.max(14, Math.round(Math.max(expCardW * 0.90, refH * 0.85)));
+
+            let bestCuts = null;
+            let bestTotalSc = -1e9;
+            for (let K = 2; K <= cutLimit; K++) {
+                if (spanW < minLastW + (K - 1) * minStepK) break;
+                if (spanW > stopSpanW + (K - 1) * maxStepK) continue;
+
+                // Estimate ideal rightmost card width & uniform step for this candidate K
+                let idealLastW = Math.max(minLastW, Math.min(Math.round(refH * 1.14), Math.round(refH * 0.98)));
+                if (hasPrefStep) {
+                    const impliedLastW = spanW - (K - 1) * prefStepDx;
+                    if (impliedLastW >= minLastW && impliedLastW <= stopSpanW) {
+                        idealLastW = Math.round(0.55 * impliedLastW + 0.45 * idealLastW);
+                    }
+                }
+                const idealStep = Math.max(minStepK, Math.min(maxStepK, (spanW - idealLastW) / (K - 1)));
+                const snapWin = Math.max(5, Math.min(8, Math.round(idealStep * 0.32)));
+
+                const candCuts = [x0];
+                let curLx = 0;
+                let seamSum = 0;
+                let stepMin = 1e9, stepMax = 0;
+                let validK = true;
+                for (let j = 1; j < K; j++) {
+                    const targetLx = Math.round(j * idealStep);
+                    const remMin = minLastW + (K - 1 - j) * minStepK;
+                    const remMax = stopSpanW + (K - 1 - j) * maxStepK;
+                    const searchLo = Math.max(curLx + minStepK, spanW - remMax, targetLx - snapWin);
+                    const searchHi = Math.min(spanW - remMin, curLx + maxStepK, targetLx + snapWin);
+                    if (searchLo > searchHi) { validK = false; break; }
+                    let bestLx = Math.min(searchHi, Math.max(searchLo, targetLx));
+                    let bestCutSc = -1e9;
+                    let bestRawSeam = -35;
+                    for (let lx = searchLo; lx <= searchHi; lx++) {
+                        const rawDip = 0.5 * (colMidLum[Math.max(0, lx - 2)] + colMidLum[Math.min(spanW - 1, lx + 2)]) - colMidLum[lx];
+                        // Card-edge shadow dip is a subtle gray trough on white paper (NEVER a black ink stroke!)
+                        const seamDip = colHasInk[lx] ? 0 : Math.max(0, Math.min(38, rawDip));
+                        let topStep = 0;
+                        if (rawTopY) {
+                            const ck = (x0 - compX0) + lx;
+                            if (ck >= 2 && ck + 2 < rawTopY.length) {
+                                topStep = Math.max(0, Math.min(8, rawTopY[ck - 2] - rawTopY[ck + 2]));
+                            }
+                        }
+                        const rawSeam = seamDip * 1.6 + topStep * 5.5 + (colHasInk[lx] ? -38.0 : 14.0);
+                        const sc = rawSeam - Math.abs(lx - targetLx) * 1.1;
+                        if (sc > bestCutSc) { bestCutSc = sc; bestLx = lx; bestRawSeam = rawSeam; }
+                    }
+                    const thisStep = bestLx - curLx;
+                    if (thisStep < stepMin) stepMin = thisStep;
+                    if (thisStep > stepMax) stepMax = thisStep;
+                    candCuts.push(x0 + bestLx);
+                    seamSum += bestRawSeam;
+                    curLx = bestLx;
+                }
+                if (!validK || candCuts.length !== K) continue;
+
+                const finalLastW = spanW - curLx;
+                if (finalLastW < minLastW || finalLastW > stopSpanW) continue;
+
+                const meanSeam = seamSum / (K - 1);
+                const lastAspect = finalLastW / refH;
+                const meanStepRel = (curLx / (K - 1)) / refH;
+                // Parsimony (Occam) + uniform-step + aspect priors: prevents skipping cards or squeezing K+1 cards
+                let geomPen = (K - 2) * 14;
+                if (K >= 3) geomPen += ((stepMax - stepMin) / refH) * 95;
+                if (lastAspect < 0.88) geomPen += (0.88 - lastAspect) * 90;
+                else if (lastAspect > 1.18) geomPen += (lastAspect - 1.18) * 90;
+                if (meanStepRel < 0.40) geomPen += (0.40 - meanStepRel) * 120;
+                else if (meanStepRel > 0.65) geomPen += (meanStepRel - 0.65) * 90;
+                if (hasPrefStep) {
+                    const stepErrRel = Math.abs((curLx / (K - 1)) - prefStepDx) / refH;
+                    geomPen += stepErrRel * 55;
+                }
+                const totalSc = meanSeam - geomPen;
+                if (totalSc > bestTotalSc) {
+                    bestTotalSc = totalSc;
+                    bestCuts = candCuts;
+                }
+            }
+            return bestCuts || [x0];
+        };
+
         const findHorizontalSeamY = (bufRgba, bw, bh, xStart, xEnd, yGuess, yMin, yMax) => {
             const lo = Math.max(0, yMin);
             const hi = Math.min(bh - 1, yMax);
@@ -2940,7 +3171,7 @@
                     const r = bufRgba[i], g = bufRgba[i + 1], b = bufRgba[i + 2];
                     const lum = pixelLum(r, g, b);
                     sumLum += lum;
-                    if (isWhitePaper(r, g, b, seamWhiteLum, 42)) wCnt++;
+                    if (isWhitePaper(r, g, b, seamWhiteLum, baseSat)) wCnt++;
                 }
                 const meanLum = sumLum / spanW;
                 const wFrac = wCnt / spanW;
@@ -3002,13 +3233,18 @@
             }
 
             const rawTopY = new Int16Array(comp.w);
+            const rawBotY = new Int16Array(comp.w);
             for (let lx = 0; lx < comp.w; lx++) {
                 const x = comp.x0 + lx;
-                let ty = comp.y1;
+                let ty = comp.y1, by = comp.y0;
                 for (let y = comp.y0; y <= comp.y1; y++) {
                     if (cMask[y * cW + x]) { ty = y; break; }
                 }
+                for (let y = comp.y1; y >= comp.y0; y--) {
+                    if (cMask[y * cW + x]) { by = y; break; }
+                }
                 rawTopY[lx] = ty;
+                rawBotY[lx] = by;
             }
             const topY = new Int16Array(comp.w);
             for (let lx = 0; lx < comp.w; lx++) {
@@ -3020,31 +3256,124 @@
                 topY[lx] = best;
             }
 
-            let initTop = comp.y1;
-            for (let k = 2; k <= Math.min(comp.w - 1, 8); k++) {
-                if (rawTopY[k] < initTop) initTop = rawTopY[k];
-            }
-            const corners = [{ x: comp.x0, y: initTop }];
             const minStepDx = Math.max(9, Math.round(effCardW * 0.34));
             const minDropUp = Math.max(9, Math.round(effCardH * 0.26));
+            let initTop = comp.y1;
+            const initScanEnd = Math.min(comp.w - 1, Math.max(8, minStepDx - 1));
+            for (let k = 1; k <= initScanEnd; k++) {
+                if (rawTopY[k] < initTop) initTop = rawTopY[k];
+            }
+            // Recover Card #1 top edge if a red top-left rank digit (e.g. 2♦, 6♦) touched the top border
+            {
+                const rMinR = typeof cc.redMinR === 'number' ? cc.redMinR : 100;
+                const rDelta = typeof cc.rednessMin === 'number' ? cc.rednessMin : 30;
+                const redEnd = Math.min(comp.w - 1, Math.max(6, Math.round(minStepDx * 0.80)));
+                const maxLift = Math.min(5, Math.max(0, initTop - comp.y0));
+                for (let lift = 1; lift <= maxLift; lift++) {
+                    const y = initTop - 1;
+                    let rPx = 0;
+                    for (let k = 1; k <= redEnd; k++) {
+                        const pi = (y * cW + (comp.x0 + k)) * 4;
+                        const rr = cRgba[pi], gg = cRgba[pi + 1], bb = cRgba[pi + 2];
+                        if (rr >= rMinR && (rr - (gg > bb ? gg : bb)) >= rDelta) rPx++;
+                    }
+                    if (rPx >= 2) initTop = y;
+                    else break;
+                }
+            }
+            const corners = [{ x: comp.x0, y: initTop }];
+            const maxDiagGap = Math.max(Math.round(effCardW * 1.12), Math.round(effCardH * 1.05));
+            const minLocalStep = Math.max(6, Math.round(minDropUp * 0.62));
             let lastCornerLx = 0;
 
             for (let lx = minStepDx; lx < comp.w - Math.round(effCardW * 0.52); lx++) {
                 if (lx - lastCornerLx < minStepDx) continue;
+                // Stop diagonal search once > 1 card width past the last staircase corner so we NEVER
+                // jump across flat horizontal-tail cards (e.g. Cards #4..#5 in a 6-card fan)!
+                if (lx - lastCornerLx > maxDiagGap) break;
                 const lastCornerY = corners[corners.length - 1].y;
                 const nextY = topY[Math.min(comp.w - 1, lx + 3)];
                 const localTransition = topY[Math.max(0, lx - 3)] - nextY;
-                if (lastCornerY - nextY >= minDropUp && localTransition >= Math.floor(minDropUp * 0.45)) {
-                    // Find true flat top plateau of this stepped card (prevents clipping rounded top edges)
-                    const platEnd = Math.min(comp.w - 1, lx + Math.max(8, Math.round(effCardW * 0.55)));
-                    let plateauY = nextY;
-                    for (let k = lx; k <= platEnd; k++) {
-                        if (rawTopY[k] < plateauY) plateauY = rawTopY[k];
+                if (lastCornerY - nextY >= minDropUp && localTransition >= minLocalStep) {
+                    // Align to the actual step rising edge first (since topY[lx+3] looks ~6px ahead),
+                    // then scan the flat top plateau ONLY over this card's own top-left corner (< minStepDx)
+                    // so we clear top-left digit notches (e.g. 6♦) WITHOUT walking into the next stepped card!
+                    let edgeLx = lx;
+                    for (let k = lx; k <= Math.min(comp.w - 1, lx + 7); k++) {
+                        if (rawTopY[k] <= nextY + 3) { edgeLx = k; break; }
                     }
-                    let stepLx = lx;
-                    for (let k = Math.max(lastCornerLx + minStepDx, lx - 3); k <= Math.min(comp.w - 3, lx + 6); k++) {
+                    const platEnd = Math.min(comp.w - 1, edgeLx + Math.max(9, minStepDx - 1));
+                    let plateauY = nextY;
+                    let flatRun = 0;
+                    const nextCardJump = Math.max(7, Math.round(minDropUp * 0.75));
+                    for (let k = edgeLx; k <= platEnd; k++) {
+                        // Once we already have a flat >=4px top plateau on this card, stop immediately
+                        // if topY (or rawTopY) jumps sharply higher (Card #3 rising edge starting early!)
+                        if (flatRun >= 4 && (plateauY - Math.min(rawTopY[k], topY[k])) >= nextCardJump) break;
+                        if (rawTopY[k] < plateauY) {
+                            plateauY = rawTopY[k];
+                            flatRun = 1;
+                        } else if (rawTopY[k] <= plateauY + 2) {
+                            flatRun++;
+                        }
+                    }
+                    let stepLx = edgeLx;
+                    for (let k = Math.max(lastCornerLx + minStepDx, edgeLx - 2); k <= platEnd; k++) {
                         if (rawTopY[k] <= plateauY + 4) { stepLx = k; break; }
                     }
+                    // Walk left over top-left rank digits (e.g. red '6', '8', '9' touching the top/left border)
+                    // that wall off the top-left white corner from cMask and otherwise shift stepLx right past the rank!
+                    const dropH = lastCornerY - plateauY;
+                    const elevCutY = lastCornerY - Math.max(6, Math.round(dropH * 0.40));
+                    const walkLo = Math.max(lastCornerLx + minStepDx, stepLx - Math.round(effCardW * 0.48));
+                    const rMinR = typeof cc.redMinR === 'number' ? cc.redMinR : 100;
+                    const rDelta = typeof cc.rednessMin === 'number' ? cc.rednessMin : 30;
+                    const bandTop = Math.max(0, plateauY);
+                    const bandBot = Math.min(cH - 1, Math.min(lastCornerY - 4, plateauY + Math.max(5, Math.round(dropH * 0.55))));
+                    let walkLx = stepLx;
+                    for (let k = stepLx - 1; k >= walkLo; k--) {
+                        if (rawTopY[k] <= elevCutY) {
+                            walkLx = k;
+                            continue;
+                        }
+                        // Also check for card white corner or red rank ink directly above Card #1's top edge
+                        let cardPx = 0;
+                        const cx = comp.x0 + k;
+                        for (let y = bandTop; y <= bandBot; y++) {
+                            const pi = (y * cW + cx) * 4;
+                            const rr = cRgba[pi], gg = cRgba[pi + 1], bb = cRgba[pi + 2];
+                            if (isWhitePaper(rr, gg, bb, seamWhiteLum, baseSat) ||
+                                (rr >= rMinR && (rr - (gg > bb ? gg : bb)) >= rDelta)) {
+                                cardPx++;
+                            }
+                        }
+                        if (cardPx >= 2) {
+                            walkLx = k;
+                        } else {
+                            break;
+                        }
+                    }
+                    stepLx = walkLx;
+
+                    // Anti-single-card false-split guard: a single '/' slanted card (e.g. left-split 2♦)
+                    // or a card with a top-left red digit notch can create a fake top-edge step up,
+                    // whereas a REAL UP-and-RIGHT 2+ card staircase ALSO steps up on the BOTTOM edge
+                    // (empty dark table under the upper-right card's bottom-right corner)!
+                    let leftBotY = comp.y0;
+                    for (let k = 2; k <= Math.min(comp.w - 1, stepLx + 2); k++) {
+                        if (rawBotY[k] > leftBotY) leftBotY = rawBotY[k];
+                    }
+                    let rightBotY = comp.y0;
+                    const rBotStart = Math.max(stepLx + 4, comp.w - Math.max(7, Math.round(effCardW * 0.28)));
+                    for (let k = rBotStart; k <= comp.w - 2; k++) {
+                        if (rawBotY[k] > rightBotY) rightBotY = rawBotY[k];
+                    }
+                    const botStepUp = leftBotY - rightBotY;
+                    const hasRealBotStep = botStepUp >= Math.max(6, Math.round(dropH * 0.35));
+                    if (!hasRealBotStep) {
+                        continue;
+                    }
+
                     corners.push({ x: comp.x0 + stepLx, y: plateauY });
                     lastCornerLx = stepLx;
                 }
@@ -3073,13 +3402,40 @@
             );
             const isTopLeftStack = (dropLx > 0 && comp.h >= Math.round(dropLx * 1.32)) || isVerticalPillar;
 
+            // Helper to evaluate a horizontally fanned row of 1..6 cards with proper overlap excludeBoxes
+            const evalHorizontalRow = (rowX0, rowX1, rowY0, rowY1, refCardW, rowTopY, rowExcl) => {
+                const rowH = Math.max(16, rowY1 - rowY0 + 1);
+                const cuts = findHorizontalCardCuts(cRgba, cW, cH, rowX0, rowX1, rowY0, rowY1, rowTopY, comp.x0, refCardW, rowH, null);
+                const lastW = (rowX1 + 1) - cuts[cuts.length - 1];
+                const cardW = Math.max(12, Math.min(Math.round(Math.max(refCardW * 1.24, rowH * 1.24)), Math.max(refCardW, lastW)));
+                const exclPad = Math.max(2, Math.round(cardW * 0.04));
+                for (let ci = 0; ci < cuts.length; ci++) {
+                    const cx = cuts[ci];
+                    const isLast = (ci === cuts.length - 1);
+                    const cRight = isLast ? (rowX1 + 1) : Math.min(rowX1 + 1, cx + cardW);
+                    const box = { x: cx, y: rowY0, w: Math.max(12, cRight - cx), h: rowH };
+                    let excl = rowExcl || null;
+                    if (!isLast) {
+                        const ex = cuts[ci + 1] + exclPad;
+                        if (ex < rowX1) {
+                            excl = { x: ex, y: rowY0 - 1, w: rowX1 - ex + 2, h: rowH + 2 };
+                        }
+                    }
+                    evalBox(box, excl);
+                }
+            };
+
             if (isTopLeftStack) {
                 const topW = dropLx > 0 ? dropLx : comp.w;
-                // Infer true single-card height directly from measured topW (zoom-invariant!)
+                // Infer true single-card height directly from measured topW (or effCardH if top row holds 2+ cards)
+                const singleTopW = (topW > Math.round(effCardW * 1.32) && !isVerticalPillar)
+                    ? Math.round(effCardW * 1.05)
+                    : topW;
                 const estCardH = Math.max(
                     Math.round(effCardH * 0.82),
-                    Math.min(Math.round(comp.h * 0.68), Math.round(topW * 1.08))
+                    Math.min(Math.round(comp.h * 0.68), Math.round(singleTopW * 1.08))
                 );
+                const estCardW = Math.max(14, Math.round(estCardH * (geo.playerCardAspect || 0.90)));
                 const seamY = findHorizontalSeamY(
                     cRgba, cW, cH,
                     comp.x0 + 2,
@@ -3094,71 +3450,152 @@
                     w: Math.max(12, topW),
                     h: Math.max(16, seamY - initTop)
                 };
-                evalBox(topBox, null);
+                if (topW > Math.round(estCardW * 1.26)) {
+                    evalHorizontalRow(comp.x0, comp.x0 + topW - 1, initTop, seamY - 1, estCardW, rawTopY, null);
+                } else {
+                    evalBox(topBox, null);
+                }
 
-                // Exposed middle-right card (Card #2, e.g. A♦ with top-left covered by K♣)
+                // Exposed middle-right card(s) (e.g. Card #2 A♦ with top-left covered by K♣, or 2+ cards!)
                 let midRightBox = null;
-                if (dropLx > 0 && (comp.x1 + 1 - (comp.x0 + topW)) >= Math.round(topW * 0.22)) {
+                if (dropLx > 0 && (comp.x1 + 1 - (comp.x0 + topW)) >= Math.round(singleTopW * 0.22)) {
                     let droppedTopY = comp.y1;
                     for (let k = Math.min(comp.w - 1, topW + 2); k <= Math.min(comp.w - 1, topW + 10); k++) {
                         if (rawTopY[k] < droppedTopY) droppedTopY = rawTopY[k];
                     }
                     if (droppedTopY >= comp.y1 - 6) droppedTopY = initTop;
-                    const ax0 = Math.max(comp.x0, (comp.x1 + 1) - Math.min(comp.w, Math.round(topW * 1.04)));
-                    const aw = (comp.x1 + 1) - ax0;
-                    const ah = Math.min((comp.y1 + 1) - droppedTopY, Math.round(estCardH * 1.08));
-                    if (aw >= 14 && ah >= 16) {
-                        midRightBox = { x: ax0, y: droppedTopY, w: aw, h: ah };
-                        evalBox(midRightBox, {
-                            x: topBox.x - 1,
-                            y: topBox.y - 1,
-                            w: topBox.w + 2,
-                            h: topBox.h + 2
-                        });
+                    const rightSpan = (comp.x1 + 1) - (comp.x0 + topW);
+                    if (rightSpan > Math.round(estCardW * 1.10)) {
+                        evalHorizontalRow(
+                            Math.max(comp.x0, comp.x0 + topW - Math.round(estCardW * 0.25)),
+                            comp.x1,
+                            droppedTopY,
+                            Math.min(comp.y1, droppedTopY + Math.round(estCardH * 1.08) - 1),
+                            estCardW,
+                            rawTopY,
+                            { x: topBox.x - 1, y: topBox.y - 1, w: topBox.w + 2, h: topBox.h + 2 }
+                        );
+                    } else {
+                        const ax0 = Math.max(comp.x0, (comp.x1 + 1) - Math.min(comp.w, Math.round(singleTopW * 1.04)));
+                        const aw = (comp.x1 + 1) - ax0;
+                        const ah = Math.min((comp.y1 + 1) - droppedTopY, Math.round(estCardH * 1.08));
+                        if (aw >= 14 && ah >= 16) {
+                            midRightBox = { x: ax0, y: droppedTopY, w: aw, h: ah };
+                            evalBox(midRightBox, {
+                                x: topBox.x - 1,
+                                y: topBox.y - 1,
+                                w: topBox.w + 2,
+                                h: topBox.h + 2
+                            });
+                        }
                     }
                 }
 
-                // Lower-left card (Card #1, e.g. 3♥ directly underneath K♣)
+                // Lower row (Row 1: 1..3 cards underneath Row 2, e.g. 3♥ under K♣ or 3 cards in a 6-card stack!)
                 const lowH = (comp.y1 + 1) - seamY;
                 if (lowH >= Math.round(estCardH * 0.55)) {
-                    const lowW = Math.min(comp.w, topW);
-                    const lowBox = {
-                        x: comp.x0,
-                        y: seamY,
-                        w: Math.max(12, lowW),
-                        h: Math.min(lowH, Math.round(estCardH * 1.18))
-                    };
-                    const lowExcl = midRightBox ? {
-                        x: midRightBox.x - 1,
-                        y: midRightBox.y - 1,
-                        w: midRightBox.w + 2,
-                        h: midRightBox.h + 2
-                    } : null;
-                    evalBox(lowBox, lowExcl);
+                    const lowEndY = Math.min(comp.y1, seamY + Math.round(estCardH * 1.18) - 1);
+                    if (topW > Math.round(estCardW * 1.26) && !midRightBox) {
+                        evalHorizontalRow(comp.x0, comp.x0 + topW - 1, seamY, lowEndY, estCardW, null, null);
+                    } else {
+                        const lowW = Math.min(comp.w, topW);
+                        const lowBox = {
+                            x: comp.x0,
+                            y: seamY,
+                            w: Math.max(12, lowW),
+                            h: Math.min(lowH, Math.round(estCardH * 1.18))
+                        };
+                        const lowExcl = midRightBox ? {
+                            x: midRightBox.x - 1,
+                            y: midRightBox.y - 1,
+                            w: midRightBox.w + 2,
+                            h: midRightBox.h + 2
+                        } : null;
+                        evalBox(lowBox, lowExcl);
+                    }
                 }
                 continue;
             }
 
-            // Case B: Single card (if comp is a normal card rectangle), or Diagonal UP-and-RIGHT staircase fan
+            // Case B: Single card, Flat horizontal 2..6 card fan, or Diagonal (+ Horizontal tail) 2..6 card fan
             if (corners.length === 1) {
-                if (comp.w >= Math.round(comp.h * 1.28) && comp.w >= Math.round(effCardW * 1.45)) {
-                    // Wide flat side-by-side 2-card pair (same top Y)
-                    const halfW = Math.round(comp.w * 0.52);
-                    evalBox({ x: comp.x0, y: comp.y0, w: halfW, h: comp.h }, null);
-                    evalBox({ x: comp.x0 + comp.w - halfW, y: comp.y0, w: halfW, h: comp.h }, null);
+                const flatCardW = Math.max(14, Math.min(Math.round(effCardW * 1.22), Math.round(comp.h * 0.96)));
+                if (comp.w >= Math.round(comp.h * 1.32) && comp.w >= Math.round(flatCardW * 1.38)) {
+                    // Wide flat horizontal fan (2..6 cards at roughly the same top Y)
+                    evalHorizontalRow(comp.x0, comp.x1, comp.y0, comp.y1, flatCardW, rawTopY, null);
                 } else {
                     evalBox({ x: comp.x0, y: comp.y0, w: comp.w, h: comp.h }, null);
                 }
                 continue;
             }
 
-            const estW = Math.max(effCardW, (comp.x1 + 1) - corners[corners.length - 1].x);
-            const estH = Math.max(effCardH, Math.min(Math.round(estW * 1.35), (comp.y1 + 1) - corners[0].y));
+            // Measure true single-card height cleanly from BOTH:
+            // (a) Card #1's vertical span (100% shear-invariant, rejects 2-row stacks > 1.60*effCardH), AND
+            // (b) The non-overlapping rightmost body of the top card (strictly past the previous card's
+            //     right edge and 4px inside the right border so rounded tips never underestimate height!).
+            const firstH = (comp.y1 + 1) - corners[0].y;
+            const firstHValid = (firstH >= Math.round(effCardH * 0.76) && firstH <= Math.round(effCardH * 1.60)) ? firstH : 0;
+            const tailColSpan = Math.max(6, Math.round(effCardW * 0.36));
+            const tailLo = Math.max(corners[corners.length - 1].x - comp.x0 + 2, comp.w - tailColSpan - 3);
+            const tailHi = Math.max(tailLo, comp.w - 4);
+            const tailColHs = [];
+            for (let k = tailLo; k <= tailHi; k++) {
+                if (k >= 0 && k < comp.w) tailColHs.push(rawBotY[k] - rawTopY[k] + 1);
+            }
+            let tailHValid = 0;
+            if (tailColHs.length >= 3) {
+                tailColHs.sort((a, b) => a - b);
+                const q75 = tailColHs[Math.min(tailColHs.length - 1, Math.floor(tailColHs.length * 0.75))];
+                if (q75 >= Math.round(effCardH * 0.76) && q75 <= Math.round(effCardH * 1.55)) {
+                    tailHValid = q75;
+                }
+            }
+            const trueCardH = Math.max(firstHValid, tailHValid) || effCardH;
+            const trueCardW = Math.max(Math.round(effCardW * 0.85), Math.round(trueCardH * (geo.playerCardAspect || 0.90)));
+            const tailStopW = Math.max(Math.round(trueCardW * 1.32), Math.round(trueCardH * 1.27));
+
+            // Check if the rightmost staircase corner genuinely contains 2+ horizontally fanned cards
+            // (e.g. 9♦ + 10♣ on a 4..6 card Split or Normal hand where vertical climb flattens out).
+            const lastCorner = corners[corners.length - 1];
+            const lastSpanW = (comp.x1 + 1) - lastCorner.x;
+            if (lastSpanW > tailStopW && corners.length < 6) {
+                let prevDx = null;
+                if (corners.length >= 2) {
+                    const dxs = [];
+                    for (let ci = 1; ci < corners.length; ci++) dxs.push(corners[ci].x - corners[ci - 1].x);
+                    dxs.sort((a, b) => a - b);
+                    prevDx = (dxs.length % 2 === 0)
+                        ? Math.round(0.5 * (dxs[(dxs.length >> 1) - 1] + dxs[dxs.length >> 1]))
+                        : dxs[dxs.length >> 1];
+                }
+                const tailCuts = findHorizontalCardCuts(
+                    cRgba, cW, cH,
+                    lastCorner.x, comp.x1,
+                    comp.y0, Math.min(comp.y1, lastCorner.y + Math.round(trueCardH * 1.08)),
+                    rawTopY, comp.x0,
+                    trueCardW, trueCardH, prevDx, Math.max(2, 7 - corners.length)
+                );
+                for (let ti = 1; ti < tailCuts.length && corners.length < 6; ti++) {
+                    const cx = tailCuts[ti];
+                    const ck0 = Math.max(0, cx - comp.x0);
+                    const ck1 = Math.min(comp.w - 1, ck0 + Math.max(6, Math.round(trueCardW * 0.55)));
+                    let cy = lastCorner.y;
+                    for (let k = ck0; k <= ck1; k++) {
+                        if (rawTopY[k] < cy) cy = rawTopY[k];
+                    }
+                    corners.push({ x: cx, y: Math.min(lastCorner.y, cy) });
+                }
+            }
+
+            const finalTailW = (comp.x1 + 1) - corners[corners.length - 1].x;
+            const estW = Math.max(trueCardW, Math.min(Math.round(trueCardH * 1.28), finalTailW));
+            const estH = Math.max(trueCardH, Math.min(Math.round(estW * 1.35), firstH));
+            const cardBoxH = Math.max(trueCardH, Math.min(estH, Math.round(trueCardH * 1.12)));
             for (let i = 0; i < corners.length; i++) {
                 const c = corners[i];
                 const isTopCard = (i === corners.length - 1);
                 const cardRight = isTopCard ? (comp.x1 + 1) : Math.min(comp.x1 + 1, c.x + estW);
-                const cardBot = (i === 0) ? Math.min(comp.y1 + 1, c.y + Math.round(estH * 1.15)) : Math.min(comp.y1 + 1, c.y + estH + 2);
+                const cardBot = (i === 0) ? Math.min(comp.y1 + 1, c.y + Math.round(cardBoxH * 1.12)) : Math.min(comp.y1 + 1, c.y + cardBoxH + 2);
                 const box = {
                     x: c.x,
                     y: c.y,
@@ -3171,27 +3608,46 @@
                     x: exclX,
                     y: corners[i + 1].y - 1,
                     w: comp.x1 - exclX + 2,
-                    h: Math.max(12, estH - 1)
+                    h: Math.max(12, cardBoxH - 1)
                 } : null;
                 evalBox(box, excludeBox);
             }
 
-            // 4-card 2-row stack where Row 2 itself fanned UP-and-RIGHT above a Row 1 card underneath corners[0]
-            if ((comp.y1 + 1) - (corners[0].y + estH) >= Math.round(estH * 0.55)) {
+            // Multi-row stack (4..6 cards) where Row 2 fanned UP-and-RIGHT above 1..3 Row-1 cards underneath corners[0]
+            if ((comp.y1 + 1) - (corners[0].y + trueCardH) >= Math.round(trueCardH * 0.55)) {
                 const seamY = findHorizontalSeamY(
                     cRgba, cW, cH,
                     comp.x0 + 2,
                     Math.min(comp.x1 - 2, comp.x0 + estW - 2),
-                    corners[0].y + estH,
-                    corners[0].y + Math.round(estH * 0.78),
-                    Math.min(comp.y1 - 8, corners[0].y + Math.round(estH * 1.18))
+                    corners[0].y + trueCardH,
+                    corners[0].y + Math.round(trueCardH * 0.78),
+                    Math.min(comp.y1 - 8, corners[0].y + Math.round(trueCardH * 1.18))
                 );
-                evalBox({
-                    x: comp.x0,
-                    y: seamY,
-                    w: Math.min(comp.w, estW),
-                    h: Math.min((comp.y1 + 1) - seamY, Math.round(estH * 1.18))
-                }, null);
+                // Find full exposed horizontal white extent of Row 1 so 1, 2, or 3 cards on Row 1 are ALL recovered!
+                let r1X0 = comp.x1, r1X1 = comp.x0;
+                for (let y = Math.min(comp.y1, seamY + 2); y <= Math.max(seamY, comp.y1 - 2); y++) {
+                    const rowOff = y * cW;
+                    for (let x = comp.x0; x <= comp.x1; x++) {
+                        if (cMask[rowOff + x]) {
+                            if (x < r1X0) r1X0 = x;
+                            if (x > r1X1) r1X1 = x;
+                        }
+                    }
+                }
+                const row1EndY = Math.min(comp.y1, seamY + Math.round(trueCardH * 1.18) - 1);
+                if (r1X1 > r1X0 + 12) {
+                    const r1W = r1X1 - r1X0 + 1;
+                    if (r1W > Math.round(estW * 1.26)) {
+                        evalHorizontalRow(r1X0, r1X1, seamY, row1EndY, estW, null, null);
+                    } else {
+                        evalBox({
+                            x: r1X0,
+                            y: seamY,
+                            w: Math.min(r1W, estW),
+                            h: Math.max(16, row1EndY - seamY + 1)
+                        }, null);
+                    }
+                }
             }
         }
         return cards;
@@ -3421,13 +3877,15 @@
         const cc = cfg.colorCalib || {};
         const areaTot = w * h;
         const mask = sharedScratch.u8('ih_mask', areaTot);
+        const holeLumMin = typeof cc.paperLumMin === 'number' ? cc.paperLumMin : 178;
+        const holeSatMax = typeof cc.paperSatMax === 'number' ? cc.paperSatMax : 44;
         for (let y = 1; y < h - 1; y++) {
             for (let x = 1; x < w - 1; x++) {
                 const i = (y * w + x) * 4;
                 const r = rgba[i], g = rgba[i + 1], b = rgba[i + 2];
                 const lum = pixelLum(r, g, b);
                 if (r > g && (r - b) > 28 && lum < 208) continue;
-                if (isWhitePaper(r, g, b, cc.paperLumMin || 178, cc.paperSatMax || 40)) {
+                if (isWhitePaper(r, g, b, holeLumMin, holeSatMax)) {
                     mask[y * w + x] = 1;
                 }
             }
@@ -3457,7 +3915,8 @@
                 }
                 const cw = x1 - x0 + 1, ch = y1 - y0 + 1;
                 const aspect = cw / Math.max(1, ch);
-                if (area >= 140 && cw >= 15 && ch >= 15 && aspect >= 0.45 && aspect <= 2.25 &&
+                const fillRatio = area / Math.max(1, cw * ch);
+                if (area >= 140 && cw >= 15 && ch >= 15 && aspect >= 0.45 && aspect <= 2.25 && fillRatio >= 0.42 &&
                     (!bestComp || area > bestComp.area)) {
                     bestComp = { x: x0, y: y0, w: cw, h: ch, area };
                 }
@@ -3478,14 +3937,34 @@
             minWhiteFrac: 0.26,
             minInk: 22.0
         }));
-        if (!feats) return { present: whiteFrac >= 0.11, whiteFrac, card: null, box };
+        if (!feats) return { present: whiteFrac >= 0.08, whiteFrac, card: null, box };
         const cls = classifyCardFeatures(feats, model, cfg, opts);
-        if (!cls || cls.rejected) return { present: false, whiteFrac, card: null, box };
+        // Keep present=true whenever physical white card paper still occupies the Hole,
+        // even if this single blurred/shadowed frame failed minBoxConf/validator —
+        // otherwise stepHole resets after a 2-frame dip and re-emits the SAME card repeatedly!
+        if (!cls || cls.rejected) return { present: whiteFrac >= 0.08, whiteFrac, card: null, box };
+        // Snapshot the exact card pixels while the card is actually visible in the hole
+        // so delayed dedup emits NEVER show a stale thumbnail of the empty hole!
+        const cx0 = Math.max(0, box.x - 2), cy0 = Math.max(0, box.y - 2);
+        const cx1 = Math.min(w, box.x + box.w + 2), cy1 = Math.min(h, box.y + box.h + 2);
+        const cropW = Math.max(1, cx1 - cx0), cropH = Math.max(1, cy1 - cy0);
+        const cropRgba = new Uint8ClampedArray(cropW * cropH * 4);
+        for (let ry = 0; ry < cropH; ry++) {
+            const srcOff = ((cy0 + ry) * w + cx0) * 4;
+            cropRgba.set(rgba.subarray(srcOff, srcOff + cropW * 4), ry * cropW * 4);
+        }
         return {
             present: true,
             whiteFrac,
             box,
-            card: Object.assign({ box, feats, clarity: bestComp.area * (feats.redInk + feats.blackInk) }, cls)
+            card: Object.assign({
+                box,
+                feats,
+                cropRgba,
+                cropW,
+                cropH,
+                clarity: bestComp.area * (feats.redInk + feats.blackInk)
+            }, cls)
         };
     }
 
@@ -3702,16 +4181,33 @@
     // -----------------------------------------------------------------------
     // 7. Anti-Duplicate Persistent Temporal Trackers (Infinite & Classic)
     // -----------------------------------------------------------------------
+    function addVote(votesObj, key, weight, rawConf) {
+        if (!key) return;
+        const w = Math.max(1e-4, weight || 1);
+        const c = Math.max(0, Math.min(0.99, typeof rawConf === 'number' ? rawConf : 0.7));
+        if (!votesObj[key] || typeof votesObj[key] !== 'object') {
+            votesObj[key] = { w: 0, confW: 0 };
+        }
+        votesObj[key].w += w;
+        votesObj[key].confW += w * c;
+    }
+
     function aggregateVoteDistribution(votesObj, fallbackKey, fallbackConf) {
         let bestK = fallbackKey || '';
         let bestW = -1;
+        let bestConfW = 0;
         let totW = 0;
         for (const k of Object.keys(votesObj)) {
-            const w = votesObj[k];
+            const entry = votesObj[k];
+            const w = (entry && typeof entry === 'object') ? entry.w : entry;
+            const cw = (entry && typeof entry === 'object') ? entry.confW : (w * (fallbackConf || 0.85));
             totW += w;
-            if (w > bestW) { bestW = w; bestK = k; }
+            if (w > bestW) { bestW = w; bestConfW = cw; bestK = k; }
         }
-        const conf = totW > 0 ? Math.min(0.99, bestW / totW) : (fallbackConf || 0);
+        if (totW <= 0) return { key: bestK, conf: fallbackConf || 0 };
+        const voteShare = bestW / totW;
+        const avgRawConf = bestW > 0 ? (bestConfW / bestW) : (fallbackConf || 0);
+        const conf = Math.min(0.99, voteShare * avgRawConf);
         return { key: bestK, conf };
     }
 
@@ -3724,6 +4220,7 @@
             active: false,
             committed: false,
             firstSeenMs: 0,
+            emptySinceMs: 0,
             validFrames: 0,
             absentFrames: 0,
             prevSubLums: null,
@@ -3733,9 +4230,11 @@
             bestCard: null,
             lastCommitMs: -1e9,
             lastCommitHash: null,
-            lastCommitColor: null
+            lastCommitColor: null,
+            lastCommitCard: null
         };
         let pendingHoleEmits = [];
+        let recentHoleEmits = [];
         let recentPlayerCommits = [];
         let holeSuppressUntilMs = 0;
         let bettingActive = false;
@@ -3746,6 +4245,8 @@
         function clearHoleState() {
             holeState.active = false;
             holeState.committed = false;
+            holeState.firstSeenMs = 0;
+            holeState.emptySinceMs = 0;
             holeState.validFrames = 0;
             holeState.absentFrames = 0;
             holeState.rankVotes = {};
@@ -3763,7 +4264,9 @@
             holeState.lastCommitMs = -1e9;
             holeState.lastCommitHash = null;
             holeState.lastCommitColor = null;
+            holeState.lastCommitCard = null;
             pendingHoleEmits = [];
+            recentHoleEmits = [];
             recentPlayerCommits = [];
             holeSuppressUntilMs = 0;
             bettingActive = false;
@@ -3834,9 +4337,14 @@
             };
         }
 
-        function doesCardMatchHole(a, b) {
+        function doesCardMatchHole(a, b, relaxSuitOnSameRank) {
             if (!a || !b || a.color !== b.color) return false;
-            if (SUITS.includes(a.suit) && SUITS.includes(b.suit) && a.suit !== b.suit) return false;
+            const sameRank = !!(a.rank && b.rank && a.rank === b.rank);
+            if (SUITS.includes(a.suit) && SUITS.includes(b.suit) && a.suit !== b.suit) {
+                if (!(relaxSuitOnSameRank && sameRank && Math.min(a.suitConf || 0, b.suitConf || 0) < 0.92)) {
+                    return false;
+                }
+            }
             if (a.rank && b.rank && a.rankConf >= 0.72 && b.rankConf >= 0.72 && a.rank !== b.rank) return false;
             return true;
         }
@@ -3844,6 +4352,7 @@
         function stepHole(rgba, w, h, nowMs, opts) {
             const cfg = getConfig ? getConfig() : createDefaultConfig('infinite');
             const tr = cfg.tracker || {};
+            const o = opts || {};
             const model = getModel ? getModel() : null;
             const emitted = [];
 
@@ -3861,40 +4370,72 @@
             }
 
             const obs = detectInfiniteHoleZone(rgba, w, h, model, cfg, opts);
+            const holeConfirmFrames = Math.max(2, typeof tr.holeConfirmFrames === 'number' ? tr.holeConfirmFrames : 4);
+            const holeSettleMs = Math.max(120, typeof tr.holeSettleMs === 'number' ? tr.holeSettleMs : 260);
+            const holeEmptyClearMs = Math.max(140, typeof tr.holeEmptyClearMs === 'number' ? tr.holeEmptyClearMs : 320);
+            const holeCooldownMs = Math.max(600, typeof tr.holeCooldownMs === 'number' ? tr.holeCooldownMs : Math.max(1400, tr.sameCardCooldownMs || 900));
+            const holeMotionLockMax = Math.max(4.5, (tr.motionMeanMax || 3.5) * 1.4);
+            const holeMotionVoteMax = Math.max(8.5, (tr.motionMeanMax || 3.5) * 2.4);
 
-            const finalizeHole = () => {
-                if (!holeState.bestCard || holeState.validFrames < 2) return null;
+            const finalizeHole = (onExit) => {
+                if (!holeState.bestCard) return null;
+                const exitMinFrames = ((holeState.bestCard.rankConf || 0) >= 0.88 && (holeState.bestCard.pipConf || holeState.bestCard.suitConf || 0) >= 0.88)
+                    ? 2
+                    : Math.max(2, Math.min(3, holeConfirmFrames - 1));
+                const minFrames = onExit ? exitMinFrames : holeConfirmFrames;
+                if (holeState.validFrames < minFrames) return null;
+                const suitThresh = typeof tr.suitConfMin === 'number' ? tr.suitConfMin : 0.65;
+                const rankThresh = typeof tr.rankConfMin === 'number' ? tr.rankConfMin : 0.50;
                 const col = holeState.colorVotes.R >= holeState.colorVotes.B ? 'R' : 'B';
                 const sv = aggregateVoteDistribution(holeState.suitVotes, holeState.bestCard.suit, holeState.bestCard.suitConf);
                 const rv = aggregateVoteDistribution(holeState.rankVotes, holeState.bestCard.rank, holeState.bestCard.rankConf);
                 let suit = sv.key || col;
                 if (col === 'R' && (suit === 'S' || suit === 'C' || suit === 'B')) suit = 'R';
                 if (col === 'B' && (suit === 'H' || suit === 'D' || suit === 'R')) suit = 'B';
+                const aggSuitConf = sv.conf || holeState.bestCard.suitConf || 0;
+                if (SUITS.includes(suit) && aggSuitConf < suitThresh) suit = col;
+                const aggRankConf = rv.conf || holeState.bestCard.rankConf || 0;
+                const finalRank = (rv.key && aggRankConf >= rankThresh) ? rv.key : '';
+                // When a trained model is active (not colorOnly), drop blurry rankless Hole passes so they never pollute the queue
+                if (model && model.trained && !o.colorOnly && !finalRank) {
+                    return null;
+                }
                 const card = Object.assign({}, holeState.bestCard, {
                     color: col,
                     suit,
-                    suitConf: sv.conf || holeState.bestCard.suitConf,
-                    rank: rv.key || holeState.bestCard.rank,
-                    rankConf: rv.conf || holeState.bestCard.rankConf
+                    suitConf: aggSuitConf,
+                    rank: finalRank,
+                    rankConf: aggRankConf
                 });
-                const cooldown = tr.sameCardCooldownMs || 900;
-                if ((nowMs - holeState.lastCommitMs) < cooldown && holeState.lastCommitColor === card.color &&
-                    holeState.lastCommitHash && card.appearanceHash &&
-                    nccScore(holeState.lastCommitHash, card.appearanceHash) >= (tr.sameSlotNccMin || 0.60)) {
+                const sinceLastCommit = nowMs - holeState.lastCommitMs;
+                // Hard physical gap: dealer cannot scan two distinct cards through the barcode reader in < 550ms
+                if (sinceLastCommit < 550) {
                     return null;
+                }
+                if (sinceLastCommit < holeCooldownMs) {
+                    const nccGate = Math.max(0.45, (tr.sameSlotNccMin || 0.60) - 0.12);
+                    const sameAppearance = holeState.lastCommitColor === card.color &&
+                        holeState.lastCommitHash && card.appearanceHash &&
+                        nccScore(holeState.lastCommitHash, card.appearanceHash) >= nccGate;
+                    const sameIdentity = holeState.lastCommitCard && doesCardMatchHole(holeState.lastCommitCard, card, true);
+                    if (sameAppearance || sameIdentity) {
+                        return null;
+                    }
                 }
                 holeState.lastCommitMs = nowMs;
                 holeState.lastCommitHash = card.appearanceHash;
                 holeState.lastCommitColor = card.color;
+                holeState.lastCommitCard = card;
                 return card;
             };
 
             if (!obs.present) {
                 if (holeState.active) {
                     holeState.absentFrames++;
-                    if (holeState.absentFrames >= 2) {
+                    if (!holeState.emptySinceMs) holeState.emptySinceMs = nowMs;
+                    if ((nowMs - holeState.emptySinceMs) >= holeEmptyClearMs && holeState.absentFrames >= 2) {
                         if (!holeState.committed && nowMs >= holeSuppressUntilMs) {
-                            const c = finalizeHole();
+                            const c = finalizeHole(true);
                             if (c) emitted.push(c);
                         }
                         clearHoleState();
@@ -3902,6 +4443,7 @@
                 }
             } else {
                 holeState.absentFrames = 0;
+                holeState.emptySinceMs = 0;
 
                 if (!holeState.active) {
                     holeState.active = true;
@@ -3914,44 +4456,58 @@
                     holeState.bestCard = null;
                 }
 
-                if (obs.card) {
+                if (obs.card && !holeState.committed && mot.meanDiff <= holeMotionVoteMax) {
                     holeState.validFrames++;
-                    const wgt = (obs.card.clarity || 100) / (1.0 + mot.meanDiff * 0.1);
+                    const wgt = (obs.card.clarity || 100) / (1.0 + mot.meanDiff * 0.25);
                     holeState.colorVotes[obs.card.color] = (holeState.colorVotes[obs.card.color] || 0) + wgt;
-                    if (obs.card.suit) holeState.suitVotes[obs.card.suit] = (holeState.suitVotes[obs.card.suit] || 0) + wgt * (obs.card.suitConf || 0.7);
-                    if (obs.card.rank) holeState.rankVotes[obs.card.rank] = (holeState.rankVotes[obs.card.rank] || 0) + wgt * (obs.card.rankConf || 0.6);
+                    if (obs.card.suit) addVote(holeState.suitVotes, obs.card.suit, wgt, obs.card.pipConf || obs.card.suitConf || 0.7);
+                    if (obs.card.rank) addVote(holeState.rankVotes, obs.card.rank, wgt, obs.card.rankConf || 0.6);
                     if (!holeState.bestCard || wgt > (holeState.bestCard._wgt || 0)) {
                         holeState.bestCard = Object.assign({ _wgt: wgt }, obs.card);
                     }
-                    if (!holeState.committed && holeState.validFrames >= 3 && (nowMs - holeState.firstSeenMs) >= 200 && mot.meanDiff < 8.5) {
+                    if (holeState.validFrames >= holeConfirmFrames &&
+                        (nowMs - holeState.firstSeenMs) >= holeSettleMs &&
+                        mot.meanDiff <= holeMotionLockMax) {
                         holeState.committed = true;
                         if (nowMs >= holeSuppressUntilMs) {
-                            const c = finalizeHole();
+                            const c = finalizeHole(false);
                             if (c) emitted.push(c);
                         }
                     }
                 }
             }
 
-            // Dedup Hole emits against recent Player overlay commits, or queue for Player overlay claim
-            const dedupWin = tr.holeDedupWindowMs || 3200;
+            // Dedup Hole emits against recent Player & Dealer overlay commits, or hold for holeEmitDelayMs
+            // so crisp 2D overlays settle first and absorb duplicates cleanly!
+            const dedupWin = tr.holeDedupWindowMs || 3800;
+            const emitDelay = Math.max(400, Math.min(dedupWin, typeof tr.holeEmitDelayMs === 'number' ? tr.holeEmitDelayMs : 1900));
             recentPlayerCommits = recentPlayerCommits.filter(p => (nowMs - p.ts) <= dedupWin);
             for (const hc of emitted) {
-                const pIdx = recentPlayerCommits.findIndex(p => doesCardMatchHole(p.card, hc));
+                const pIdx = recentPlayerCommits.findIndex(p => doesCardMatchHole(p.card, hc, true));
                 if (pIdx >= 0) {
                     recentPlayerCommits.splice(pIdx, 1);
                     continue;
                 }
+                const dupPending = pendingHoleEmits.some(ph =>
+                    (nowMs - ph.ts) < holeCooldownMs && doesCardMatchHole(ph.card, hc, true)
+                );
+                if (dupPending) continue;
                 pendingHoleEmits.push({ card: hc, ts: nowMs });
             }
 
             const readyHole = [];
             const keepHole = [];
             for (const ph of pendingHoleEmits) {
-                if (nowMs - ph.ts >= dedupWin) readyHole.push(ph.card);
-                else keepHole.push(ph);
+                if (nowMs - ph.ts >= emitDelay) {
+                    readyHole.push(ph.card);
+                    recentHoleEmits.push({ card: ph.card, ts: nowMs });
+                } else {
+                    keepHole.push(ph);
+                }
             }
             pendingHoleEmits = keepHole;
+            const holeMemWin = Math.max(4800, dedupWin);
+            recentHoleEmits = recentHoleEmits.filter(rh => (nowMs - rh.ts) <= holeMemWin);
             return readyHole;
         }
 
@@ -3977,7 +4533,10 @@
                 ? detectInfiniteDealerZone(rgba, w, h, refGameW, refGameH, model, cfg, detOpts)
                 : detectInfinitePlayerZone(rgba, w, h, refGameW, refGameH, model, cfg, detOpts);
 
-            const emptyClearMs = tr.emptyClearMs || 550;
+            const dealerStillActive = (zoneKey === 'player' && !bettingActive && zoneState.dealer.slots.some(s => s.confirmed));
+            const emptyClearMs = dealerStillActive
+                ? Math.max(1600, tr.emptyClearMs || 550)
+                : (tr.emptyClearMs || 550);
             if (cards.length === 0) {
                 if (!st.emptySince) st.emptySince = nowMs;
                 else if (nowMs - st.emptySince >= emptyClearMs && st.slots.length > 0) {
@@ -4040,6 +4599,58 @@
                 }
             }
 
+            // Pass 2 (Split / Large-Shift Relocation Match):
+            // When the player clicks SPLIT in Infinite Blackjack, the 2 already-confirmed center cards jump
+            // far apart to Left (slanted '/', shrunk) and Right (slanted '\', shrunk & dimmed), exceeding
+            // normal Pass-1 proximity (dxNorm > 0.34 / dyNorm > 0.24) and dropping IoU to 0.
+            // Relocate any UNMATCHED confirmed slot whose exact card identity reappeared elsewhere in the zone
+            // so split hands NEVER double-count the original pair, while genuine new 8-deck duplicates still emit
+            // (because the original card stays matched in Pass 1)!
+            if (zoneKey === 'player') {
+                const confirmedSlotsList = st.slots.filter(s => s.confirmed);
+                const relocPairs = [];
+                for (let ci = 0; ci < cards.length; ci++) {
+                    if (matchedSlotForCard[ci] >= 0) continue;
+                    const c = cards[ci];
+                    const cRank = c.rank || ((c.rankConf || 0) >= 0.45 ? (c.rawRankGuess || '') : '');
+                    const cSuit = SUITS.includes(c.suit) ? c.suit : ((c.pipConf || c.suitConf || 0) >= 0.55 ? (c.rawSuitGuess || c.suit) : c.suit);
+                    for (let si = 0; si < st.slots.length; si++) {
+                        if (usedSlotIdx.has(si)) continue;
+                        const sl = st.slots[si];
+                        if (!sl.confirmed || sl.color !== c.color) continue;
+
+                        const dxNorm = Math.abs((sl.box.x + sl.box.w * 0.5) - (c.box.x + c.box.w * 0.5)) / Math.max(1, w);
+                        const dyNorm = Math.abs((sl.box.y + sl.box.h * 0.5) - (c.box.y + c.box.h * 0.5)) / Math.max(1, h);
+                        if (dxNorm > 0.78 || dyNorm > 0.62) continue;
+
+                        const appSim = (sl.appearanceHash && c.appearanceHash) ? nccScore(sl.appearanceHash, c.appearanceHash) : 0;
+                        const sameRank = !!(sl.rank && cRank && sl.rank === cRank);
+                        const bothRanked = !!(sl.rank && cRank);
+                        if (bothRanked && !sameRank) continue;
+
+                        const slFour = SUITS.includes(sl.suit);
+                        const cFour = SUITS.includes(cSuit);
+                        const sameSuit = (slFour && cFour && sl.suit === cSuit);
+                        const compatSuit = sameSuit || !slFour || !cFour ||
+                            (sameRank && Math.min(sl.suitConf || 0, c.pipConf || c.suitConf || 0) < 0.88);
+                        if (!compatSuit) continue;
+
+                        const validReloc = sameRank ||
+                            (!bothRanked && (appSim >= Math.max(0.45, nccMin - 0.15) || (sameSuit && cards.length <= confirmedSlotsList.length)));
+                        if (!validReloc) continue;
+
+                        const score = (sameRank ? 3.0 : 0) + (sameSuit ? 2.0 : 0.6) + appSim * 1.5 - dxNorm * 0.8 - dyNorm * 0.6;
+                        relocPairs.push({ ci, si, score });
+                    }
+                }
+                relocPairs.sort((a, b) => b.score - a.score);
+                for (const rp of relocPairs) {
+                    if (matchedSlotForCard[rp.ci] >= 0 || usedSlotIdx.has(rp.si)) continue;
+                    matchedSlotForCard[rp.ci] = rp.si;
+                    usedSlotIdx.add(rp.si);
+                }
+            }
+
             // Detect edited video jump-cut: ALL previously confirmed slots disappeared AND completely incompatible cards appeared
             const confirmedSlots = st.slots.filter(s => s.confirmed);
             if (confirmedSlots.length > 0 && usedSlotIdx.size === 0 && cards.length <= confirmedSlots.length) {
@@ -4071,8 +4682,8 @@
                     sl.lastSeenMs = nowMs;
                     sl.seenFrames++;
                     if (c.appearanceHash) sl.appearanceHash = c.appearanceHash;
-                    if (c.suit) sl.suitVotes[c.suit] = (sl.suitVotes[c.suit] || 0) + (c.suitConf || 0.7);
-                    if (c.rank) sl.rankVotes[c.rank] = (sl.rankVotes[c.rank] || 0) + (c.rankConf || 0.6);
+                    if (c.suit) addVote(sl.suitVotes, c.suit, 1.0, c.pipConf || c.suitConf || 0.7);
+                    if (c.rank) addVote(sl.rankVotes, c.rank, 1.0, c.rankConf || 0.6);
                     const sv = aggregateVoteDistribution(sl.suitVotes, c.suit, c.suitConf);
                     const rv = aggregateVoteDistribution(sl.rankVotes, c.rank, c.rankConf);
                     sl.suit = sv.key || c.suit;
@@ -4092,16 +4703,37 @@
                             nccScore(rc.appearanceHash, sl.appearanceHash) >= nccMin
                         );
                         if (!isDup) {
+                            const suitThresh = typeof tr.suitConfMin === 'number' ? tr.suitConfMin : 0.65;
+                            const rankThresh = typeof tr.rankConfMin === 'number' ? tr.rankConfMin : 0.50;
+                            let emitSuit = sl.suit;
+                            if (SUITS.includes(emitSuit) && (sl.suitConf || 0) < suitThresh) emitSuit = sl.color || emitSuit;
+                            const emitRank = (sl.rank && (sl.rankConf || 0) >= rankThresh) ? sl.rank : '';
                             const finalCard = Object.assign({}, c, {
-                                suit: sl.suit,
+                                suit: emitSuit,
                                 suitConf: sl.suitConf,
-                                rank: sl.rank,
+                                rank: emitRank,
                                 rankConf: sl.rankConf
                             });
-                            if (zoneKey === 'player') {
-                                const hIdx = pendingHoleEmits.findIndex(ph => doesCardMatchHole(finalCard, ph.card));
-                                if (hIdx >= 0) pendingHoleEmits.splice(hIdx, 1);
-                                recentPlayerCommits.push({ card: finalCard, ts: nowMs });
+                            let alreadyEmittedByHole = false;
+                            if (zoneKey === 'player' || zoneKey === 'dealer') {
+                                const holeMemWin = Math.max(4800, tr.holeDedupWindowMs || 3800);
+                                recentHoleEmits = recentHoleEmits.filter(rh => (nowMs - rh.ts) <= holeMemWin);
+                                let hIdx = pendingHoleEmits.findIndex(ph => doesCardMatchHole(finalCard, ph.card, false));
+                                if (hIdx < 0) hIdx = pendingHoleEmits.findIndex(ph => doesCardMatchHole(finalCard, ph.card, true));
+                                if (hIdx >= 0) {
+                                    // Overlay confirmed before Hole timer expired -> absorb pending Hole emit
+                                    pendingHoleEmits.splice(hIdx, 1);
+                                } else {
+                                    // Hole already emitted this exact card a moment ago -> consume 1 entry & suppress duplicate!
+                                    const rIdx = recentHoleEmits.findIndex(rh => doesCardMatchHole(finalCard, rh.card, false));
+                                    if (rIdx >= 0) {
+                                        recentHoleEmits.splice(rIdx, 1);
+                                        alreadyEmittedByHole = true;
+                                    }
+                                }
+                                if (!alreadyEmittedByHole) {
+                                    recentPlayerCommits.push({ card: finalCard, ts: nowMs });
+                                }
                             }
                             st.recentCommitted.push({
                                 box: sl.box,
@@ -4109,14 +4741,16 @@
                                 appearanceHash: sl.appearanceHash,
                                 ts: nowMs
                             });
-                            emitted.push(finalCard);
+                            if (!alreadyEmittedByHole) {
+                                emitted.push(finalCard);
+                            }
                         }
                     }
                 } else {
                     const suitVotes = {};
                     const rankVotes = {};
-                    if (c.suit) suitVotes[c.suit] = c.suitConf || 0.7;
-                    if (c.rank) rankVotes[c.rank] = c.rankConf || 0.6;
+                    if (c.suit) addVote(suitVotes, c.suit, 1.0, c.pipConf || c.suitConf || 0.7);
+                    if (c.rank) addVote(rankVotes, c.rank, 1.0, c.rankConf || 0.6);
                     st.slots.push({
                         box: c.box,
                         color: c.color,

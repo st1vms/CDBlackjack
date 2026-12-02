@@ -80,6 +80,26 @@
     const broadcastChan = (typeof BroadcastChannel !== 'undefined')
         ? new BroadcastChannel('bj_scanner_model_updates')
         : null;
+    if (broadcastChan) {
+        broadcastChan.onmessage = async (ev) => {
+            const data = ev.data || {};
+            if (data.kind === 'config' && (!data.modelType || data.modelType === activeModelType)) {
+                try {
+                    const r = await fetch(`/api/scanner/${activeModelType}/config`, { cache: 'no-store' });
+                    if (r.ok) {
+                        const rawCfg = await r.json();
+                        if (rawCfg && rawCfg.exists !== false) {
+                            config = M.mergeConfig(activeModelType, rawCfg);
+                            syncSlidersFromConfig();
+                            if (activeTab === 'capture') renderCaptureCanvas();
+                            else if (activeTab === 'label' && isFrozen) detectCandidatesOnFrozenFrame();
+                            setDiskBadge('Synced from Dashboard ✓', true);
+                        }
+                    }
+                } catch (_) {}
+            }
+        };
+    }
 
     // -----------------------------------------------------------------------
     // Persistence API Helpers
@@ -201,6 +221,23 @@
     // -----------------------------------------------------------------------
     // Status Strip, Inbox & Model Switcher
     // -----------------------------------------------------------------------
+    function isLiveImportedSample(sm) {
+        if (!sm) return false;
+        if (sm.source === 'live_correction' || sm.source === 'live_not_card') return true;
+        const id = String(sm.id || '');
+        return id.startsWith('live_') || id.startsWith('inb_');
+    }
+
+    function isUnreviewedLiveSample(sm) {
+        if (!isLiveImportedSample(sm)) return false;
+        if (sm.needsReview === true) return true;
+        if (sm.reviewed === true || sm.needsReview === false) return false;
+        if (trainedModelRaw && trainedModelRaw.trainedAt && sm.createdAt && sm.createdAt > trainedModelRaw.trainedAt) {
+            return true;
+        }
+        return false;
+    }
+
     function updateStatusStrip() {
         $('stActiveModel').textContent = `Model: ${activeModelType.toUpperCase()}`;
         $('lblCfgModel').textContent = activeModelType;
@@ -213,6 +250,33 @@
         const seenS = new Set(pos.map(s => s.suit).filter(s => SUITS.includes(s)));
         $('stCoverage').textContent = `Coverage: ${seenR.size}/13 Ranks · ${seenS.size}/4 Suits`;
         $('stCoverage').className = 'ts-pill ' + ((seenR.size === 13 && seenS.size === 4) ? 'ok' : '');
+
+        const unreviewedLiveCnt = samples.filter(isUnreviewedLiveSample).length;
+        const totalLiveCnt = samples.filter(isLiveImportedSample).length;
+        const tabBadge = $('tabDatasetNewBadge');
+        if (tabBadge) {
+            tabBadge.style.display = unreviewedLiveCnt > 0 ? 'inline-block' : 'none';
+            tabBadge.textContent = `${unreviewedLiveCnt} new`;
+        }
+        const fltMode = $('fltGalleryMode');
+        if (fltMode) {
+            const optNew = fltMode.querySelector('option[value="live_new"]');
+            const optAllLive = fltMode.querySelector('option[value="live_all"]');
+            if (optNew) optNew.textContent = unreviewedLiveCnt > 0
+                ? `New Live Imports (${unreviewedLiveCnt} to check)`
+                : 'New Live Imports (0 pending)';
+            if (optAllLive) optAllLive.textContent = `All Live Session Imports (${totalLiveCnt})`;
+        }
+        const liveBanner = $('liveReviewBannerTab3');
+        if (liveBanner) {
+            liveBanner.style.display = unreviewedLiveCnt > 0 ? 'flex' : 'none';
+            if (unreviewedLiveCnt > 0 && $('lblLiveReviewText')) {
+                $('lblLiveReviewText').innerHTML = `<strong>${unreviewedLiveCnt} new live-session sample${unreviewedLiveCnt === 1 ? '' : 's'}</strong> highlighted in purple — click any thumbnail to verify Rank/Suit crops &amp; label, or click <strong>✓ OK</strong> if already accurate.`;
+            }
+            if ($('btnFilterNewLive') && fltMode) {
+                $('btnFilterNewLive').style.display = fltMode.value === 'live_new' ? 'none' : 'inline-block';
+            }
+        }
 
         const needsRetrain = !!(datasetDirtySinceTrain && trainedModelRaw && trainedModelRaw.trained);
         const modEl = $('stModelAcc');
@@ -258,6 +322,8 @@
 
     async function importInboxItems() {
         if (inboxItems.length === 0) return;
+        const importedAt = new Date().toISOString();
+        let importedCount = 0;
         for (const it of inboxItems) {
             const f = it.feats || {};
             if (!f.validFeat) continue;
@@ -268,10 +334,16 @@
             }
             dataset.samples.push({
                 id,
-                createdAt: it.createdAt || new Date().toISOString(),
+                source: it.source || (it.isNegative ? 'live_not_card' : 'live_correction'),
+                createdAt: it.createdAt || importedAt,
+                importedAt,
+                needsReview: true,
+                reviewed: false,
                 isNegative: !!it.isNegative,
                 rank: it.isNegative ? '' : (it.rank || ''),
                 suit: it.isNegative ? '' : (it.suit || ''),
+                predRank: it.predRank || '',
+                predSuit: it.predSuit || '',
                 zone: it.zone || 'player',
                 patchFile: it.thumbUrl ? patchFile : '',
                 rank20x24: f.rank20x24 || null,
@@ -280,11 +352,17 @@
                 suitFeat: f.suitFeat || null,
                 validFeat: f.validFeat || null
             });
+            importedCount++;
         }
         await saveDatasetToDisk();
         await fetch(`/api/scanner/${activeModelType}/inbox`, { method: 'DELETE' });
         inboxItems = [];
         renderInboxBanner();
+        if (importedCount > 0) {
+            if ($('fltGalleryMode')) $('fltGalleryMode').value = 'live_new';
+            switchTab('dataset');
+        }
+        updateStatusStrip();
         renderCoverageAndGallery();
     }
 
@@ -519,6 +597,9 @@
         setSld('sldSuitConf', 'valSuitConf', tr.suitConfMin ?? 0.65, 2);
         setSld('sldRankConf', 'valRankConf', tr.rankConfMin ?? 0.50, 2);
         setSld('sldCardConf', 'valCardConf', tr.cardConfMin ?? 0.50, 2);
+        setSld('sldMinBoxConf', 'valMinBoxConf', tr.minBoxConf ?? 0.50, 2);
+        setSld('sldHoleFrames', 'valHoleFrames', tr.holeConfirmFrames ?? 4, 0);
+        setSld('sldHoleDelay', 'valHoleDelay', tr.holeEmitDelayMs ?? 1900, 0);
 
         setSld('sldConfirmFrames', 'valConfirmFrames', tr.confirmFrames ?? 3, 0);
         setSld('sldSameNcc', 'valSameNcc', tr.sameSlotNccMin ?? 0.60, 2);
@@ -564,6 +645,7 @@
         const cropW = nativeSrc ? nativeSrc.sw : gameCv.width;
         const cropH = nativeSrc ? nativeSrc.sh : gameCv.height;
         const skipHole = !!(runOpts && runOpts.skipHole);
+        const detOpts = (runOpts && runOpts.keepLowConf) ? { keepLowConf: true } : {};
         const allCards = [];
         const zones = config.zones || {};
 
@@ -598,11 +680,11 @@
                 const sub = extractSub(z, zk === 'hole' ? 140 : 340);
                 let dets = [];
                 if (zk === 'dealer') {
-                    dets = M.detectInfiniteDealerZone(sub.rgba, sub.dw, sub.dh, sub.refW, sub.refH, trainedModelHydrated, config, {});
+                    dets = M.detectInfiniteDealerZone(sub.rgba, sub.dw, sub.dh, sub.refW, sub.refH, trainedModelHydrated, config, detOpts);
                 } else if (zk === 'player') {
-                    dets = M.detectInfinitePlayerZone(sub.rgba, sub.dw, sub.dh, sub.refW, sub.refH, trainedModelHydrated, config, {});
+                    dets = M.detectInfinitePlayerZone(sub.rgba, sub.dw, sub.dh, sub.refW, sub.refH, trainedModelHydrated, config, detOpts);
                 } else {
-                    const ho = M.detectInfiniteHoleZone(sub.rgba, sub.dw, sub.dh, trainedModelHydrated, config, {});
+                    const ho = M.detectInfiniteHoleZone(sub.rgba, sub.dw, sub.dh, trainedModelHydrated, config, detOpts);
                     if (ho.present && ho.card) dets = [ho.card];
                 }
                 const scaleX = sub.dispW / sub.dw, scaleY = sub.dispH / sub.dh;
@@ -625,9 +707,9 @@
                 const sub = extractSub(z, zk === 'playerArc' ? 640 : 280);
                 const bg = classicEmptyFelt[zk];
                 const { solid } = M.buildClassicFeltSolidMask(sub.rgba, sub.dw, sub.dh, (bg && bg.length === sub.rgba.length) ? bg : null, config);
-                const dets = M.detectClassicFeltZone(sub.rgba, sub.dw, sub.dh, sub.refW, sub.refH, solid, trainedModelHydrated, config, {
+                const dets = M.detectClassicFeltZone(sub.rgba, sub.dw, sub.dh, sub.refW, sub.refH, solid, trainedModelHydrated, config, Object.assign({
                     isDealerFelt: zk === 'dealerFelt'
-                });
+                }, detOpts));
                 const scaleX = sub.dispW / sub.dw, scaleY = sub.dispH / sub.dh;
                 for (const d of dets) {
                     allCards.push(Object.assign({}, d, {
@@ -829,16 +911,20 @@
 
             const cols = { dealer: '#38bdf8', player: '#00e676', hole: '#ffa502', bets: '#a855f7', dealerFelt: '#38bdf8', playerArc: '#00e676' };
             for (const zk of Object.keys(config.zones)) {
-                if (zk === 'hole' && config.monitorHole === false) continue;
-                if (zk === 'bets' && config.pauseHoleOnBets === false) continue;
                 const z = config.zones[zk];
                 const rx = z[0] * zw, ry = z[1] * zh, rw = z[2] * zw, rh = z[3] * zh;
-                const isBetsActive = (zk === 'bets' && holePausedByBets);
-                const isHolePaused = (zk === 'hole' && holePausedByBets);
-                const col = isBetsActive ? '#00e676' : (cols[zk] || '#38bdf8');
+                const isHoleDisabled = (zk === 'hole' && config.monitorHole === false);
+                const isBetsDisabled = (zk === 'bets' && config.pauseHoleOnBets === false);
+                const isBetsActive = (zk === 'bets' && !isBetsDisabled && holePausedByBets);
+                const isHolePaused = (zk === 'hole' && !isHoleDisabled && holePausedByBets);
+                const col = isHoleDisabled
+                    ? 'rgba(255, 165, 2, 0.55)'
+                    : (isBetsDisabled
+                        ? 'rgba(168, 85, 247, 0.50)'
+                        : (isBetsActive ? '#00e676' : (cols[zk] || '#38bdf8')));
                 ctx.strokeStyle = col;
-                ctx.lineWidth = isBetsActive ? 2.5 : 2;
-                if (isHolePaused) ctx.setLineDash([5, 4]);
+                ctx.lineWidth = isBetsActive ? 2.5 : ((isHoleDisabled || isBetsDisabled) ? 1.6 : 2);
+                if (isHolePaused || isHoleDisabled || isBetsDisabled) ctx.setLineDash([5, 4]);
                 ctx.strokeRect(rx, ry, rw, rh);
                 ctx.setLineDash([]);
                 ctx.fillStyle = col;
@@ -853,11 +939,17 @@
                 ctx.textAlign = 'left';
                 let zLabel = zk.toUpperCase();
                 if (zk === 'bets') {
-                    zLabel = isBetsActive
-                        ? (bettingInfo.holding
-                            ? 'BETS [GRACE HOLD — HOLE PAUSED]'
-                            : `BETS [ACTIVE · ${bettingInfo.barColor.toUpperCase()} ${Math.round(bettingInfo.barFrac * 100)}% — HOLE PAUSED]`)
-                        : 'BETS [idle — place over PLACE YOUR BETS bar]';
+                    if (isBetsDisabled) {
+                        zLabel = 'BETS [OFF]';
+                    } else {
+                        zLabel = isBetsActive
+                            ? (bettingInfo.holding
+                                ? 'BETS [GRACE HOLD — HOLE PAUSED]'
+                                : `BETS [ACTIVE · ${bettingInfo.barColor.toUpperCase()} ${Math.round(bettingInfo.barFrac * 100)}% — HOLE PAUSED]`)
+                            : 'BETS [idle — place over PLACE YOUR BETS bar]';
+                    }
+                } else if (isHoleDisabled) {
+                    zLabel = 'HOLE [OFF — enable Monitor Hole]';
                 } else if (isHolePaused) {
                     zLabel = 'HOLE [PAUSED: BETTING]';
                 }
@@ -971,13 +1063,13 @@
         if (customFlip && typeof customFlip.suit === 'boolean') opts.suitFlip180 = customFlip.suit;
 
         const feats = M.extractCardFeatures(imgData.data, fw, fh, box, opts);
-        const pred = feats ? M.classifyCardFeatures(feats, trainedModelHydrated, config, { ignoreValidator: true, rawRank: true }) : null;
+        const pred = feats ? M.classifyCardFeatures(feats, trainedModelHydrated, config, { ignoreValidator: true, keepLowConf: true, rawRank: true }) : null;
         return { feats, pred, zKey };
     }
 
     function detectCandidatesOnFrozenFrame() {
         if (!frozenGameCanvas.width || !frozenGameCanvas.height) return;
-        const dets = runDetectionsOnGameCanvas(frozenGameCanvas);
+        const dets = runDetectionsOnGameCanvas(frozenGameCanvas, null, { keepLowConf: true });
         const existingByFeat = new Map();
         for (const sm of (dataset.samples || [])) {
             const k = sampleFeatureFingerprint(sm.zone, sm.validFeat);
@@ -1012,7 +1104,7 @@
         if (!isFrozen || candidates.length === 0) return;
         for (const c of candidates) {
             if (!c.feats) continue;
-            const pred = M.classifyCardFeatures(c.feats, trainedModelHydrated, config, { ignoreValidator: true, rawRank: true });
+            const pred = M.classifyCardFeatures(c.feats, trainedModelHydrated, config, { ignoreValidator: true, keepLowConf: true, rawRank: true });
             if (!pred) continue;
             c.predRank = pred.rank || pred.rawRankGuess || '';
             c.predRankConf = pred.rankConf || 0;
@@ -1056,12 +1148,16 @@
         }
 
         // Draw candidate boxes first, then non-overlapping tags (scaled cleanly to dispW x dispH)
+        const liveMinBox = (config.tracker && typeof config.tracker.minBoxConf === 'number') ? config.tracker.minBoxConf : 0.50;
         candidates.forEach((c, idx) => {
             const b = c.box;
             const isSel = idx === selectedCandIdx && !c.saved;
-            ctx.strokeStyle = c.saved ? 'rgba(0, 230, 118, 0.5)' : (c.isNegative ? '#ff4757' : (isSel ? '#38bdf8' : '#ffd166'));
+            const belowCutoff = liveMinBox > 0 && ((c.predRankConf || 0) < liveMinBox || (c.predSuitConf || 0) < liveMinBox);
+            ctx.strokeStyle = c.saved ? 'rgba(0, 230, 118, 0.5)' : (c.isNegative ? '#ff4757' : (isSel ? '#38bdf8' : (belowCutoff ? 'rgba(255, 209, 102, 0.55)' : '#ffd166')));
             ctx.lineWidth = isSel ? 2.6 : 1.5;
+            if (belowCutoff && !isSel && !c.saved && !c.isNegative) ctx.setLineDash([4, 3]);
             ctx.strokeRect(b.x * scX, b.y * scY, b.w * scX, b.h * scY);
+            ctx.setLineDash([]);
         });
         const placedCandTags = [];
         candidates.forEach((c, idx) => {
@@ -1644,7 +1740,7 @@
             suitFeat: new Float32Array(sm.suitFeat),
             validFeat: new Float32Array(sm.validFeat)
         };
-        return M.classifyCardFeatures(pseudoFeats, trainedModelHydrated, config, { ignoreValidator: true });
+        return M.classifyCardFeatures(pseudoFeats, trainedModelHydrated, config, { ignoreValidator: true, keepLowConf: true });
     }
 
     function closeSampleEditor() {
@@ -1670,7 +1766,13 @@
         }
         panel.style.display = 'block';
         const lbl = sm.isNegative ? 'NOT CARD' : `${sm.rank || '?'}${GLYPHS[sm.suit] || '?'}`;
-        $('lblEditSampleMeta').textContent = `· [${sm.zone || '?'}] Current: ${lbl}`;
+        const liveOriginTag = isLiveImportedSample(sm)
+            ? ` · LIVE${(sm.predRank || sm.predSuit) ? ` (Was ${sm.predRank || '?'}${GLYPHS[sm.predSuit] || sm.predSuit || ''})` : ''}${isUnreviewedLiveSample(sm) ? ' [NEW]' : ''}`
+            : '';
+        $('lblEditSampleMeta').textContent = `· [${sm.zone || '?'}] Current: ${lbl}${liveOriginTag}`;
+        if ($('btnMarkSampleReviewed')) {
+            $('btnMarkSampleReviewed').style.display = isUnreviewedLiveSample(sm) ? 'inline-block' : 'none';
+        }
 
         const cv = $('cvEditPatch');
         const ctx = cv.getContext('2d');
@@ -1709,7 +1811,7 @@
         drawFloatGridToCanvas(sGrid, M.SUIT_N, M.SUIT_N, 'cvEditSuit', col);
 
         const pred = activeFeats
-            ? M.classifyCardFeatures(activeFeats, trainedModelHydrated, config, { ignoreValidator: true })
+            ? M.classifyCardFeatures(activeFeats, trainedModelHydrated, config, { ignoreValidator: true, keepLowConf: true })
             : classifySavedSample(sm);
         if (pred) {
             const pSuit = M.SUITS.includes(pred.suit) ? pred.suit : (pred.rawSuitGuess || '?');
@@ -1832,6 +1934,8 @@
         const errSet = new Set((trainedModelRaw && trainedModelRaw.metrics && trainedModelRaw.metrics.misclassifiedIds) || []);
 
         const filtered = (dataset.samples || []).filter(sm => {
+            if (mode === 'live_new' && !isUnreviewedLiveSample(sm) && !(isLiveImportedSample(sm) && fixedSampleIds.has(sm.id))) return false;
+            if (mode === 'live_all' && !isLiveImportedSample(sm)) return false;
             if (mode === 'errors' && !errSet.has(sm.id) && !fixedSampleIds.has(sm.id)) return false;
             if (mode === 'neg' && !sm.isNegative) return false;
             if (mode === 'pos' && sm.isNegative) return false;
@@ -1839,15 +1943,25 @@
             if (sFlt && sm.suit !== sFlt) return false;
             return true;
         }).slice().reverse();
+        // Float unreviewed new live-session imports to the top so they are immediately visible!
+        filtered.sort((a, b) => (isUnreviewedLiveSample(b) ? 1 : 0) - (isUnreviewedLiveSample(a) ? 1 : 0));
+
+        if ($('btnFilterNewLive')) {
+            $('btnFilterNewLive').style.display = mode === 'live_new' ? 'none' : 'inline-block';
+        }
 
         const gal = $('sampleGallery');
         if (filtered.length === 0) {
-            gal.innerHTML = '<span class="scanner-empty-hint">No matching samples in dataset.</span>';
+            gal.innerHTML = mode === 'live_new'
+                ? '<span class="scanner-empty-hint">All imported live-session samples have been reviewed ✓</span>'
+                : '<span class="scanner-empty-hint">No matching samples in dataset.</span>';
             return;
         }
 
         gal.innerHTML = filtered.slice(0, 160).map(sm => {
             const isFixed = fixedSampleIds.has(sm.id);
+            const isLive = isLiveImportedSample(sm);
+            const isLiveNew = isUnreviewedLiveSample(sm) && !isFixed;
             const isErr = errSet.has(sm.id) && !isFixed;
             const isEd = sm.id === editingSampleId;
             const imgUrl = sm.patchFile ? `/api/scanner/${activeModelType}/patches/${encodeURIComponent(sm.patchFile)}` : '';
@@ -1856,6 +1970,11 @@
             let statusBadgeHtml = '';
             if (isFixed) {
                 statusBadgeHtml = '<div class="sample-fixed-badge">Fixed ✓ — Retrain</div>';
+            } else if (isLiveNew) {
+                const wasStr = (sm.predRank || sm.predSuit)
+                    ? ` · Was ${sm.predRank || '?'}${GLYPHS[sm.predSuit] || sm.predSuit || ''}`
+                    : ' · CHECK';
+                statusBadgeHtml = `<div class="sample-live-badge">NEW LIVE${wasStr}</div>`;
             } else if (isErr && trainedModelHydrated) {
                 const pr = classifySavedSample(sm);
                 if (pr) {
@@ -1863,7 +1982,10 @@
                     statusBadgeHtml = `<div class="sample-err-pred">Pred: ${pr.rank || '?'}${GLYPHS[ps] || ps}</div>`;
                 }
             }
-            return `<div class="sample-card ${isFixed ? 'is-fixed' : (isErr ? 'is-err' : '')} ${sm.isNegative ? 'is-neg' : ''} ${isEd ? 'editing' : ''}" data-sid="${sm.id}">
+            const stateCls = isFixed ? 'is-fixed' : (isLiveNew ? 'is-live-new' : (isErr ? 'is-err' : ''));
+            const livePill = isLive ? '<span class="sample-live-tag">LIVE</span>' : '';
+            const okBtn = isLiveNew ? '<button type="button" class="sm-ok-btn" title="Mark this imported live sample as reviewed">✓ OK</button>' : '';
+            return `<div class="sample-card ${stateCls} ${sm.isNegative ? 'is-neg' : ''} ${isEd ? 'editing' : ''}" data-sid="${sm.id}">
                 <div class="sample-thumb-wrap" title="Click to inspect Rank/Suit crops, re-crop, or fix label">
                     ${imgUrl ? `<img src="${imgUrl}" alt="">` : '<span>patch</span>'}
                 </div>
@@ -1874,7 +1996,7 @@
                     <button type="button" class="st-del sm-del-btn" title="Delete sample">✕</button>
                 </div>
                 ${statusBadgeHtml}
-                <div style="color:var(--muted); font-size:0.66rem;">${sm.zone || ''} · <a href="#" class="sm-edit-link" style="color:var(--accent); text-decoration:none;">Inspect/Fix</a></div>
+                <div style="color:var(--muted); font-size:0.66rem;">${livePill}${sm.zone || ''} · <a href="#" class="sm-edit-link" style="color:var(--accent); text-decoration:none;">Inspect/Fix</a>${okBtn}</div>
             </div>`;
         }).join('');
 
@@ -1884,6 +2006,7 @@
             if (!sm) return;
             const thumb = cardEl.querySelector('.sample-thumb-wrap');
             const editLink = cardEl.querySelector('.sm-edit-link');
+            const okBtn = cardEl.querySelector('.sm-ok-btn');
             const rSel = cardEl.querySelector('.sm-sel-rank');
             const sSel = cardEl.querySelector('.sm-sel-suit');
             const delBtn = cardEl.querySelector('.sm-del-btn');
@@ -1896,9 +2019,20 @@
                     openSampleEditor(sid);
                 });
             }
+            if (okBtn) {
+                okBtn.addEventListener('click', async () => {
+                    sm.needsReview = false;
+                    sm.reviewed = true;
+                    await saveDatasetToDisk();
+                    renderCoverageAndGallery();
+                    if (editingSampleId === sid) renderSampleEditor();
+                });
+            }
             if (rSel) {
                 rSel.addEventListener('change', async () => {
                     sm.rank = rSel.value;
+                    sm.needsReview = false;
+                    sm.reviewed = true;
                     fixedSampleIds.add(sid);
                     await saveDatasetToDisk();
                     renderCoverageAndGallery();
@@ -1908,6 +2042,8 @@
             if (sSel) {
                 sSel.addEventListener('change', async () => {
                     sm.suit = sSel.value;
+                    sm.needsReview = false;
+                    sm.reviewed = true;
                     fixedSampleIds.add(sid);
                     await saveDatasetToDisk();
                     renderCoverageAndGallery();
@@ -1941,7 +2077,7 @@
         }
 
         if (trainWorker) { trainWorker.terminate(); trainWorker = null; }
-        trainWorker = new Worker('scanner_trainer_worker.js?v=45');
+        trainWorker = new Worker('scanner_trainer_worker.js?v=58');
         $('btnRunTraining').disabled = true;
         $('btnPublishModel').disabled = true;
         $('trainProgFill').style.width = '3%';
@@ -2495,6 +2631,9 @@
         bindSld('sldSuitConf', 'valSuitConf', 'tracker', 'suitConfMin', true, 2, true);
         bindSld('sldRankConf', 'valRankConf', 'tracker', 'rankConfMin', true, 2, true);
         bindSld('sldCardConf', 'valCardConf', 'tracker', 'cardConfMin', true, 2, true);
+        bindSld('sldMinBoxConf', 'valMinBoxConf', 'tracker', 'minBoxConf', true, 2, true);
+        bindSld('sldHoleFrames', 'valHoleFrames', 'tracker', 'holeConfirmFrames', false, 0, false);
+        bindSld('sldHoleDelay', 'valHoleDelay', 'tracker', 'holeEmitDelayMs', false, 0, false);
 
         bindSld('sldConfirmFrames', 'valConfirmFrames', 'tracker', 'confirmFrames', false, 0, false);
         bindSld('sldSameNcc', 'valSameNcc', 'tracker', 'sameSlotNccMin', true, 2, false);
@@ -2556,14 +2695,17 @@
                 }
                 calibDrag = { type: 'crop_new', sx: pt.x, sy: pt.y };
             } else {
-                for (const zk of Object.keys(config.zones)) {
-                    if (zk === 'hole' && config.monitorHole === false) continue;
-                    if (zk === 'bets' && config.pauseHoleOnBets === false) continue;
+                const visibleKeys = Object.keys(config.zones)
+                    .sort((a, b) => (config.zones[a][2] * config.zones[a][3]) - (config.zones[b][2] * config.zones[b][3]));
+                for (const zk of visibleKeys) {
                     const z = config.zones[zk];
                     if (Math.abs(pt.x - (z[0] + z[2])) < 0.025 && Math.abs(pt.y - (z[1] + z[3])) < 0.035) {
                         calibDrag = { type: 'resize', key: zk, orig: z.slice(), sx: pt.x, sy: pt.y };
                         return;
                     }
+                }
+                for (const zk of visibleKeys) {
+                    const z = config.zones[zk];
                     if (pt.x >= z[0] && pt.x <= z[0] + z[2] && pt.y >= z[1] && pt.y <= z[1] + z[3]) {
                         calibDrag = { type: 'move', key: zk, orig: z.slice(), sx: pt.x, sy: pt.y };
                         return;
@@ -3018,11 +3160,47 @@
                     editPreviewBoxes = { rankBox: sm.rankBox, suitBox: sm.suitBox };
                     editReextractedFeats = null;
                 }
+                sm.needsReview = false;
+                sm.reviewed = true;
                 fixedSampleIds.add(sm.id);
                 await saveDatasetToDisk();
                 renderCoverageAndGallery();
                 setDiskBadge('Fix Saved ✓ (Retrain Needed)', true);
                 renderSampleEditor();
+            });
+        }
+        if ($('btnMarkSampleReviewed')) {
+            $('btnMarkSampleReviewed').addEventListener('click', async () => {
+                const sm = editingSampleId ? (dataset.samples || []).find(x => x.id === editingSampleId) : null;
+                if (!sm) return;
+                sm.needsReview = false;
+                sm.reviewed = true;
+                await saveDatasetToDisk();
+                renderCoverageAndGallery();
+                renderSampleEditor();
+            });
+        }
+        if ($('btnFilterNewLive')) {
+            $('btnFilterNewLive').addEventListener('click', () => {
+                if ($('fltGalleryMode')) $('fltGalleryMode').value = 'live_new';
+                renderSampleGalleryOnly();
+            });
+        }
+        if ($('btnMarkAllLiveReviewed')) {
+            $('btnMarkAllLiveReviewed').addEventListener('click', async () => {
+                let changed = false;
+                for (const sm of (dataset.samples || [])) {
+                    if (isUnreviewedLiveSample(sm)) {
+                        sm.needsReview = false;
+                        sm.reviewed = true;
+                        changed = true;
+                    }
+                }
+                if (changed) {
+                    await saveDatasetToDisk();
+                    renderCoverageAndGallery();
+                    if (editingSampleId) renderSampleEditor();
+                }
             });
         }
         if ($('btnDeleteSampleEdit')) {

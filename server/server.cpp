@@ -216,6 +216,7 @@ struct CardAction {
     bj::Rank rank = bj::R_NONE;
     bj::SuitObs suit = bj::SuitObs::Unknown;
     int splitIdx = -1;
+    int clientId = 0;
 };
 
 struct SessionState {
@@ -316,7 +317,12 @@ struct SessionState {
                 }
             }
         } else if (act.mode == "DEALER") {
-            if (!dealerStack.empty()) dealerStack.pop_back();
+            for (auto it = dealerStack.rbegin(); it != dealerStack.rend(); ++it) {
+                if (*it == act.rank) {
+                    dealerStack.erase(std::next(it).base());
+                    break;
+                }
+            }
             dealerUp = dealerStack.empty() ? bj::R_NONE : dealerStack.back();
         } else if (act.mode == "MY_HIT") {
             if (act.splitIdx >= 0 && act.splitIdx < static_cast<int>(splitHands.size())) {
@@ -795,9 +801,11 @@ int main(int argc, char** argv) {
 
             if (type == "card_input") {
                 std::string value, mode, suitStr;
+                int clientId = 0;
                 jsonGetString(msg, "value", value);
                 jsonGetString(msg, "mode", mode);
                 jsonGetString(msg, "suit", suitStr);
+                jsonGetInt(msg, "clientId", clientId);
                 bj::Rank r = labelToRank(value);
                 bj::SuitObs sObs = bj::parseSuitObs(suitStr);
                 if (r != bj::R_NONE && state->engine.recordCard(r, sObs)) {
@@ -823,7 +831,56 @@ int main(int argc, char** argv) {
                     }
                     int seq = state->nextActionSeq++;
                     state->lastActionSeq = seq;
-                    state->actionLog.push_back({seq, mode, r, effSuit, sIdx});
+                    state->actionLog.push_back({seq, mode, r, effSuit, sIdx, clientId});
+                }
+            } else if (type == "replace_card") {
+                int clientId = 0;
+                std::string value, suitStr;
+                jsonGetInt(msg, "clientId", clientId);
+                jsonGetString(msg, "value", value);
+                jsonGetString(msg, "suit", suitStr);
+                bj::Rank newR = labelToRank(value);
+                bj::SuitObs newS = bj::parseSuitObs(suitStr);
+                if (clientId > 0 && newR != bj::R_NONE) {
+                    for (int i = static_cast<int>(state->actionLog.size()) - 1; i >= 0; --i) {
+                        auto& act = state->actionLog[i];
+                        if (act.clientId != clientId) continue;
+                        if (act.rank == newR) {
+                            if (newS != bj::SuitObs::Unknown && newS != act.suit) {
+                                act.suit = state->engine.upgradeCardSuit(act.rank, act.suit, newS);
+                            }
+                        } else {
+                            std::string origMode = act.mode;
+                            int origSplitIdx = act.splitIdx;
+                            state->removeAction(static_cast<size_t>(i));
+                            if (state->engine.recordCard(newR, newS)) {
+                                bj::SuitObs effSuit = state->engine.lastEffectiveCardSuit();
+                                int sIdx = -1;
+                                if (origMode == "SHARED") {
+                                    state->sharedHand.push_back(newR);
+                                } else if (origMode == "DEALER") {
+                                    state->dealerUp = newR;
+                                    state->dealerStack.push_back(newR);
+                                } else if (origMode == "MY_HIT") {
+                                    if (state->splitActive && origSplitIdx >= 0 &&
+                                        origSplitIdx < static_cast<int>(state->splitHands.size())) {
+                                        state->splitHands[origSplitIdx].push_back(newR);
+                                        sIdx = origSplitIdx;
+                                    } else {
+                                        state->myHits.push_back(newR);
+                                    }
+                                } else if (origMode == "DEALER_DRAW") {
+                                    state->dealerDraws.push_back(newR);
+                                } else if (origMode == "TABLE_HIT") {
+                                    state->tableHits.push_back(newR);
+                                }
+                                int seq = state->nextActionSeq++;
+                                state->lastActionSeq = seq;
+                                state->actionLog.push_back({seq, origMode, newR, effSuit, sIdx, clientId});
+                            }
+                        }
+                        break;
+                    }
                 }
             } else if (type == "bind_suit") {
                 std::string suitStr;
@@ -873,8 +930,25 @@ int main(int argc, char** argv) {
                 }
             } else if (type == "undo") {
                 std::string mode;
+                int clientId = 0, targetSeq = 0;
                 jsonGetString(msg, "mode", mode);
-                if (mode.empty()) {
+                jsonGetInt(msg, "clientId", clientId);
+                jsonGetInt(msg, "seq", targetSeq);
+                if (clientId > 0) {
+                    for (int i = static_cast<int>(state->actionLog.size()) - 1; i >= 0; --i) {
+                        if (state->actionLog[i].clientId == clientId) {
+                            state->removeAction(static_cast<size_t>(i));
+                            break;
+                        }
+                    }
+                } else if (targetSeq > 0) {
+                    for (int i = static_cast<int>(state->actionLog.size()) - 1; i >= 0; --i) {
+                        if (state->actionLog[i].seq == targetSeq) {
+                            state->removeAction(static_cast<size_t>(i));
+                            break;
+                        }
+                    }
+                } else if (mode.empty()) {
                     if (!state->actionLog.empty()) {
                         state->removeAction(state->actionLog.size() - 1);
                     }

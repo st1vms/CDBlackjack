@@ -1558,11 +1558,11 @@
             const qItems = st.confirmQueue || [];
             if (qItems.length === 0) {
                 const last = st.recentDetections && st.recentDetections[0];
-                const lastTxt = last ? ` · Last confirmed: <strong>${escHtml(last.rank || '')}${escHtml(glyphs[last.suit] || last.suit)}</strong>` : '';
+                const lastTxt = last ? ` · Last cleared: <strong>${escHtml(last.rank || '')}${escHtml(glyphs[last.suit] || last.suit)}</strong>` : '';
                 strip.innerHTML = `<span class="scanner-empty-hint">${
                     !st.streaming
                         ? 'Click "Select Source" to scan, or open "Train Model ↗" to train persistent Rank + Suit recognition.'
-                        : `Confirmation Queue ready — scanned Rank + Suit cards wait here for your confirmation (press C to confirm next, Shift+C for all)${lastTxt}.`
+                        : `Auto Queue live — detected cards auto-update stats immediately (click ✕/⊘ to cancel &amp; revert, edit Rank/Suit inline, Shift+C to clear strip)${lastTxt}.`
                 }</span>`;
                 return;
             }
@@ -1573,19 +1573,20 @@
                 const zoneTag = it.seat ? `S${it.seat}` : (it.zone === 'dealer' ? 'D' : (it.zone === 'hole' ? 'H' : 'P'));
                 const suitTxt = escHtml(glyphs[it.suit] || it.suit);
                 const imgHtml = it.thumbUrl ? `<img src="${it.thumbUrl}" alt="">` : '';
-                const hiConf = (it.rank && it.rankConf >= 0.78 && it.suitConf >= 0.75);
+                const hiConf = !!it.counted || (it.rank && it.rankConf >= 0.78 && it.suitConf >= 0.75);
                 const rankOpts = `<option value="" ${!it.rank ? 'selected' : ''}>?</option>` +
                     LABELS.map(r => `<option value="${r}" ${it.rank === r ? 'selected' : ''}>${r}</option>`).join('');
-                const confTip = `Rank ${Math.round((it.rankConf || 0) * 100)}% · Suit ${Math.round((it.suitConf || 0) * 100)}%`;
+                const statusTxt = it.counted ? 'AUTO-COUNTED IN STATS' : 'PENDING RANK';
+                const confTip = `${statusTxt} · Rank ${Math.round((it.rankConf || 0) * 100)}% · Suit ${Math.round((it.suitConf || 0) * 100)}%`;
                 return `<div class="scan-thumb scan-confirm-chip ${isRed ? 'st-red' : 'st-blk'}${selCls}" data-id="${it.id}" title="${confTip}">
                     ${imgHtml}
                     <span class="sc-conf-dot ${hiConf ? 'hi' : 'lo'}"></span>
-                    <select class="sc-rank-sel" title="Verify or fix Rank">${rankOpts}</select>
-                    <button type="button" class="sc-suit-btn" title="Click to cycle Suit">${suitTxt}</button>
+                    <select class="sc-rank-sel" title="Fix Rank (updates stats live)">${rankOpts}</select>
+                    <button type="button" class="sc-suit-btn" title="Click to fix Suit (updates stats live)">${suitTxt}</button>
                     <span class="st-zone">${zoneTag}</span>
-                    <button type="button" class="sc-ok-btn" ${!it.rank ? 'disabled' : ''} title="Confirm card into engine (C)">✓</button>
-                    <button type="button" class="sc-neg-btn" title="Reject as NOT A CARD (sends negative sample to Trainer)">⊘</button>
-                    <button type="button" class="st-del" title="Dismiss duplicate">✕</button>
+                    <button type="button" class="sc-ok-btn" ${!it.rank ? 'disabled' : ''} title="${it.counted ? 'Keep counted &amp; clear chip (C)' : 'Count card into engine (C)'}">✓</button>
+                    <button type="button" class="sc-neg-btn" title="Cancel from stats &amp; reject as NOT A CARD (sends negative sample to Trainer)">⊘</button>
+                    <button type="button" class="st-del" title="${it.counted ? 'Cancel &amp; revert from stats' : 'Dismiss'}">✕</button>
                 </div>`;
             }).join('');
 

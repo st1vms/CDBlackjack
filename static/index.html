@@ -765,13 +765,13 @@
                             <span>Pause Hole on <strong>PLACE YOUR BETS</strong> bar</span>
                         </label>
                         <div class="calib-slider-grid" style="margin-top:4px;">
-                            <label class="calib-slider-item" title="Number of crisp settled frames required in Hole before locking in a card (higher = fewer flickers/duplicates)">
-                                <span class="calib-slider-hdr"><span>Hole Frames</span><b id="calibValHoleFrames">4</b></span>
-                                <input type="range" id="calibSldHoleFrames" min="2" max="8" step="1" value="4">
+                            <label class="calib-slider-item" title="Number of crisp frames required in Hole before locking in a card (2 = ~70ms fast lock; 1 = instant)">
+                                <span class="calib-slider-hdr"><span>Hole Frames</span><b id="calibValHoleFrames">2</b></span>
+                                <input type="range" id="calibSldHoleFrames" min="1" max="6" step="1" value="2">
                             </label>
                             <label class="calib-slider-item" title="Wait time before emitting a Hole-only card so crisp Dealer/Player overlays absorb duplicates first">
-                                <span class="calib-slider-hdr"><span>Hole Delay (ms)</span><b id="calibValHoleDelay">1900</b></span>
-                                <input type="range" id="calibSldHoleDelay" min="800" max="3500" step="100" value="1900">
+                                <span class="calib-slider-hdr"><span>Hole Delay (ms)</span><b id="calibValHoleDelay">1300</b></span>
+                                <input type="range" id="calibSldHoleDelay" min="400" max="3500" step="100" value="1300">
                             </label>
                             <label class="calib-slider-item calib-slider-span" title="Frames required to confirm a Dealer overlay card at ~30 FPS (2 = ~66ms, catches fast Dealer bust cards before they vanish; 1 = instant)">
                                 <span class="calib-slider-hdr"><span>Dealer Confirm Frames (~30 FPS)</span><b id="calibValDealerFrames">2</b></span>
@@ -791,8 +791,8 @@
         </div>
     </div>
 
-    <script src="scanner_model.js?v=70"></script>
-    <script src="scanner.js?v=70"></script>
+    <script src="scanner_model.js?v=71"></script>
+    <script src="scanner.js?v=71"></script>
     <script src="app.js?v=73"></script>
 </body>
 </html>

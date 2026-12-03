@@ -157,11 +157,11 @@
                 suitConfMin: 0.65,
                 rankConfMin: 0.50,
                 minBoxConf: 0.50,
-                holeConfirmFrames: 4,
-                holeSettleMs: 260,
-                holeEmptyClearMs: 320,
-                holeCooldownMs: 1400,
-                holeEmitDelayMs: 1900,
+                holeConfirmFrames: 2,
+                holeSettleMs: 90,
+                holeEmptyClearMs: 180,
+                holeCooldownMs: 1200,
+                holeEmitDelayMs: 1300,
                 holeDedupWindowMs: 3800,
                 bettingHoleGraceMs: 1400
             }
@@ -5111,14 +5111,14 @@
                 const cw = x1 - x0 + 1, ch = y1 - y0 + 1;
                 const aspect = cw / Math.max(1, ch);
                 const fillRatio = area / Math.max(1, cw * ch);
-                if (area >= 140 && cw >= 15 && ch >= 15 && aspect >= 0.45 && aspect <= 2.25 && fillRatio >= 0.42 &&
+                if (area >= 110 && cw >= 13 && ch >= 14 && aspect >= 0.42 && aspect <= 2.35 && fillRatio >= 0.36 &&
                     (!bestComp || area > bestComp.area)) {
                     bestComp = { x: x0, y: y0, w: cw, h: ch, area };
                 }
             }
         }
         const whiteFrac = bestComp ? (bestComp.area / Math.max(1, (w - 2) * (h - 2))) : 0;
-        if (!bestComp || whiteFrac < 0.072) return { present: false, whiteFrac, card: null };
+        if (!bestComp || whiteFrac < 0.055) return { present: false, whiteFrac, card: null };
         const box = {
             x: Math.max(1, bestComp.x - 2),
             y: Math.max(1, bestComp.y - 3),
@@ -5128,16 +5128,16 @@
         const feats = extractCardFeatures(rgba, w, h, box, Object.assign({}, opts, {
             config: cfg,
             zoneKey: 'hole',
-            minWhitePx: 95,
-            minWhiteFrac: 0.26,
-            minInk: 22.0
+            minWhitePx: 75,
+            minWhiteFrac: 0.22,
+            minInk: 18.0
         }));
-        if (!feats) return { present: whiteFrac >= 0.08, whiteFrac, card: null, box };
+        if (!feats) return { present: whiteFrac >= 0.065, whiteFrac, card: null, box };
         const cls = classifyCardFeatures(feats, model, cfg, opts);
         // Keep present=true whenever physical white card paper still occupies the Hole,
         // even if this single blurred/shadowed frame failed minBoxConf/validator —
         // otherwise stepHole resets after a 2-frame dip and re-emits the SAME card repeatedly!
-        if (!cls || cls.rejected) return { present: whiteFrac >= 0.08, whiteFrac, card: null, box };
+        if (!cls || cls.rejected) return { present: whiteFrac >= 0.065, whiteFrac, card: null, box };
         // Snapshot the exact card pixels while the card is actually visible in the hole
         // so delayed dedup emits NEVER show a stale thumbnail of the empty hole!
         const cx0 = Math.max(0, box.x - 2), cy0 = Math.max(0, box.y - 2);
@@ -5418,6 +5418,7 @@
             emptySinceMs: 0,
             validFrames: 0,
             absentFrames: 0,
+            diffStreak: 0,
             prevSubLums: null,
             rankVotes: {},
             suitVotes: {},
@@ -5444,6 +5445,7 @@
             holeState.emptySinceMs = 0;
             holeState.validFrames = 0;
             holeState.absentFrames = 0;
+            holeState.diffStreak = 0;
             holeState.rankVotes = {};
             holeState.suitVotes = {};
             holeState.colorVotes = { R: 0, B: 0 };
@@ -5565,18 +5567,24 @@
             }
 
             const obs = detectInfiniteHoleZone(rgba, w, h, model, cfg, opts);
-            const holeConfirmFrames = Math.max(2, typeof tr.holeConfirmFrames === 'number' ? tr.holeConfirmFrames : 4);
-            const holeSettleMs = Math.max(120, typeof tr.holeSettleMs === 'number' ? tr.holeSettleMs : 260);
-            const holeEmptyClearMs = Math.max(140, typeof tr.holeEmptyClearMs === 'number' ? tr.holeEmptyClearMs : 320);
-            const holeCooldownMs = Math.max(600, typeof tr.holeCooldownMs === 'number' ? tr.holeCooldownMs : Math.max(1400, tr.sameCardCooldownMs || 900));
-            const holeMotionLockMax = Math.max(4.5, (tr.motionMeanMax || 3.5) * 1.4);
-            const holeMotionVoteMax = Math.max(8.5, (tr.motionMeanMax || 3.5) * 2.4);
+            const holeConfirmFrames = Math.max(1, typeof tr.holeConfirmFrames === 'number' ? tr.holeConfirmFrames : 2);
+            const rawSettleMs = typeof tr.holeSettleMs === 'number' ? tr.holeSettleMs : 90;
+            // Scale effective settle window with holeConfirmFrames so lowering Hole Frames speeds up lock-in immediately!
+            const holeSettleMs = Math.max(25, Math.min(rawSettleMs, Math.max(25, (holeConfirmFrames - 1) * 50)));
+            const rawEmptyClearMs = typeof tr.holeEmptyClearMs === 'number' ? tr.holeEmptyClearMs : 180;
+            const holeEmptyClearMs = Math.max(135, Math.min(rawEmptyClearMs, 200));
+            const holeCooldownMs = Math.max(500, typeof tr.holeCooldownMs === 'number' ? tr.holeCooldownMs : Math.max(1200, tr.sameCardCooldownMs || 900));
+            const holeMotionLockMax = Math.max(9.0, (tr.motionMeanMax || 3.5) * 2.5);
+            const holeMotionVoteMax = Math.max(18.0, (tr.motionMeanMax || 3.5) * 4.5);
 
             const finalizeHole = (onExit) => {
                 if (!holeState.bestCard) return null;
-                const exitMinFrames = ((holeState.bestCard.rankConf || 0) >= 0.88 && (holeState.bestCard.pipConf || holeState.bestCard.suitConf || 0) >= 0.88)
-                    ? 2
-                    : Math.max(2, Math.min(3, holeConfirmFrames - 1));
+                const bestRC = holeState.bestCard.rankConf || 0;
+                const bestSC = holeState.bestCard.pipConf || holeState.bestCard.suitConf || 0;
+                // Rescue fast single-frame crisp passes on exit so rapid dealer swipes never get dropped!
+                const exitMinFrames = (bestRC >= 0.80 && bestSC >= 0.80)
+                    ? 1
+                    : Math.max(1, Math.min(2, holeConfirmFrames));
                 const minFrames = onExit ? exitMinFrames : holeConfirmFrames;
                 if (holeState.validFrames < minFrames) return null;
                 const suitThresh = typeof tr.suitConfMin === 'number' ? tr.suitConfMin : 0.65;
@@ -5603,8 +5611,8 @@
                     rankConf: aggRankConf
                 });
                 const sinceLastCommit = nowMs - holeState.lastCommitMs;
-                // Hard physical gap: dealer cannot scan two distinct cards through the barcode reader in < 550ms
-                if (sinceLastCommit < 550) {
+                // Hard physical gap: prevent sub-300ms double-triggers while allowing fast consecutive cards
+                if (sinceLastCommit < 300) {
                     return null;
                 }
                 if (sinceLastCommit < holeCooldownMs) {
@@ -5625,6 +5633,7 @@
             };
 
             if (!obs.present) {
+                holeState.diffStreak = 0;
                 if (holeState.active) {
                     holeState.absentFrames++;
                     if (!holeState.emptySinceMs) holeState.emptySinceMs = nowMs;
@@ -5645,24 +5654,80 @@
                     holeState.committed = false;
                     holeState.firstSeenMs = nowMs;
                     holeState.validFrames = 0;
+                    holeState.diffStreak = 0;
                     holeState.rankVotes = {};
                     holeState.suitVotes = {};
                     holeState.colorVotes = { R: 0, B: 0 };
                     holeState.bestCard = null;
                 }
 
-                if (obs.card && !holeState.committed && mot.meanDiff <= holeMotionVoteMax) {
+                // Back-to-back distinct card replacement:
+                //   (a) If an UNCOMMITTED card was in the Hole and a clearly different crisp card arrives
+                //       (e.g. rapid Card 1 -> <180ms gap -> Card 2), flush Card 1 first and start Card 2 cleanly!
+                //   (b) If a COMMITTED card was in the Hole and a clearly different card arrives before
+                //       holeEmptyClearMs elapsed, unlock after 2 consistent frames instead of swallowing Card 2!
+                const isCrispObs = !!(obs.card && obs.card.rank &&
+                    (obs.card.rankConf || 0) >= 0.78 &&
+                    (obs.card.pipConf || obs.card.suitConf || 0) >= 0.78);
+                if (!holeState.committed && obs.card && holeState.bestCard && holeState.validFrames >= 1 &&
+                    (mot.meanDiff <= holeMotionVoteMax || isCrispObs)) {
+                    const prevB = holeState.bestCard;
+                    const diffColorB = !!(obs.card.color && prevB.color && obs.card.color !== prevB.color);
+                    const diffStrongRankB = !!(obs.card.rank && prevB.rank &&
+                        (obs.card.rankConf || 0) >= 0.78 && (prevB.rankConf || 0) >= 0.78 &&
+                        obs.card.rank !== prevB.rank);
+                    if (diffColorB || diffStrongRankB) {
+                        if (nowMs >= holeSuppressUntilMs) {
+                            const flushed = finalizeHole(true);
+                            if (flushed) emitted.push(flushed);
+                        }
+                        holeState.committed = false;
+                        holeState.firstSeenMs = nowMs;
+                        holeState.validFrames = 0;
+                        holeState.diffStreak = 0;
+                        holeState.rankVotes = {};
+                        holeState.suitVotes = {};
+                        holeState.colorVotes = { R: 0, B: 0 };
+                        holeState.bestCard = null;
+                    }
+                } else if (holeState.committed && obs.card && holeState.lastCommitCard &&
+                    (nowMs - holeState.lastCommitMs) >= 200 && (mot.meanDiff <= holeMotionVoteMax || isCrispObs)) {
+                    const prevC = holeState.lastCommitCard;
+                    const diffColor = !!(obs.card.color && prevC.color && obs.card.color !== prevC.color);
+                    const diffStrongRank = !!(obs.card.rank && prevC.rank &&
+                        (obs.card.rankConf || 0) >= 0.78 && (prevC.rankConf || 0) >= 0.78 &&
+                        obs.card.rank !== prevC.rank);
+                    if (diffColor || diffStrongRank) {
+                        holeState.diffStreak++;
+                        if (holeState.diffStreak >= 2) {
+                            holeState.committed = false;
+                            holeState.firstSeenMs = nowMs;
+                            holeState.validFrames = 0;
+                            holeState.diffStreak = 0;
+                            holeState.rankVotes = {};
+                            holeState.suitVotes = {};
+                            holeState.colorVotes = { R: 0, B: 0 };
+                            holeState.bestCard = null;
+                        }
+                    } else {
+                        holeState.diffStreak = 0;
+                    }
+                } else {
+                    holeState.diffStreak = 0;
+                }
+
+                if (obs.card && !holeState.committed && (mot.meanDiff <= holeMotionVoteMax || isCrispObs)) {
                     holeState.validFrames++;
-                    const wgt = (obs.card.clarity || 100) / (1.0 + mot.meanDiff * 0.25);
+                    const wgt = (obs.card.clarity || 100) / (1.0 + Math.min(mot.meanDiff, 24) * 0.25);
                     holeState.colorVotes[obs.card.color] = (holeState.colorVotes[obs.card.color] || 0) + wgt;
                     if (obs.card.suit) addVote(holeState.suitVotes, obs.card.suit, wgt, obs.card.pipConf || obs.card.suitConf || 0.7);
                     if (obs.card.rank) addVote(holeState.rankVotes, obs.card.rank, wgt, obs.card.rankConf || 0.6);
                     if (!holeState.bestCard || wgt > (holeState.bestCard._wgt || 0)) {
                         holeState.bestCard = Object.assign({ _wgt: wgt }, obs.card);
                     }
-                    if (holeState.validFrames >= holeConfirmFrames &&
-                        (nowMs - holeState.firstSeenMs) >= holeSettleMs &&
-                        mot.meanDiff <= holeMotionLockMax) {
+                    const calmLock = (holeState.validFrames >= holeConfirmFrames && mot.meanDiff <= holeMotionLockMax);
+                    const steadySlideLock = (holeState.validFrames >= holeConfirmFrames + 1 && (mot.meanDiff <= holeMotionVoteMax || isCrispObs));
+                    if ((calmLock || steadySlideLock) && (nowMs - holeState.firstSeenMs) >= holeSettleMs) {
                         holeState.committed = true;
                         if (nowMs >= holeSuppressUntilMs) {
                             const c = finalizeHole(false);
@@ -5675,7 +5740,7 @@
             // Dedup Hole emits against recent Player & Dealer overlay commits, or hold for holeEmitDelayMs
             // so crisp 2D overlays settle first and absorb duplicates cleanly!
             const dedupWin = tr.holeDedupWindowMs || 3800;
-            const emitDelay = Math.max(400, Math.min(dedupWin, typeof tr.holeEmitDelayMs === 'number' ? tr.holeEmitDelayMs : 1900));
+            const emitDelay = Math.max(400, Math.min(dedupWin, typeof tr.holeEmitDelayMs === 'number' ? tr.holeEmitDelayMs : 1300));
             recentPlayerCommits = recentPlayerCommits.filter(p => (nowMs - p.ts) <= dedupWin);
             for (const hc of emitted) {
                 const pIdx = recentPlayerCommits.findIndex(p => doesCardMatchHole(p.card, hc, true));
@@ -5878,6 +5943,9 @@
             let cards = isDealerZone
                 ? detectInfiniteDealerZone(rgba, w, h, refGameW, refGameH, model, cfg, detOpts)
                 : detectInfinitePlayerZone(rgba, w, h, refGameW, refGameH, model, cfg, detOpts);
+            // Keep unfiltered detected cards so a covered Dealer strip knows a newly-arriving card sits
+            // immediately to its right even on Tick 1 while that new card is still motion-settling!
+            const allDetectedCards = cards;
 
             if (isDealerZone && cards.length > 0) {
                 const cardMotMax = Math.max(8.5, (tr.motionMeanMax || 3.5) * 2.6);
@@ -5937,23 +6005,47 @@
 
             // Match detected `cards` to existing persistent `st.slots`!
             // Pass 1: Global best-score-first proximity + appearance matching so an overlapping new
-            // adjacent same-color card (e.g. Dealer flips 9♦ next to narrowed A♦ strip) cannot steal A♦'s slot!
+            // adjacent same-color card (e.g. Dealer flips 9♦ next to narrowed A♦ strip, or 3♠ covers
+            // the right half of 10♣ causing a narrowed strip misread) NEVER spawns a duplicate!
             const usedSlotIdx = new Set();
             const matchedSlotForCard = new Int32Array(cards.length).fill(-1);
 
+            const dealerHasRightCard = new Uint8Array(cards.length);
+            if (isDealerZone && allDetectedCards.length > 1) {
+                for (let ci = 0; ci < cards.length; ci++) {
+                    const c = cards[ci];
+                    for (let oi = 0; oi < allDetectedCards.length; oi++) {
+                        const o = allDetectedCards[oi];
+                        if (o === c) continue;
+                        if (o.box.x >= c.box.x + c.box.w * 0.50 &&
+                            o.box.x <= c.box.x + c.box.w + Math.max(14, c.box.h * 0.30) &&
+                            Math.abs(o.box.y - c.box.y) <= Math.max(10, c.box.h * 0.28)) {
+                            dealerHasRightCard[ci] = 1;
+                            break;
+                        }
+                    }
+                }
+            }
+
             const pass1Pairs = [];
             const clippedSlotMatchFlags = new Uint8Array(cards.length);
+            const dealerCoveredMatchFlags = new Uint8Array(cards.length);
             for (let ci = 0; ci < cards.length; ci++) {
                 const c = cards[ci];
                 for (let si = 0; si < st.slots.length; si++) {
                     const sl = st.slots[si];
                     if (sl.color !== c.color) continue;
+                    // Confirmed Dealer cards only stay in place or shift LEFT as new cards append on the right —
+                    // a newly dealt card sitting >= 35% of card width to the RIGHT of sl (even an identical 8-deck card!)
+                    // can NEVER claim sl's slot!
+                    if (isDealerZone && sl.confirmed && c.box.x > sl.box.x + Math.max(12, sl.box.w * 0.35)) continue;
 
                     const iou = boxIoU(sl.box, c.box);
                     const dxNorm = Math.abs((sl.box.x + sl.box.w * 0.5) - (c.box.x + c.box.w * 0.5)) / Math.max(1, w);
                     const dyNorm = Math.abs((sl.box.y + sl.box.h * 0.5) - (c.box.y + c.box.h * 0.5)) / Math.max(1, h);
-                    // Allow horizontal shift up to 34% of zone width (fanning!) and vertical up to 24%
-                    if (iou < 0.05 && (dxNorm > 0.34 || dyNorm > 0.24)) continue;
+                    const maxDxNorm = (isDealerZone && sl.confirmed && dealerHasRightCard[ci]) ? 0.48 : 0.34;
+                    // Allow horizontal shift up to 34% (or 48% for covered Dealer strips) and vertical up to 24%
+                    if (iou < 0.05 && (dxNorm > maxDxNorm || dyNorm > 0.24)) continue;
 
                     // Detect a top-clipped or in-place occluded sub-box sitting inside an already-confirmed
                     // Player card slot (e.g. LOSE/BUST overlay clipping top of Card #1 on Normal or Split hands):
@@ -5971,19 +6063,45 @@
                         (iou >= 0.76 && sameBottomLeft)
                     ));
 
+                    // Detect an already-confirmed Dealer card whose right half was just covered by the next
+                    // Dealer card (e.g. full 10♣ narrowed into a left strip when 3♠ overlaps its right half):
+                    // Dealer cards NEVER reorder or appear on the left, so lock this covered strip to its
+                    // existing confirmed slot even if the tight strip cut alters its rank prediction!
+                    const sameRowY = Math.abs(c.box.y - sl.box.y) <= Math.max(10, sl.box.h * 0.26) &&
+                        Math.abs(c.box.h - sl.box.h) <= Math.max(10, sl.box.h * 0.26);
+                    const sameLeftEdge = Math.abs(c.box.x - sl.box.x) <= Math.max(10, sl.box.w * 0.30);
+                    const inPlaceNarrowed = cInsideSl >= 0.70 && sameLeftEdge &&
+                        c.box.w < sl.box.w * 0.95 &&
+                        (c.box.x + c.box.w) <= (sl.box.x + sl.box.w + Math.max(8, sl.box.w * 0.16));
+                    const shiftedLeftStrip = !!dealerHasRightCard[ci] &&
+                        c.box.x <= sl.box.x + Math.max(8, sl.box.w * 0.20) &&
+                        (sl.box.x - c.box.x) <= Math.max(40, sl.box.w * 1.25) &&
+                        (c.box.w < sl.box.w * 0.94 || Math.abs(c.box.w - sl.box.w) <= sl.box.w * 0.30);
+                    const inPlaceCoveredStrip = !!dealerHasRightCard[ci] && iou >= 0.62 && sameLeftEdge;
+                    const isDealerCoveredSlot = isDealerZone && sl.confirmed && sameRowY && (
+                        inPlaceNarrowed || shiftedLeftStrip || inPlaceCoveredStrip
+                    );
+                    const isSlotLocked = isClippedSameSlot || isDealerCoveredSlot;
+
                     const appSim = (sl.appearanceHash && c.appearanceHash) ? nccScore(sl.appearanceHash, c.appearanceHash) : 0;
                     const sameRank = (sl.rank && c.rank && sl.rank === c.rank) ? 1 : 0;
                     const diffStrongRank = (sl.confirmed && sl.rank && c.rank && sl.rankConf >= 0.78 && c.rankConf >= 0.78 && sl.rank !== c.rank);
-                    if (!isClippedSameSlot && diffStrongRank && (iou < 0.78 || appSim < 0.75)) continue;
+                    if (!isSlotLocked && diffStrongRank && (iou < 0.78 || appSim < 0.75)) continue;
 
                     const sameSuit = (SUITS.includes(sl.suit) && SUITS.includes(c.suit) && sl.suit === c.suit) ? 1 : 0;
                     const diffStrongSuit = (sl.confirmed && SUITS.includes(sl.suit) && SUITS.includes(c.suit) &&
                                             sl.suitConf >= 0.80 && c.suitConf >= 0.80 && sl.suit !== c.suit);
-                    if (!isClippedSameSlot && diffStrongSuit && (iou < 0.78 || appSim < 0.75)) continue;
+                    if (!isSlotLocked && diffStrongSuit && (iou < 0.78 || appSim < 0.75)) continue;
 
-                    const score = iou * 2.2 + appSim * 1.8 + sameRank * 1.6 + sameSuit * 1.0 + (isClippedSameSlot ? 1.4 : 0) - dxNorm * 1.5 - dyNorm * 1.5;
-                    if (isClippedSameSlot || iou >= 0.18 || appSim >= nccMin || (sameRank && dxNorm < 0.34)) {
-                        pass1Pairs.push({ ci, si, score, isClippedSameSlot });
+                    // Confirmed Dealer cards only stay in place or shift LEFT as new cards append on the right:
+                    // penalize rightward jumps so a newly dealt right-hand card (even an identical 8-deck card!)
+                    // can NEVER steal a confirmed left-hand slot away from its covered strip!
+                    const dealerRightJumpPen = (isDealerZone && sl.confirmed &&
+                        c.box.x > sl.box.x + Math.max(10, sl.box.w * 0.32)) ? 2.8 : 0;
+                    const lockedBonus = isDealerCoveredSlot ? (inPlaceNarrowed ? 4.4 : 3.6) : (isClippedSameSlot ? 1.4 : 0);
+                    const score = iou * 2.2 + appSim * 1.8 + sameRank * 1.6 + sameSuit * 1.0 + lockedBonus - dxNorm * 1.5 - dyNorm * 1.5 - dealerRightJumpPen;
+                    if (isSlotLocked || iou >= 0.18 || appSim >= nccMin || (sameRank && dxNorm < 0.34)) {
+                        pass1Pairs.push({ ci, si, score, isClippedSameSlot, isDealerCoveredSlot });
                     }
                 }
             }
@@ -5993,6 +6111,7 @@
                 matchedSlotForCard[p.ci] = p.si;
                 usedSlotIdx.add(p.si);
                 if (p.isClippedSameSlot) clippedSlotMatchFlags[p.ci] = 1;
+                if (p.isDealerCoveredSlot) dealerCoveredMatchFlags[p.ci] = 1;
             }
 
             // Pass 2 (Split / Dealer-Fanning Large-Shift Relocation Match):
@@ -6013,6 +6132,7 @@
                         if (usedSlotIdx.has(si)) continue;
                         const sl = st.slots[si];
                         if (!sl.confirmed || sl.color !== c.color) continue;
+                        if (isDealerZone && c.box.x > sl.box.x + Math.max(12, sl.box.w * 0.35)) continue;
 
                         const dxNorm = Math.abs((sl.box.x + sl.box.w * 0.5) - (c.box.x + c.box.w * 0.5)) / Math.max(1, w);
                         const dyNorm = Math.abs((sl.box.y + sl.box.h * 0.5) - (c.box.y + c.box.h * 0.5)) / Math.max(1, h);
@@ -6082,7 +6202,15 @@
                 if (si >= 0) {
                     const sl = st.slots[si];
                     const isClippedLock = !!(clippedSlotMatchFlags[ci] && sl.confirmed);
-                    if (!isClippedLock) {
+                    const isDealerCoveredLock = !!(dealerCoveredMatchFlags[ci] && sl.confirmed);
+                    if (isDealerCoveredLock) {
+                        // Covered Dealer strip permanently narrows/shifts left: track its new strip bounds
+                        // while preserving the card's original confirmed rank & suit identity!
+                        sl.box = c.box;
+                        if (c.appearanceHash) sl.appearanceHash = c.appearanceHash;
+                        if (sl.rank) { c.rank = sl.rank; c.rankConf = sl.rankConf; }
+                        if (sl.suit) { c.suit = sl.suit; c.suitConf = sl.suitConf; }
+                    } else if (!isClippedLock) {
                         sl.box = c.box;
                         if (c.appearanceHash) sl.appearanceHash = c.appearanceHash;
                     } else {

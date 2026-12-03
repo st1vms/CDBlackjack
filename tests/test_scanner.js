@@ -2093,6 +2093,150 @@ function testSplitHandShearAndDimmedPeer(ctx) {
         );
         console.log('  [PASS] Player LOSE/BUST Card #1 obscuration immunity verified (Normal, 3-card BUST, Left/Right Split + Live Tracker)');
     }
+
+    // 19. Covered Dealer Card Anti-Duplicate (10♣ covered by 3♠ -> narrowed strip misread as K♣ -> ZERO duplicates!
+    //     + Real 2nd 10♣ on right MUST NOT steal S0 and MUST emit cleanly, both when strip is detected & when strip dips!)
+    {
+        const dw = 220, dh = 120;
+        const bg = [24, 28, 34];
+
+        const f1_up = createRgba(dw, dh, bg);
+        drawInfiniteCard(f1_up, dw, dh, 22, 26, 44, 62, '10', 'C', 240);
+        // Grey face-down hole card sitting to the right of 10♣
+        fillRect(f1_up, dw, dh, 66, 26, 42, 62, [136, 138, 142]);
+
+        const f2_cov = createRgba(dw, dh, bg);
+        // Narrowed left strip at exact same left edge x=22, deliberately distorted to read as K♣,
+        // joined to right card 3♠ by a realistic Evolution light-grey 1px card border seam (~196 lum)!
+        drawInfiniteCard(f2_cov, dw, dh, 22, 26, 44, 62, 'K', 'C', 240);
+        fillRect(f2_cov, dw, dh, 46, 26, 2, 62, [196, 198, 202]);
+        drawInfiniteCard(f2_cov, dw, dh, 48, 26, 44, 62, '3', 'S', 242);
+
+        const f3_cov = createRgba(dw, dh, bg);
+        drawInfiniteCard(f3_cov, dw, dh, 22, 26, 44, 62, 'K', 'C', 240);
+        fillRect(f3_cov, dw, dh, 46, 26, 2, 62, [196, 198, 202]);
+        // Narrowed Card #2 strip at x=48 distorted to read as 8♠, covered on right by new Card #3 = 5♣!
+        drawInfiniteCard(f3_cov, dw, dh, 48, 26, 44, 62, '8', 'S', 242);
+        fillRect(f3_cov, dw, dh, 72, 26, 2, 62, [196, 198, 202]);
+        drawInfiniteCard(f3_cov, dw, dh, 74, 26, 44, 62, '5', 'C', 242);
+
+        const fB_cov = createRgba(dw, dh, bg);
+        drawInfiniteCard(fB_cov, dw, dh, 22, 26, 44, 62, 'K', 'C', 240);
+        fillRect(fB_cov, dw, dh, 46, 26, 2, 62, [196, 198, 202]);
+        drawInfiniteCard(fB_cov, dw, dh, 48, 26, 44, 62, '10', 'C', 242);
+
+        // Verify the distorted K♣ strip IS actively detected at minBoxConf=0.45 so the test genuinely exercises covered-strip locking!
+        const cfgDet = M.mergeConfig('infinite', {
+            tracker: { dealerConfirmFrames: 2, emptyClearMs: 550, minBoxConf: 0.45, rankConfMin: 0.50, suitConfMin: 0.65 }
+        });
+        const detF2 = M.detectInfiniteDealerZone(f2_cov, dw, dh, 960, 720, hydratedInf, cfgDet, { minInk: 24.0, minWhitePx: 60 });
+        assert(detF2.length === 2 && detF2[0].rank === 'K' && detF2[1].rank === '3',
+            `Expected distorted left strip KC + right card 3S both detected, got ${JSON.stringify(detF2.map(c => c.rank + c.suit))}`);
+
+        for (const minBc of [0.45, 0.72]) {
+            const cfgCov = M.mergeConfig('infinite', {
+                tracker: { dealerConfirmFrames: 2, emptyClearMs: 550, minBoxConf: minBc, rankConfMin: 0.50, suitConfMin: 0.65 }
+            });
+            // Scenario A: 10♣ -> covered (misread K♣) + 3♠ -> covered (misread 8♠) + 5♣ => MUST emit exact ['10C', '3S', '5C']!
+            const trkA = M.createInfiniteSlotTracker(() => cfgCov, () => hydratedInf);
+            let nowA = 1000;
+            const emitsA = [];
+            for (const frame of [f1_up, f2_cov, f3_cov]) {
+                for (let f = 0; f < 5; f++) {
+                    nowA += 34;
+                    emitsA.push(...trkA.stepOverlayZone('dealer', frame, dw, dh, 960, 720, nowA, {}).emitted.map(c => `${c.rank}${c.suit}`));
+                }
+            }
+            assert.deepStrictEqual(
+                emitsA,
+                ['10C', '3S', '5C'],
+                `Covered Dealer strips (minBoxConf=${minBc}) MUST NOT duplicate; expected [10C, 3S, 5C], got ${JSON.stringify(emitsA)}`
+            );
+
+            // Scenario B: 10♣ -> covered (misread K♣) + REAL 2nd 10♣ on right => MUST emit exact ['10C', '10C']!
+            const trkB = M.createInfiniteSlotTracker(() => cfgCov, () => hydratedInf);
+            let nowB = 1000;
+            const emitsB = [];
+            for (const frame of [f1_up, fB_cov]) {
+                for (let f = 0; f < 5; f++) {
+                    nowB += 34;
+                    emitsB.push(...trkB.stepOverlayZone('dealer', frame, dw, dh, 960, 720, nowB, {}).emitted.map(c => `${c.rank}${c.suit}`));
+                }
+            }
+            assert.deepStrictEqual(
+                emitsB,
+                ['10C', '10C'],
+                `Real 2nd Dealer 10C (minBoxConf=${minBc}) next to distorted covered 1st strip MUST emit [10C, 10C], got ${JSON.stringify(emitsB)}`
+            );
+        }
+        console.log('  [PASS] Covered Dealer card anti-duplicate verified (10♣->K♣ & 3♠->8♠ distorted strips + real 2nd 10♣)');
+    }
+
+    // 20. Fast Center Hole Recognition Speed & Back-to-Back Resilience (even with legacy holeSettleMs=260 saved config!)
+    {
+        // Replicate exact saved config parameters (motionMeanMax=2.5, holeConfirmFrames=2, legacy holeSettleMs=260)
+        const cfgFastHole = M.mergeConfig('infinite', {
+            tracker: {
+                motionMeanMax: 2.5,
+                holeConfirmFrames: 2,
+                holeSettleMs: 260,
+                holeEmptyClearMs: 320,
+                holeEmitDelayMs: 900,
+                minBoxConf: 0.72,
+                rankConfMin: 0.72,
+                suitConfMin: 0.78
+            }
+        });
+        const trk = M.createInfiniteSlotTracker(() => cfgFastHole, () => hydratedInf);
+        const hw = 90, hh = 90;
+        const emptyH = createRgba(hw, hh, [24, 28, 26]);
+        const makeHoleCard = (r, s, ox, oy) => {
+            const b = createRgba(hw, hh, [24, 28, 26]);
+            drawInfiniteCard(b, hw, hh, ox, oy, 46, 54, r, s, 240);
+            return b;
+        };
+
+        let now = 2000;
+        const holeEmits = [];
+        const tick = (frame, dt) => {
+            now += dt;
+            holeEmits.push(...trk.stepHole(frame, hw, hh, now, {}).map(c => `${c.rank}${c.suit}`));
+        };
+
+        // 1. Rapid sliding 3-frame pass (~90ms total!) of J♦ shifting slightly while sliding over scanner
+        tick(emptyH, 30);
+        tick(makeHoleCard('J', 'D', 15, 16), 30);
+        tick(makeHoleCard('J', 'D', 17, 16), 30);
+        tick(makeHoleCard('J', 'D', 18, 16), 30);
+        for (let i = 0; i < 42; i++) tick(emptyH, 30);
+        assert.deepStrictEqual(holeEmits, ['JD'], `Fast 90ms sliding Hole pass must emit [JD], got ${JSON.stringify(holeEmits)}`);
+
+        // 2. Ultra-fast single crisp frame swipe (~30ms peak!) of A♠ -> rescued cleanly on exit!
+        tick(makeHoleCard('A', 'S', 18, 16), 30);
+        for (let i = 0; i < 42; i++) tick(emptyH, 30);
+        assert.deepStrictEqual(holeEmits, ['JD', 'AS'], `Ultra-fast 1-frame crisp Hole swipe must emit [JD, AS], got ${JSON.stringify(holeEmits)}`);
+
+        // 3. Rapid back-to-back distinct cards: 6♥ followed ONLY 90ms later (< holeEmptyClearMs!) by K♣!
+        tick(makeHoleCard('6', 'H', 18, 16), 30);
+        tick(makeHoleCard('6', 'H', 18, 16), 30);
+        tick(makeHoleCard('6', 'H', 18, 16), 30);
+        tick(emptyH, 30);
+        tick(emptyH, 30);
+        tick(emptyH, 30); // only 90ms empty gap!
+        //Wait 250ms total past 6H commit so distinct-card gap >= 300ms
+        tick(makeHoleCard('K', 'C', 18, 16), 120);
+        tick(makeHoleCard('K', 'C', 18, 16), 60);
+        tick(makeHoleCard('K', 'C', 18, 16), 60);
+        tick(makeHoleCard('K', 'C', 18, 16), 60);
+        tick(makeHoleCard('K', 'C', 18, 16), 60);
+        for (let i = 0; i < 42; i++) tick(emptyH, 30);
+        assert.deepStrictEqual(
+            holeEmits,
+            ['JD', 'AS', '6H', 'KC'],
+            `Back-to-back distinct Hole cards (6H -> 90ms gap -> KC) must emit BOTH, got ${JSON.stringify(holeEmits)}`
+        );
+        console.log('  [PASS] Fast Center Hole recognition verified (90ms slide, 1-frame crisp rescue, 90ms back-to-back distinct card)');
+    }
 }
 
 async function testBackgroundLiveFrameBridge() {

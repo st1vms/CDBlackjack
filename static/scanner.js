@@ -828,8 +828,8 @@
             }
         }
 
-        // A. Fast Center Hole path (Infinite preset, ~22 FPS so inter-frame motion gating sees true slide speed)
-        if (presetMode === 'infinite' && cfg.monitorHole && cfg.zones.hole && (nowMs - lastHoleTickMs >= 45)) {
+        // A. Fast Center Hole path (Infinite preset, ~33 FPS so rapid dealer card slides are never missed)
+        if (presetMode === 'infinite' && cfg.monitorHole && cfg.zones.hole && (nowMs - lastHoleTickMs >= 28)) {
             lastHoleTickMs = nowMs;
             const zp = extractZonePixels(gameRect, cfg.zones.hole, holeCanvas, holeCtx, 140);
             const readyHoleCards = infiniteTracker.stepHole(zp.rgba, zp.w, zp.h, nowMs, opts);
@@ -1534,8 +1534,8 @@
         setSld('calibSldRankConf', 'calibValRankConf', tr.rankConfMin ?? 0.50, 2);
         setSld('calibSldCardConf', 'calibValCardConf', tr.cardConfMin ?? 0.50, 2);
         setSld('calibSldMinBoxConf', 'calibValMinBoxConf', tr.minBoxConf ?? 0.50, 2);
-        setSld('calibSldHoleFrames', 'calibValHoleFrames', tr.holeConfirmFrames ?? 4, 0);
-        setSld('calibSldHoleDelay', 'calibValHoleDelay', tr.holeEmitDelayMs ?? 1900, 0);
+        setSld('calibSldHoleFrames', 'calibValHoleFrames', tr.holeConfirmFrames ?? 2, 0);
+        setSld('calibSldHoleDelay', 'calibValHoleDelay', tr.holeEmitDelayMs ?? 1300, 0);
         setSld('calibSldDealerFrames', 'calibValDealerFrames', tr.dealerConfirmFrames ?? 2, 0);
 
         const isClassic = (presetMode === 'classic');

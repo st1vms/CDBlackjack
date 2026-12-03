@@ -175,13 +175,13 @@
                             <span>Pause Hole on <strong>PLACE YOUR BETS</strong> bar (stops dealer discard re-scans)</span>
                         </label>
                         <div class="tr-slider-grid" style="margin-top:8px;">
-                            <label class="tr-slider-item" title="Number of crisp settled frames required in Hole before locking in a card (higher = fewer flickers/duplicates)">
-                                <span class="tr-slider-hdr"><span>Hole Frames</span><b id="valHoleFrames">4</b></span>
-                                <input type="range" id="sldHoleFrames" min="2" max="8" step="1" value="4">
+                            <label class="tr-slider-item" title="Number of crisp frames required in Hole before locking in a card (2 = ~70ms fast lock; 1 = instant)">
+                                <span class="tr-slider-hdr"><span>Hole Frames</span><b id="valHoleFrames">2</b></span>
+                                <input type="range" id="sldHoleFrames" min="1" max="6" step="1" value="2">
                             </label>
                             <label class="tr-slider-item" title="Wait time before emitting a Hole-only card so crisp Dealer/Player overlays absorb duplicates first">
-                                <span class="tr-slider-hdr"><span>Hole Delay (ms)</span><b id="valHoleDelay">1900</b></span>
-                                <input type="range" id="sldHoleDelay" min="800" max="3500" step="100" value="1900">
+                                <span class="tr-slider-hdr"><span>Hole Delay (ms)</span><b id="valHoleDelay">1300</b></span>
+                                <input type="range" id="sldHoleDelay" min="400" max="3500" step="100" value="1300">
                             </label>
                             <label class="tr-slider-item" style="grid-column:1 / -1;" title="Frames required to confirm a Dealer overlay card at ~30 FPS (2 = ~66ms, catches fast Dealer bust cards before they vanish; 1 = instant)">
                                 <span class="tr-slider-hdr"><span>Dealer Confirm Frames (~30 FPS)</span><b id="valDealerFrames">2</b></span>
@@ -598,7 +598,7 @@
         </div>
     </div>
 
-    <script src="scanner_model.js?v=70"></script>
+    <script src="scanner_model.js?v=71"></script>
     <script src="trainer.js?v=70"></script>
 </body>
 </html>

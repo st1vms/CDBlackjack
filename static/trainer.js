@@ -636,8 +636,8 @@
         setSld('sldRankConf', 'valRankConf', tr.rankConfMin ?? 0.50, 2);
         setSld('sldCardConf', 'valCardConf', tr.cardConfMin ?? 0.50, 2);
         setSld('sldMinBoxConf', 'valMinBoxConf', tr.minBoxConf ?? 0.50, 2);
-        setSld('sldHoleFrames', 'valHoleFrames', tr.holeConfirmFrames ?? 4, 0);
-        setSld('sldHoleDelay', 'valHoleDelay', tr.holeEmitDelayMs ?? 1900, 0);
+        setSld('sldHoleFrames', 'valHoleFrames', tr.holeConfirmFrames ?? 2, 0);
+        setSld('sldHoleDelay', 'valHoleDelay', tr.holeEmitDelayMs ?? 1300, 0);
         setSld('sldDealerFrames', 'valDealerFrames', tr.dealerConfirmFrames ?? 2, 0);
 
         setSld('sldConfirmFrames', 'valConfirmFrames', tr.confirmFrames ?? 3, 0);

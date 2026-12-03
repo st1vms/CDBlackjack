@@ -860,6 +860,18 @@ function testBettingPhaseHoleSuppression(ctx) {
         const wsLiveRes = M.detectInfiniteBettingPhase(liveWhiteShirt, rw, rh, infCfg);
         assert.strictEqual(wsLiveRes.active, false, `White shirt + tie + hands + gold rail must NEVER false-trigger BETS, got ${JSON.stringify(wsLiveRes)}`);
 
+        // Negative guard (exact moving-dealer screenshot): Dealer extends pointing ruddy/warm hand horizontally
+        // across white shirt + vertical navy tie + black chair back + dark wood wall (NO banner, NO bar!) -> MUST NOT trigger!
+        const movingDealerHand = makeWhiteShirtDealer();
+        fillRect(movingDealerHand, rw, rh, 206, 20, 34, 86, [26, 28, 30]); // dark chair back on right of shirt
+        // Pointing warm/ruddy finger + dark knuckle crease horizontally across left side of white shirt
+        fillRect(movingDealerHand, rw, rh, 36, 48, 44, 6, [156, 100, 86]);
+        fillRect(movingDealerHand, rw, rh, 42, 54, 48, 3, [172, 114, 92]);
+        // Even a bright red 18x2 stray cuff/card reflection right next to the white shirt must NOT bridge across white shirt!
+        fillRect(movingDealerHand, rw, rh, 68, 50, 18, 2, [215, 52, 46]);
+        const moveHandRes = M.detectInfiniteBettingPhase(movingDealerHand, rw, rh, infCfg);
+        assert.strictEqual(moveHandRes.active, false, `Moving dealer hand/finger across white shirt + dark chair/tie must NEVER false-trigger BETS, got ${JSON.stringify(moveHandRes)}`);
+
         // Positive 1 (exact Screenshot #1 & #2): Single-line "DEALER WINS" (or any language) dark veil + centered white text
         const dealerWins = makeWhiteShirtDealer();
         applyResultBanner(dealerWins, 66, 95, 0.58, [

@@ -4099,10 +4099,17 @@
         const rowDomCnt = new Uint16Array(h);
         const rowDomRun = new Uint16Array(h);
         const rowBarSpan = new Uint16Array(h);
+        const rowSpanX0 = new Int16Array(h);
+        const rowSpanX1 = new Int16Array(h);
+        const rowThinWhiteRuns = new Uint16Array(h);
+        const trackMask = sharedScratch.u8('bp_tmask', area);
+        trackMask.fill(0, 0, area);
         const rowType = new Uint8Array(w); // 0=bg, 1=G, 2=Y, 3=R, 4=track, 5=white
+        const maxWhiteBridge = Math.max(12, Math.round(w * 0.12));
 
         for (let y = 0; y < h; y++) {
             let gCnt = 0, yCnt = 0, rCnt = 0, dCnt = 0, wCnt = 0, lumSum = 0;
+            let thinWRuns = 0, wRunLen = 0;
             const rowOff = y * w;
             const yUp = y >= vertOff ? (y - vertOff) : -1;
             const yDn = (y + vertOff < h) ? (y + vertOff) : -1;
@@ -4114,18 +4121,15 @@
                 const sat = satBuf[p];
                 lumSum += lum;
 
-                // Saturated progress-bar fill colors (tolerates stream compression & semi-transparent edges,
-                // while still rejecting warm dealer skin where g-b <= 24 and b >= 115)
-                const isGreen = (
-                    (g >= 102 && (g - r) >= 12 && (g - b) >= 24) ||
-                    (g >= 118 && r >= 92 && (g - b) >= 38 && (r - b) >= 18 && (g - r) >= -10)
-                );
+                // Strictly vivid progress-bar fill colors:
+                // rejects warm/ruddy dealer fingers (g/r > 0.56), gold table rails, and tan wood walls!
+                const isGreen = (g >= 104 && (g - r) >= 18 && (g - b) >= 26);
                 const isYellow = !isGreen && (
                     r >= 152 && g >= 132 && b <= 104 &&
                     (r - b) >= 56 && (g - b) >= 44 && Math.abs(r - g) <= 44
                 );
                 const isRed = !isGreen && !isYellow && (
-                    r >= 138 && (r - g) >= 46 && (r - b) >= 54 && g <= 112 && b <= 108
+                    r >= 156 && (r - g) >= 72 && (r - b) >= 78 && g <= 104 && b <= 98
                 );
 
                 // Background-invariant semi-transparent dark bar track:
@@ -4146,10 +4150,20 @@
                 if (isGreen) { gCnt++; rowType[x] = 1; }
                 else if (isYellow) { yCnt++; rowType[x] = 2; }
                 else if (isRed) { rCnt++; rowType[x] = 3; }
-                else if (isTrack) { dCnt++; rowType[x] = 4; }
+                else if (isTrack) { dCnt++; rowType[x] = 4; trackMask[p] = 1; }
                 else if (isWhite) { wCnt++; rowType[x] = 5; }
                 else { rowType[x] = 0; }
+
+                // Count thin horizontal white lettering strokes (1..10px wide); ignores wide white shirts!
+                if (isWhite) {
+                    wRunLen++;
+                } else if (wRunLen > 0) {
+                    if (wRunLen <= 10) thinWRuns++;
+                    wRunLen = 0;
+                }
             }
+            if (wRunLen > 0 && wRunLen <= 10) thinWRuns++;
+            rowThinWhiteRuns[y] = thinWRuns;
             rowG[y] = gCnt;
             rowY[y] = yCnt;
             rowR[y] = rCnt;
@@ -4164,10 +4178,12 @@
             rowDomCol[y] = dom;
             rowDomCnt[y] = domC;
 
-            // Measure longest contiguous bar-color run and full bar+digit+track span (small gap tolerance)
+            // Measure longest contiguous bar-color run and full bar+digit+track span.
+            // White pixels (t===5) may ONLY bridge a compact centered countdown digit (<= maxWhiteBridge px),
+            // NEVER walk across a dealer's bright white dress shirt!
             let bestDomRun = 0, curDomRun = 0, domGap = 0;
-            let curSpan = 0, spanGap = 0;
-            let spanHasDom = false, bestSpanWithDom = 0;
+            let curSpan = 0, curSpanStart = -1, curSpanWhite = 0, curWhiteRun = 0, spanGap = 0;
+            let spanHasDom = false, bestSpanWithDom = 0, bestSX0 = 0, bestSX1 = 0;
             const maxSpanGap = Math.max(3, Math.round(w * 0.022));
             for (let x = 0; x < w; x++) {
                 const t = rowType[x];
@@ -4180,19 +4196,36 @@
                     if (domGap > 2) { curDomRun = 0; domGap = 0; }
                 }
 
-                const onBar = (dom > 0 && t === dom) || t === 4 || t === 5;
-                if (onBar) {
+                const isSolidBarPx = (dom > 0 && t === dom) || t === 4;
+                const isDigitBridge = (t === 5 && curSpan > 0 && curWhiteRun < maxWhiteBridge);
+                if (isSolidBarPx) {
                     if (dom > 0 && t === dom) spanHasDom = true;
+                    if (curSpan === 0) curSpanStart = x;
                     curSpan += (curSpan > 0 ? spanGap : 0) + 1;
                     spanGap = 0;
-                    if (spanHasDom && curSpan > bestSpanWithDom) bestSpanWithDom = curSpan;
+                    curWhiteRun = 0;
+                    if (spanHasDom && curSpan > bestSpanWithDom && curSpanWhite <= curSpan * 0.28) {
+                        bestSpanWithDom = curSpan;
+                        bestSX0 = curSpanStart;
+                        bestSX1 = x;
+                    }
+                } else if (isDigitBridge) {
+                    curSpan += spanGap + 1;
+                    curSpanWhite += spanGap + 1;
+                    curWhiteRun++;
+                    spanGap = 0;
                 } else {
                     spanGap++;
-                    if (spanGap > maxSpanGap) { curSpan = 0; spanGap = 0; spanHasDom = false; }
+                    if (spanGap > maxSpanGap) {
+                        curSpan = 0; curSpanStart = -1; curSpanWhite = 0; curWhiteRun = 0;
+                        spanGap = 0; spanHasDom = false;
+                    }
                 }
             }
             rowDomRun[y] = bestDomRun;
             rowBarSpan[y] = bestSpanWithDom;
+            rowSpanX0[y] = bestSX0;
+            rowSpanX1[y] = bestSX1;
         }
 
         // Tolerate both wide user-drawn boxes and short low-countdown bars (3, 2, 1s left!)
@@ -4248,17 +4281,52 @@
                 const outDomFrac = outRows > 0 ? (outDomSum / outRows) : 0;
 
                 if (outDomFrac <= Math.max(0.015, inDomFrac * 0.38) && outDomFrac <= 0.065) {
-                    // Count bright white UI text ("PLACE YOUR BETS" / "LAST BETS" / timer digit) above & on bar
+                    // Verify crisp thin-stroke white UI lettering ("PLACE YOUR BETS" / "LAST BETS") above bar:
+                    // uses narrow stroke counts (1..10px wide) so bright white dealer shirts NEVER fake UI text!
                     const textTop = Math.max(0, y0 - Math.round(h * 0.62));
-                    let whiteTextPx = 0;
-                    for (let ry = textTop; ry <= y1; ry++) whiteTextPx += rowWhite[ry];
-                    const whiteTextFrac = whiteTextPx / Math.max(1, (y1 - textTop + 1) * w);
+                    let thinTxtRows = 0, peakThinTxt = 0;
+                    for (let ry = textTop; ry <= y1; ry++) {
+                        if (rowThinWhiteRuns[ry] >= 5) {
+                            thinTxtRows++;
+                            if (rowThinWhiteRuns[ry] > peakThinTxt) peakThinTxt = rowThinWhiteRuns[ry];
+                        }
+                    }
+                    const hasWhiteUiText = thinTxtRows >= 3 && peakThinTxt >= 5;
+
+                    // Verify real horizontal dark-track vertical contrast inside the bar's own [spanX0..spanX1]:
+                    // rejects vertical neckties, black chair backs & dark walls that continue unchanged above & below!
+                    let bSX0 = w, bSX1 = 0;
+                    for (let ry = y0; ry <= y1; ry++) {
+                        if (rowSpanX1[ry] > rowSpanX0[ry]) {
+                            if (rowSpanX0[ry] < bSX0) bSX0 = rowSpanX0[ry];
+                            if (rowSpanX1[ry] > bSX1) bSX1 = rowSpanX1[ry];
+                        }
+                    }
+                    let trPx = 0, trDropSum = 0, trDarkerPx = 0;
+                    const yRefAbv = Math.max(0, y0 - 4);
+                    const yRefBel = Math.min(h - 1, y1 + 4);
+                    if (bSX1 > bSX0) {
+                        for (let ry = y0; ry <= y1; ry++) {
+                            const ro = ry * w;
+                            for (let x = bSX0; x <= bSX1; x++) {
+                                if (!trackMask[ro + x]) continue;
+                                const inL = lumBuf[ro + x];
+                                const outL = 0.5 * (lumBuf[yRefAbv * w + x] + lumBuf[yRefBel * w + x]);
+                                const diff = outL - inL;
+                                trPx++;
+                                trDropSum += diff;
+                                if (diff >= 10) trDarkerPx++;
+                            }
+                        }
+                    }
+                    const trackVertDark = trPx >= Math.max(10, Math.round(bandH * w * 0.08)) &&
+                        (trDropSum / trPx) >= 12 &&
+                        (trDarkerPx / trPx) >= 0.45;
 
                     const hasStrongFill = inDomFrac >= 0.16;
-                    const hasTrackContrast = inDarkFrac >= 0.14 && inSpanFrac >= 0.34 && (outRows === 0 || (sumLumIn / bandH) < (outLumSum / outRows) + 22);
-                    const hasWhiteUiText = whiteTextFrac >= 0.009 && whiteTextPx >= 10;
+                    const hasTrackContrast = inDarkFrac >= 0.14 && inSpanFrac >= 0.34 && trackVertDark;
 
-                    if (hasStrongFill || (hasTrackContrast && hasWhiteUiText) || (inDomFrac >= 0.07 && inSpanFrac >= 0.45 && (hasTrackContrast || hasWhiteUiText))) {
+                    if (hasStrongFill || (hasTrackContrast && hasWhiteUiText) || (inDomFrac >= 0.07 && inSpanFrac >= 0.45 && hasTrackContrast)) {
                         const barFrac = Math.min(1.0, Math.max(0.03, inDomFrac / Math.max(0.30, inSpanFrac)));
                         const conf = Math.min(0.99,
                             0.55 +

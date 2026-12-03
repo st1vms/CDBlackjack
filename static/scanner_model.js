@@ -3471,7 +3471,148 @@
                 }
             }
 
-            const evalBox = (box, excludeBox) => {
+            // Detect Evolution's dark semi-transparent outcome badge ("LOSE" / "BUST" / "STAND" / "WIN" / "PUSH")
+            // sitting immediately to the left of a Player card's upper half in full-zone `rgba`
+            // (works on Normal hands AND both Left '/' & Right '\' Split hands!).
+            const hasLeftOutcomeBadge = (mBox, refH) => {
+                const fullH = Math.max(mBox.h, refH || mBox.h);
+                const fullBotY = mBox.y + mBox.h;
+                const fullTopY = fullBotY - fullH;
+                const scanX1 = Math.min(w - 1, mBox.x - 1);
+                const scanX0 = Math.max(0, mBox.x - Math.max(18, Math.round(fullH * 1.15)));
+                const scanY0 = Math.max(0, fullTopY - Math.round(fullH * 0.14));
+                const scanY1 = Math.min(h - 1, fullTopY + Math.round(fullH * 0.56));
+                if (scanX1 - scanX0 < 8 || scanY1 - scanY0 < 6) return false;
+
+                let tot = 0, darkPillPx = 0, whiteTxtPx = 0;
+                for (let y = scanY0; y <= scanY1; y++) {
+                    const ro = y * w;
+                    for (let x = scanX0; x <= scanX1; x++) {
+                        const i = (ro + x) * 4;
+                        const r = rgba[i], g = rgba[i + 1], b = rgba[i + 2];
+                        const lum = pixelLum(r, g, b);
+                        const mx = r > g ? (r > b ? r : b) : (g > b ? g : b);
+                        const mn = r < g ? (r < b ? r : b) : (g < b ? g : b);
+                        const sat = mx - mn;
+                        tot++;
+                        if (lum <= 44 && sat <= 28) darkPillPx++;
+                        else if (lum >= 135 && sat <= 38) whiteTxtPx++;
+                    }
+                }
+                if (tot < 36) return false;
+                const darkFrac = darkPillPx / tot;
+                const txtFrac = whiteTxtPx / tot;
+                return darkFrac >= 0.22 && whiteTxtPx >= 5 && txtFrac >= 0.012 && txtFrac <= 0.45;
+            };
+
+            // Reject a Player card (Normal OR Left/Right Split!) when Evolution's LOSE/BUST/outcome
+            // indicator clips or heavily darkens its top-left rank corner, which otherwise causes
+            // high-confidence false rank predictions (e.g. 7♣ misread as 9♣!).
+            const isPlayerCardTopLeftObscured = (box, excludeBox, boxMeta) => {
+                const meta = boxMeta || {};
+                const refH = meta.refCardH || effCardH;
+                const tailH = meta.tailHValid || 0;
+                const isFirstMulti = !!meta.isFirstInMultiCard;
+                const mBox = mapBoxBack(box);
+
+                // 1. Top-clipped Card #1 in a 2+ card hand (Normal or Split):
+                //    Unobscured Card #1 matches (or slightly exceeds) upper-right card height `tailH`.
+                if (isFirstMulti && tailH >= minCardH) {
+                    if (box.h < Math.round(tailH * 0.78)) return true;
+                    if (box.h < Math.round(tailH * 0.85) && hasLeftOutcomeBadge(mBox, tailH)) return true;
+                }
+
+                // 2. Single-card hand (Normal or 1-card Split) whose top was clipped short by an outcome pill
+                if (!isFirstMulti && !meta.isStackedRow1 && refH >= minCardH &&
+                    box.h < Math.round(refH * 0.76) && hasLeftOutcomeBadge(mBox, refH)) {
+                    return true;
+                }
+
+                // 3. Top-left rank corner darkened by semi-transparent LOSE/BUST banner while the lower half
+                //    of the SAME card stays crisp paper (catches even non-clipped / dimmed split hands!).
+                const bx0 = Math.max(0, Math.floor(box.x));
+                const by0 = Math.max(0, Math.floor(box.y));
+                const bx1 = Math.min(cW - 1, Math.ceil(box.x + box.w) - 1);
+                const by1 = Math.min(cH - 1, Math.ceil(box.y + box.h) - 1);
+                const bw = bx1 - bx0 + 1, bh = by1 - by0 + 1;
+                if (bw < 12 || bh < 14) return false;
+
+                const botLums = [];
+                const tlLums = [];
+                const cornerLums = [];
+                const tlMaxLx = Math.max(4, Math.floor(bw * 0.44));
+                const tlMaxLy = Math.max(5, Math.floor(bh * 0.42));
+                const cnMaxLx = Math.max(3, Math.floor(bw * 0.30));
+                const cnMaxLy = Math.max(4, Math.floor(bh * 0.36));
+                const botMinLy = Math.floor(bh * 0.54);
+                const satLim = Math.max(42, baseSat);
+
+                for (let ly = botMinLy; ly < bh; ly++) {
+                    const y = by0 + ly;
+                    for (let lx = 0; lx < bw; lx++) {
+                        const x = bx0 + lx;
+                        if (excludeBox &&
+                            x >= excludeBox.x && x < excludeBox.x + excludeBox.w &&
+                            y >= excludeBox.y && y < excludeBox.y + excludeBox.h) continue;
+                        const i = (y * cW + x) * 4;
+                        const r = cRgba[i], g = cRgba[i + 1], b = cRgba[i + 2];
+                        if (isGoldCoinOrSparkle(r, g, b)) continue;
+                        botLums.push(pixelLum(r, g, b));
+                    }
+                }
+                if (botLums.length < 16) return false;
+                botLums.sort((a, b) => a - b);
+                const botPaperQ85 = botLums[Math.min(botLums.length - 1, Math.floor(botLums.length * 0.85))];
+                if (botPaperQ85 < 128) return false;
+
+                const whiteFloor = botPaperQ85 - 32;
+                const darkCeil = botPaperQ85 - 42;
+                let tlBright = 0, cornerDark = 0;
+
+                for (let ly = 0; ly <= tlMaxLy && ly < bh; ly++) {
+                    const y = by0 + ly;
+                    for (let lx = 0; lx <= tlMaxLx && lx < bw; lx++) {
+                        const x = bx0 + lx;
+                        if (excludeBox &&
+                            x >= excludeBox.x && x < excludeBox.x + excludeBox.w &&
+                            y >= excludeBox.y && y < excludeBox.y + excludeBox.h) continue;
+                        const i = (y * cW + x) * 4;
+                        const r = cRgba[i], g = cRgba[i + 1], b = cRgba[i + 2];
+                        if (isGoldCoinOrSparkle(r, g, b)) continue;
+                        const lum = pixelLum(r, g, b);
+                        const mx = r > g ? (r > b ? r : b) : (g > b ? g : b);
+                        const mn = r < g ? (r < b ? r : b) : (g < b ? g : b);
+                        tlLums.push(lum);
+                        if (lum >= whiteFloor && (mx - mn) <= satLim) tlBright++;
+                        if (lx <= cnMaxLx && ly <= cnMaxLy) {
+                            cornerLums.push(lum);
+                            if (lum <= darkCeil) cornerDark++;
+                        }
+                    }
+                }
+                if (tlLums.length < 16) return false;
+                tlLums.sort((a, b) => a - b);
+                const tlQ85 = tlLums[Math.min(tlLums.length - 1, Math.floor(tlLums.length * 0.85))];
+                const tlWhiteFrac = tlBright / tlLums.length;
+
+                const dropReq = Math.max(32, Math.round(botPaperQ85 * 0.17));
+                if ((botPaperQ85 - tlQ85) >= dropReq && tlWhiteFrac < 0.22) {
+                    return true;
+                }
+                if (cornerLums.length >= 10) {
+                    cornerLums.sort((a, b) => a - b);
+                    const cornerQ85 = cornerLums[Math.min(cornerLums.length - 1, Math.floor(cornerLums.length * 0.85))];
+                    const cornerDarkFrac = cornerDark / cornerLums.length;
+                    if ((botPaperQ85 - cornerQ85) >= Math.max(36, Math.round(botPaperQ85 * 0.18)) &&
+                        cornerDarkFrac >= 0.68 && hasLeftOutcomeBadge(mBox, refH)) {
+                        return true;
+                    }
+                }
+                return false;
+            };
+
+            const evalBox = (box, excludeBox, boxMeta) => {
+                if (isPlayerCardTopLeftObscured(box, excludeBox, boxMeta)) return;
                 const feats = extractCardFeatures(cRgba, cW, cH, box, Object.assign({}, opts, {
                     config: cfg,
                     zoneKey: 'player',
@@ -3486,7 +3627,7 @@
             };
 
             if (comp.w <= effCardW * 1.22 && comp.h <= effCardH * 1.22) {
-                evalBox({ x: comp.x0, y: comp.y0, w: comp.w, h: comp.h }, null);
+                evalBox({ x: comp.x0, y: comp.y0, w: comp.w, h: comp.h }, null, { refCardH: effCardH });
                 continue;
             }
 
@@ -3628,7 +3769,10 @@
                         if (rawBotY[k] > rightBotY) rightBotY = rawBotY[k];
                     }
                     const botStepUp = leftBotY - rightBotY;
-                    const hasRealBotStep = botStepUp >= Math.max(6, Math.round(dropH * 0.35));
+                    // Cap dropH so top-clipped Card #1 (under LOSE/BUST on compact Split hands!)
+                    // never inflates the required bottom step above a genuine 2-card staircase step!
+                    const effDropForBot = Math.min(dropH, Math.round(effCardH * 0.72));
+                    const hasRealBotStep = botStepUp >= Math.max(6, Math.round(effDropForBot * 0.35));
                     if (!hasRealBotStep) {
                         continue;
                     }
@@ -3680,7 +3824,12 @@
                             excl = { x: ex, y: rowY0 - 1, w: rowX1 - ex + 2, h: rowH + 2 };
                         }
                     }
-                    evalBox(box, excl);
+                    evalBox(box, excl, {
+                        refCardH: Math.max(effCardH, rowH),
+                        tailHValid: rowH,
+                        isFirstInMultiCard: (ci === 0 && cuts.length >= 2),
+                        isStackedRow1: !!rowExcl
+                    });
                 }
             };
 
@@ -3770,7 +3919,7 @@
                             w: midRightBox.w + 2,
                             h: midRightBox.h + 2
                         } : null;
-                        evalBox(lowBox, lowExcl);
+                        evalBox(lowBox, lowExcl, { refCardH: estCardH, isStackedRow1: true });
                     }
                 }
                 continue;
@@ -3783,7 +3932,7 @@
                     // Wide flat horizontal fan (2..6 cards at roughly the same top Y)
                     evalHorizontalRow(comp.x0, comp.x1, comp.y0, comp.y1, flatCardW, rawTopY, null);
                 } else {
-                    evalBox({ x: comp.x0, y: comp.y0, w: comp.w, h: comp.h }, null);
+                    evalBox({ x: comp.x0, y: comp.y0, w: comp.w, h: comp.h }, null, { refCardH: effCardH });
                 }
                 continue;
             }
@@ -3869,7 +4018,11 @@
                     w: comp.x1 - exclX + 2,
                     h: Math.max(12, cardBoxH - 1)
                 } : null;
-                evalBox(box, excludeBox);
+                evalBox(box, excludeBox, {
+                    refCardH: trueCardH,
+                    tailHValid,
+                    isFirstInMultiCard: (i === 0 && corners.length >= 2)
+                });
             }
 
             // Multi-row stack (4..6 cards) where Row 2 fanned UP-and-RIGHT above 1..3 Row-1 cards underneath corners[0]
@@ -3904,7 +4057,7 @@
                             y: seamY,
                             w: Math.min(r1W, estW),
                             h: Math.max(16, row1EndY - seamY + 1)
-                        }, null);
+                        }, null, { refCardH: trueCardH, isStackedRow1: true });
                     }
                 }
             }
@@ -5249,6 +5402,7 @@
             const matchedSlotForCard = new Int32Array(cards.length).fill(-1);
 
             const pass1Pairs = [];
+            const clippedSlotMatchFlags = new Uint8Array(cards.length);
             for (let ci = 0; ci < cards.length; ci++) {
                 const c = cards[ci];
                 for (let si = 0; si < st.slots.length; si++) {
@@ -5261,19 +5415,35 @@
                     // Allow horizontal shift up to 34% of zone width (fanning!) and vertical up to 24%
                     if (iou < 0.05 && (dxNorm > 0.34 || dyNorm > 0.24)) continue;
 
+                    // Detect a top-clipped or in-place occluded sub-box sitting inside an already-confirmed
+                    // Player card slot (e.g. LOSE/BUST overlay clipping top of Card #1 on Normal or Split hands):
+                    // lock it to the existing confirmed slot instead of spawning a phantom duplicate card!
+                    const ix0 = Math.max(sl.box.x, c.box.x);
+                    const iy0 = Math.max(sl.box.y, c.box.y);
+                    const ix1 = Math.min(sl.box.x + sl.box.w, c.box.x + c.box.w);
+                    const iy1 = Math.min(sl.box.y + sl.box.h, c.box.y + c.box.h);
+                    const interArea = (ix1 > ix0 && iy1 > iy0) ? (ix1 - ix0) * (iy1 - iy0) : 0;
+                    const cInsideSl = interArea / Math.max(1, c.box.w * c.box.h);
+                    const sameBottomLeft = Math.abs(c.box.x - sl.box.x) <= Math.max(8, sl.box.w * 0.28) &&
+                        Math.abs((c.box.y + c.box.h) - (sl.box.y + sl.box.h)) <= Math.max(8, sl.box.h * 0.24);
+                    const isClippedSameSlot = (!isDealerZone && sl.confirmed && (
+                        (cInsideSl >= 0.72 && sameBottomLeft && c.box.h < sl.box.h * 0.88) ||
+                        (iou >= 0.76 && sameBottomLeft)
+                    ));
+
                     const appSim = (sl.appearanceHash && c.appearanceHash) ? nccScore(sl.appearanceHash, c.appearanceHash) : 0;
                     const sameRank = (sl.rank && c.rank && sl.rank === c.rank) ? 1 : 0;
                     const diffStrongRank = (sl.confirmed && sl.rank && c.rank && sl.rankConf >= 0.78 && c.rankConf >= 0.78 && sl.rank !== c.rank);
-                    if (diffStrongRank && (iou < 0.78 || appSim < 0.75)) continue;
+                    if (!isClippedSameSlot && diffStrongRank && (iou < 0.78 || appSim < 0.75)) continue;
 
                     const sameSuit = (SUITS.includes(sl.suit) && SUITS.includes(c.suit) && sl.suit === c.suit) ? 1 : 0;
                     const diffStrongSuit = (sl.confirmed && SUITS.includes(sl.suit) && SUITS.includes(c.suit) &&
                                             sl.suitConf >= 0.80 && c.suitConf >= 0.80 && sl.suit !== c.suit);
-                    if (diffStrongSuit && (iou < 0.78 || appSim < 0.75)) continue;
+                    if (!isClippedSameSlot && diffStrongSuit && (iou < 0.78 || appSim < 0.75)) continue;
 
-                    const score = iou * 2.2 + appSim * 1.8 + sameRank * 1.6 + sameSuit * 1.0 - dxNorm * 1.5 - dyNorm * 1.5;
-                    if (iou >= 0.18 || appSim >= nccMin || (sameRank && dxNorm < 0.34)) {
-                        pass1Pairs.push({ ci, si, score });
+                    const score = iou * 2.2 + appSim * 1.8 + sameRank * 1.6 + sameSuit * 1.0 + (isClippedSameSlot ? 1.4 : 0) - dxNorm * 1.5 - dyNorm * 1.5;
+                    if (isClippedSameSlot || iou >= 0.18 || appSim >= nccMin || (sameRank && dxNorm < 0.34)) {
+                        pass1Pairs.push({ ci, si, score, isClippedSameSlot });
                     }
                 }
             }
@@ -5282,6 +5452,7 @@
                 if (matchedSlotForCard[p.ci] >= 0 || usedSlotIdx.has(p.si)) continue;
                 matchedSlotForCard[p.ci] = p.si;
                 usedSlotIdx.add(p.si);
+                if (p.isClippedSameSlot) clippedSlotMatchFlags[p.ci] = 1;
             }
 
             // Pass 2 (Split / Dealer-Fanning Large-Shift Relocation Match):
@@ -5370,10 +5541,18 @@
                 const si = matchedSlotForCard[ci];
                 if (si >= 0) {
                     const sl = st.slots[si];
-                    sl.box = c.box;
+                    const isClippedLock = !!(clippedSlotMatchFlags[ci] && sl.confirmed);
+                    if (!isClippedLock) {
+                        sl.box = c.box;
+                        if (c.appearanceHash) sl.appearanceHash = c.appearanceHash;
+                    } else {
+                        // Preserve full confirmed slot identity & bounds when top-left is shadowed/clipped
+                        c.box = sl.box;
+                        if (sl.rank) { c.rank = sl.rank; c.rankConf = sl.rankConf; }
+                        if (sl.suit) { c.suit = sl.suit; c.suitConf = sl.suitConf; }
+                    }
                     sl.lastSeenMs = nowMs;
                     sl.seenFrames++;
-                    if (c.appearanceHash) sl.appearanceHash = c.appearanceHash;
                     if (!sl.confirmed) {
                         if (c.suit) addVote(sl.suitVotes, c.suit, 1.0, c.pipConf || c.suitConf || 0.7);
                         if (c.rank) addVote(sl.rankVotes, c.rank, 1.0, c.rankConf || 0.6);

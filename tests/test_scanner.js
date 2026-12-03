@@ -1734,6 +1734,167 @@ function testSplitHandShearAndDimmedPeer(ctx) {
         );
         console.log('  [PASS] Dealer white-shirt immunity verified (tall sleeve, dimmed card, touching [A♦,K♠], shirt-behind-card, waving sleeve)');
     }
+
+    // 17. Player LOSE / BUST Indicator Obscuring Card #1 (Normal Hands + Left/Right Split Hands + Live Tracker)
+    {
+        // Paints Evolution's dark semi-transparent "(X) LOSE" / "(X) BUST" outcome indicator directly to the left
+        // of Card #1 and overlapping Card #1's top-left corner (either clipping paper below growLum or darkening it).
+        const paintOutcomeBadge = (buf, cardX0, cardY0, cardW, cardH, overlapAlpha, overlapWFrac) => {
+            const pillX0 = Math.max(0, cardX0 - Math.round(cardW * 0.95));
+            const pillY0 = Math.max(0, cardY0 - 2);
+            const pillY1 = Math.min(zh - 1, cardY0 + Math.round(cardH * 0.48));
+            const pillSolidX1 = Math.min(zw - 1, cardX0 - 1);
+            const fadeX1 = Math.min(zw - 1, cardX0 + Math.round(cardW * (overlapWFrac || 0.48)));
+
+            // 1. Solid dark charcoal pill left of Card #1 + crisp white letters ("LOSE" / "BUST")
+            fillRect(buf, zw, zh, pillX0, pillY0, Math.max(1, pillSolidX1 - pillX0 + 1), pillY1 - pillY0 + 1, [16, 16, 18]);
+            // White uppercase text strokes inside the dark pill
+            for (let gx = pillX0 + 4; gx < pillSolidX1 - 3; gx += 6) {
+                fillRect(buf, zw, zh, gx, pillY0 + 4, 3, Math.max(6, (pillY1 - pillY0) - 8), [226, 226, 228]);
+            }
+            // 2. Semi-transparent dark shadow overlapping Card #1's top-left corner (right over the rank glyph!)
+            for (let y = pillY0; y <= pillY1; y++) {
+                for (let x = cardX0; x <= fadeX1; x++) {
+                    const t = (x - cardX0) / Math.max(1, fadeX1 - cardX0);
+                    const a = overlapAlpha * (1.0 - 0.35 * t);
+                    const i = (y * zw + x) * 4;
+                    buf[i]     = Math.round(buf[i]     * (1 - a) + 18 * a);
+                    buf[i + 1] = Math.round(buf[i + 1] * (1 - a) + 18 * a);
+                    buf[i + 2] = Math.round(buf[i + 2] * (1 - a) + 20 * a);
+                }
+            }
+        };
+
+        const feltBg = [72, 62, 54]; // Evolution warm brown felt
+
+        // 17a. Exact user screenshot scenario: Normal hand [7♣, 8♦] -> clean first, then obscured by LOSE!
+        const nClean = createRgba(zw, zh, feltBg);
+        blitShearedCard(nClean, 118, 66, 46, 52, '7', 'C', 242, 0, 90);
+        blitShearedCard(nClean, 144, 42, 46, 52, '8', 'D', 242, 0, 90);
+        const detNClean = M.detectInfinitePlayerZone(nClean, zw, zh, 1280, 720, hydratedInf, infCfg, {});
+        assert.deepStrictEqual(
+            detNClean.map(c => `${c.rank}${c.suit}`),
+            ['7C', '8D'],
+            `Unobscured normal hand [7♣, 8♦] must detect both cards, got ${JSON.stringify(detNClean.map(c => c.rank + c.suit))}`
+        );
+
+        // Heavy top-clip LOSE overlay (alpha=0.72 -> top half of 7♣ falls below growLum, clipping box height!)
+        const nLoseClip = new Uint8ClampedArray(nClean);
+        paintOutcomeBadge(nLoseClip, 118, 66, 46, 52, 0.72, 0.55);
+        const detNLoseClip = M.detectInfinitePlayerZone(nLoseClip, zw, zh, 1280, 720, hydratedInf, infCfg, {});
+        assert.deepStrictEqual(
+            detNLoseClip.map(c => `${c.rank}${c.suit}`),
+            ['8D'],
+            `LOSE top-clipped 7♣ must NEVER produce a false 9♣/misread; only unobscured [8D] should detect, got ${JSON.stringify(detNLoseClip.map(c => c.rank + c.suit))}`
+        );
+
+        // Milder translucent LOSE overlay (alpha=0.40 -> growLum keeps box near full height, darkens top-left!)
+        const nLoseDark = new Uint8ClampedArray(nClean);
+        paintOutcomeBadge(nLoseDark, 118, 66, 46, 52, 0.40, 0.46);
+        const detNLoseDark = M.detectInfinitePlayerZone(nLoseDark, zw, zh, 1280, 720, hydratedInf, infCfg, {});
+        assert.deepStrictEqual(
+            detNLoseDark.map(c => `${c.rank}${c.suit}`),
+            ['8D'],
+            `LOSE darkened-top-left 7♣ must be rejected cleanly while keeping [8D], got ${JSON.stringify(detNLoseDark.map(c => c.rank + c.suit))}`
+        );
+
+        // 17b. Normal 3-card BUST hand [7♣, 8♦, K♠]: BUST indicator obscures Card #1 (7♣) while bust card K♠ stays crisp!
+        const nBust = createRgba(zw, zh, feltBg);
+        blitShearedCard(nBust, 102, 74, 46, 52, '7', 'C', 242, 0, 90);
+        blitShearedCard(nBust, 128, 50, 46, 52, '8', 'D', 242, 0, 90);
+        blitShearedCard(nBust, 154, 26, 46, 52, 'K', 'S', 242, 0, 90);
+        paintOutcomeBadge(nBust, 102, 74, 46, 52, 0.72, 0.54);
+        const detNBust = M.detectInfinitePlayerZone(nBust, zw, zh, 1280, 720, hydratedInf, infCfg, {});
+        assert.deepStrictEqual(
+            detNBust.map(c => `${c.rank}${c.suit}`),
+            ['8D', 'KS'],
+            `3-card BUST hand with BUST badge over 7♣ must still read [8D, KS] cleanly with 0 misreads, got ${JSON.stringify(detNBust.map(c => c.rank + c.suit))}`
+        );
+
+        // 17c. SPLIT HANDS (Left '/' + Right '\'):
+        //   Left Split [7♣, 8♦, K♠] busts (BUST indicator obscures Left Card #1 7♣, both bright & dimmed!),
+        //   Right Split [7♦, 9♥] first active unobscured, then finished with LOSE obscuring Right Card #1 7♦!
+        for (const leftLum of [240, 162]) {
+            const spBustL = createRgba(zw, zh, feltBg);
+            blitShearedCard(spBustL, 42, 74, 44, 48, '7', 'C', leftLum, -0.18, 74);
+            blitShearedCard(spBustL, 64, 52, 44, 48, '8', 'D', leftLum, -0.18, 74);
+            blitShearedCard(spBustL, 86, 30, 44, 48, 'K', 'S', leftLum, -0.18, 74);
+            // Right Split unobscured
+            blitShearedCard(spBustL, 198, 66, 44, 48, '7', 'D', 240, +0.18, 74);
+            blitShearedCard(spBustL, 220, 44, 44, 48, '9', 'H', 240, +0.18, 74);
+            // Paint BUST badge over Left Split Card #1 (7♣)
+            paintOutcomeBadge(spBustL, 42, 74, 44, 48, 0.72, 0.52);
+
+            const detSp1 = M.detectInfinitePlayerZone(spBustL, zw, zh, 1480, 920, hydratedInf, infCfg, {});
+            assert.deepStrictEqual(
+                detSp1.map(c => `${c.rank}${c.suit}`),
+                ['8D', 'KS', '7D', '9H'],
+                `Split Left BUST (leftLum=${leftLum}) must reject obscured Left 7♣ while keeping [8D, KS, 7D, 9H], got ${JSON.stringify(detSp1.map(c => c.rank + c.suit))}`
+            );
+
+            // Now Right Split ALSO finishes with LOSE badge over Right Split Card #1 (7♦)!
+            const spBothLose = new Uint8ClampedArray(spBustL);
+            paintOutcomeBadge(spBothLose, 198, 66, 44, 48, 0.72, 0.52);
+            const detSp2 = M.detectInfinitePlayerZone(spBothLose, zw, zh, 1480, 920, hydratedInf, infCfg, {});
+            assert.deepStrictEqual(
+                detSp2.map(c => `${c.rank}${c.suit}`),
+                ['8D', 'KS', '9H'],
+                `Split Left BUST + Right LOSE (leftLum=${leftLum}) must reject BOTH obscured Card #1s while keeping [8D, KS, 9H], got ${JSON.stringify(detSp2.map(c => c.rank + c.suit))}`
+            );
+        }
+
+        // 17d. End-to-end live stepOverlayZone('player') round progression:
+        //      Normal [7♣, 8♦] emits cleanly -> LOSE appears over 7♣ for 10 frames -> 0 false emissions!
+        //      Then Split round: [7♣, 8♦] | [7♦, 9♥] -> Left busts with K♠ + BUST badge -> Right draws Q♣ + LOSE badge -> 0 false emissions!
+        const cfgOutcome = M.mergeConfig('infinite', { tracker: { confirmFrames: 3, minBoxConf: 0.50 } });
+        const trkOut = M.createInfiniteSlotTracker(() => cfgOutcome, () => hydratedInf);
+        let tO = 1000;
+        const nEmits = [];
+        for (let f = 0; f < 6; f++) {
+            tO += 60;
+            nEmits.push(...trkOut.stepOverlayZone('player', nClean, zw, zh, 1280, 720, tO, {}).emitted.map(c => `${c.rank}${c.suit}`));
+        }
+        assert.deepStrictEqual(nEmits, ['7C', '8D'], `Normal clean deal must emit [7C, 8D], got ${JSON.stringify(nEmits)}`);
+        for (let f = 0; f < 10; f++) {
+            tO += 60;
+            nEmits.push(...trkOut.stepOverlayZone('player', nLoseClip, zw, zh, 1280, 720, tO, {}).emitted.map(c => `${c.rank}${c.suit}`));
+        }
+        assert.deepStrictEqual(nEmits, ['7C', '8D'], `LOSE overlay after deal must emit ZERO bogus cards, got ${JSON.stringify(nEmits)}`);
+
+        // Split live tracker round
+        const trkSpOut = M.createInfiniteSlotTracker(() => cfgOutcome, () => hydratedInf);
+        const spStart = createRgba(zw, zh, feltBg);
+        blitShearedCard(spStart, 42, 74, 44, 48, '7', 'C', 240, -0.18, 74);
+        blitShearedCard(spStart, 64, 52, 44, 48, '8', 'D', 240, -0.18, 74);
+        blitShearedCard(spStart, 198, 66, 44, 48, '7', 'D', 162, +0.18, 74);
+        blitShearedCard(spStart, 220, 44, 44, 48, '9', 'H', 162, +0.18, 74);
+
+        const spStep2 = createRgba(zw, zh, feltBg);
+        blitShearedCard(spStep2, 42, 74, 44, 48, '7', 'C', 162, -0.18, 74);
+        blitShearedCard(spStep2, 64, 52, 44, 48, '8', 'D', 162, -0.18, 74);
+        blitShearedCard(spStep2, 86, 30, 44, 48, 'K', 'S', 162, -0.18, 74);
+        paintOutcomeBadge(spStep2, 42, 74, 44, 48, 0.72, 0.52);
+        blitShearedCard(spStep2, 198, 66, 44, 48, '7', 'D', 240, +0.18, 74);
+        blitShearedCard(spStep2, 220, 44, 44, 48, '9', 'H', 240, +0.18, 74);
+
+        const spStep3 = new Uint8ClampedArray(spStep2);
+        blitShearedCard(spStep3, 242, 22, 44, 48, 'Q', 'C', 240, +0.18, 74);
+        paintOutcomeBadge(spStep3, 198, 66, 44, 48, 0.72, 0.52);
+
+        const spEmits = [];
+        for (const frame of [spStart, spStep2, spStep3]) {
+            for (let f = 0; f < 6; f++) {
+                tO += 60;
+                spEmits.push(...trkSpOut.stepOverlayZone('player', frame, zw, zh, 1480, 920, tO, {}).emitted.map(c => `${c.rank}${c.suit}`));
+            }
+        }
+        assert.deepStrictEqual(
+            spEmits,
+            ['7C', '8D', '7D', '9H', 'KS', 'QC'],
+            `Split live tracker with Left BUST & Right LOSE badges must emit exact 6 cards with 0 bogus misreads, got ${JSON.stringify(spEmits)}`
+        );
+        console.log('  [PASS] Player LOSE/BUST Card #1 obscuration immunity verified (Normal, 3-card BUST, Left/Right Split + Live Tracker)');
+    }
 }
 
 async function main() {

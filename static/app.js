@@ -145,7 +145,46 @@
     // --- Canvas chart ---
     const canvas = $('deckChart');
     const ctx = canvas.getContext('2d');
+    const deckSuitBadge = $('deckSuitBadge');
+    const deckSuitWrap = $('deckSuitWrap');
+    const deckSuitTable = $('deckSuitTable');
     let deckData = LABELS.map(() => 0);
+    let deckRankSuits = null;  // 13 x [S, C, H, D]
+    let deckRankExact = null;  // 13 x bool
+    let deckDecksCount = 8;
+    let lastDeckSuitsInfo = null;
+    let scannerBarOpen = localStorage.getItem('bj_scanner_open') === 'true';
+
+    const SUIT_CHART_META = [
+        { code: 'S', sym: '♠', name: 'Spades',   fill: 'rgba(148, 163, 184, 0.78)', stroke: '#cbd5e1', cls: 'ds-s' },
+        { code: 'C', sym: '♣', name: 'Clubs',    fill: 'rgba(20, 184, 166, 0.78)',  stroke: '#2dd4bf', cls: 'ds-c' },
+        { code: 'H', sym: '♥', name: 'Hearts',   fill: 'rgba(239, 68, 68, 0.78)',   stroke: '#f87171', cls: 'ds-h' },
+        { code: 'D', sym: '♦', name: 'Diamonds', fill: 'rgba(245, 158, 11, 0.80)',  stroke: '#fbbf24', cls: 'ds-d' }
+    ];
+
+    function isDeckSuitEnriched() {
+        const st = (window.BJScanner && window.BJScanner.getState) ? window.BJScanner.getState() : null;
+        return !!(scannerBarOpen || (st && (st.streaming || st.running)));
+    }
+
+    function getEffectiveRankSuits() {
+        if (Array.isArray(deckRankSuits) && deckRankSuits.length === LABELS.length) {
+            return deckRankSuits;
+        }
+        return deckData.map(v => {
+            const q = (v || 0) * 0.25;
+            return [q, q, q, q];
+        });
+    }
+
+    function fmtSuitCount(v, exact) {
+        if (!isFinite(v)) return '0';
+        const r = Math.round(v * 10) / 10;
+        if (exact || Math.abs(r - Math.round(r)) < 0.05) {
+            return String(Math.round(r));
+        }
+        return r.toFixed(1);
+    }
 
     function resizeCanvas() {
         const rect = canvas.parentElement.getBoundingClientRect();
@@ -165,6 +204,8 @@
         const chartH = h - pad * 2;
         const barW = (chartW / n) * 0.72;
         const gap = (chartW / n) * 0.28;
+        const enriched = isDeckSuitEnriched();
+        const rSuits = enriched ? getEffectiveRankSuits() : null;
 
         ctx.strokeStyle = '#2c3340';
         ctx.lineWidth = 1;
@@ -180,19 +221,60 @@
             ctx.fillText(String(Math.round(maxVal * i / 4)), pad - 4, y + 3);
         }
 
+        if (enriched) {
+            // Compact 4-suit color key at top-right of chart
+            ctx.font = 'bold 10px monospace';
+            ctx.textAlign = 'left';
+            let kx = w - pad - 126;
+            for (let s = 0; s < 4; s++) {
+                const sm = SUIT_CHART_META[s];
+                ctx.fillStyle = sm.fill;
+                ctx.fillRect(kx, 8, 9, 9);
+                ctx.strokeStyle = sm.stroke;
+                ctx.strokeRect(kx, 8, 9, 9);
+                ctx.fillStyle = sm.stroke;
+                ctx.fillText(sm.sym, kx + 12, 16);
+                kx += 31;
+            }
+        }
+
         for (let i = 0; i < n; i++) {
             const val = deckData[i];
             const barH = (val / maxVal) * chartH;
             const x = pad + i * (barW + gap) + gap / 2;
             const y = pad + chartH - barH;
-            const isLow = (i >= 1 && i <= 5);
-            const isHigh = (i === 0 || i >= 9);
-            ctx.fillStyle = isLow
-                ? 'rgba(0, 230, 118, 0.55)'
-                : (isHigh ? 'rgba(255, 71, 87, 0.55)' : 'rgba(56, 189, 248, 0.55)');
-            ctx.fillRect(x, y, barW, barH);
-            ctx.strokeStyle = isLow ? '#00e676' : (isHigh ? '#ff4757' : '#38bdf8');
-            ctx.strokeRect(x, y, barW, barH);
+
+            if (enriched && rSuits) {
+                const sv = rSuits[i] || [0, 0, 0, 0];
+                const sumS = (sv[0] || 0) + (sv[1] || 0) + (sv[2] || 0) + (sv[3] || 0);
+                let curY = pad + chartH;
+                if (val > 0 && sumS > 1e-6) {
+                    for (let s = 0; s < 4; s++) {
+                        const segVal = Math.max(0, sv[s] || 0);
+                        if (segVal <= 1e-6) continue;
+                        const segH = (segVal / sumS) * barH;
+                        const segY = curY - segH;
+                        ctx.fillStyle = SUIT_CHART_META[s].fill;
+                        ctx.fillRect(x, segY, barW, segH);
+                        ctx.strokeStyle = 'rgba(13, 17, 23, 0.55)';
+                        ctx.lineWidth = 0.8;
+                        ctx.strokeRect(x, segY, barW, segH);
+                        curY = segY;
+                    }
+                    ctx.strokeStyle = 'rgba(232, 236, 242, 0.28)';
+                    ctx.lineWidth = 1;
+                    ctx.strokeRect(x, y, barW, barH);
+                }
+            } else {
+                const isLow = (i >= 1 && i <= 5);
+                const isHigh = (i === 0 || i >= 9);
+                ctx.fillStyle = isLow
+                    ? 'rgba(0, 230, 118, 0.55)'
+                    : (isHigh ? 'rgba(255, 71, 87, 0.55)' : 'rgba(56, 189, 248, 0.55)');
+                ctx.fillRect(x, y, barW, barH);
+                ctx.strokeStyle = isLow ? '#00e676' : (isHigh ? '#ff4757' : '#38bdf8');
+                ctx.strokeRect(x, y, barW, barH);
+            }
 
             ctx.fillStyle = '#e8ecf2';
             ctx.font = '11px monospace';
@@ -200,6 +282,74 @@
             ctx.fillText(LABELS[i], x + barW / 2, h - pad + 14);
             if (val > 0) {
                 ctx.fillText(String(val), x + barW / 2, y - 4);
+            }
+        }
+    }
+
+    function renderDeckComposition() {
+        const enriched = isDeckSuitEnriched();
+        drawChart();
+        if (deckSuitBadge) {
+            deckSuitBadge.style.display = enriched ? '' : 'none';
+            if (enriched) {
+                const tracked = (lastDeckSuitsInfo && lastDeckSuitsInfo.scannedCount) || 0;
+                deckSuitBadge.textContent = tracked > 0
+                    ? `52-Card Suit View · ${tracked} tracked`
+                    : '52-Card Suit View';
+            }
+        }
+        if (deckLegend) {
+            deckLegend.style.display = enriched ? 'none' : '';
+            if (!enriched) {
+                deckLegend.innerHTML = LABELS.map((l, i) => `<span>${l}: ${deckData[i]}</span>`).join('');
+            }
+        }
+        if (deckSuitWrap && deckSuitTable) {
+            deckSuitWrap.style.display = enriched ? '' : 'none';
+            if (enriched) {
+                const rSuits = getEffectiveRankSuits();
+                const maxPerSuit = Math.max(1, deckDecksCount || 8);
+                const totalRem = deckData.reduce((a, b) => a + (b || 0), 0);
+                const dealtAny = totalRem < maxPerSuit * 52;
+
+                let html = '<thead><tr><th class="ds-suit-hdr">Suit</th>';
+                for (let i = 0; i < LABELS.length; i++) {
+                    const cls = (i >= 1 && i <= 5) ? 'ds-lo' : ((i === 0 || i >= 9) ? 'ds-hi' : 'ds-mid');
+                    html += `<th class="${cls}">${LABELS[i]}</th>`;
+                }
+                html += '<th class="ds-tot-col">Tot</th></tr></thead><tbody>';
+
+                for (let s = 0; s < 4; s++) {
+                    const sm = SUIT_CHART_META[s];
+                    let rowSum = 0;
+                    let rowAllExact = true;
+                    html += `<tr><td class="ds-suit-hdr ${sm.cls}" title="${sm.name}">${sm.sym}</td>`;
+                    for (let r = 0; r < LABELS.length; r++) {
+                        const val = (rSuits[r] && isFinite(rSuits[r][s])) ? rSuits[r][s] : 0;
+                        const isEx = !Array.isArray(deckRankExact) || deckRankExact[r] !== false;
+                        if (!isEx) rowAllExact = false;
+                        rowSum += val;
+                        const rankAvg = (deckData[r] || 0) * 0.25;
+                        const dealt = Math.max(0, maxPerSuit - val);
+                        let cls = 'ds-cell';
+                        if (val <= 0.05) cls += ' cell-zero';
+                        else if (val <= maxPerSuit * 0.45 && dealtAny) cls += ' cell-low';
+                        else if (dealtAny && (val - rankAvg >= 1.15 || (val >= maxPerSuit - 0.05 && rankAvg <= maxPerSuit - 1.25))) cls += ' cell-rich';
+                        if (!isEx && Math.abs(val - Math.round(val)) >= 0.05) cls += ' cell-est';
+                        const txt = fmtSuitCount(val, isEx);
+                        const dealtTxt = fmtSuitCount(dealt, isEx);
+                        const tip = `${LABELS[r]}${sm.sym}: ${txt} / ${maxPerSuit} remaining (${dealtTxt} dealt${isEx ? '' : ', est.'})`;
+                        html += `<td class="${cls}" title="${escHtml(tip)}">${txt}</td>`;
+                    }
+                    html += `<td class="ds-tot-col" title="${sm.name} remaining across all 13 ranks">${fmtSuitCount(rowSum, rowAllExact)}</td></tr>`;
+                }
+
+                html += '<tr class="ds-tot-row"><td class="ds-suit-hdr">TOT</td>';
+                for (let r = 0; r < LABELS.length; r++) {
+                    html += `<td title="All ${LABELS[r]} remaining: ${deckData[r]} / ${maxPerSuit * 4}">${deckData[r]}</td>`;
+                }
+                html += `<td class="ds-tot-col" title="Total cards remaining in shoe">${totalRem}</td></tr></tbody>`;
+                deckSuitTable.innerHTML = html;
             }
         }
     }
@@ -1058,11 +1208,16 @@
         if (bestMap[t.best]) bestMap[t.best].classList.add('best-row');
         basicRef.textContent = `Exact Fresh-Shoe Basic Strategy: ${t.basicStrategy || '—'}`;
 
-        // Deck chart
+        // Deck chart & 52-card suit composition matrix
         if (Array.isArray(t.deck)) {
             deckData = LABELS.map((_, i) => t.deck[i] || 0);
-            drawChart();
-            deckLegend.innerHTML = LABELS.map((l, i) => `<span>${l}: ${deckData[i]}</span>`).join('');
+            deckDecksCount = t.decks || deckDecksCount || 8;
+            lastDeckSuitsInfo = t.suits || null;
+            deckRankSuits = (t.suits && Array.isArray(t.suits.rankRemaining) && t.suits.rankRemaining.length === LABELS.length)
+                ? t.suits.rankRemaining : null;
+            deckRankExact = (t.suits && Array.isArray(t.suits.rankExact) && t.suits.rankExact.length === LABELS.length)
+                ? t.suits.rankExact : null;
+            renderDeckComposition();
         }
 
         // Betting / Non-Kelly Ramp & Anti-Kick section
@@ -1414,7 +1569,6 @@
 
     let awaitingSeqManualCard = null;
     let lastSeenActionSeq = 0;
-    let scannerBarOpen = localStorage.getItem('bj_scanner_open') === 'true';
 
     function sendManualCard(rankVal) {
         const targetMode = (workflow === 'stream') ? 'STREAM' : activeMode;
@@ -1493,6 +1647,7 @@
         const hdrBtn = $('btnToggleScanner');
         const bar = $('scannerBar');
         if (bar) bar.style.display = scannerBarOpen ? 'flex' : 'none';
+        renderDeckComposition();
         const modeTag = st.syncMode === 'confirm' ? 'Confirm' : (st.syncMode === 'paired' ? 'Paired' : 'Auto');
         if (hdrBtn) {
             if (st.running) {

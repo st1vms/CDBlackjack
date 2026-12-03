@@ -3802,6 +3802,40 @@ SuitTelemetry CdEngine::suitTelemetry() const {
     } else {
         st.pFlush3 = 0.0;
     }
+
+    // Per-rank 4-suit remaining composition (13 ranks x [S, C, H, D]):
+    // exact integer D - exactDealt[s] when all removals of rank r have exact 4-suit info,
+    // or exact hypergeometric expectation summing to deck_.remaining[r] otherwise.
+    for (int r = R_ACE; r < R_COUNT; ++r) {
+        const auto& rs = rankSuits_[r];
+        const int remR = std::max(0, deck_.remaining[r]);
+        st.rankDealtExact[r] = rs.exactDealt;
+        st.rankExact[r] = (rs.blackDealt == 0 && rs.redDealt == 0 && rs.unknownDealt == 0);
+
+        std::array<int, 4> u{};
+        for (int s = 0; s < 4; ++s) u[s] = std::max(0, D - rs.exactDealt[s]);
+        const int uB = u[0] + u[1];
+        const int uR = u[2] + u[3];
+        const int poolB = std::clamp(uB - rs.blackDealt, 0, uB);
+        const int poolR = std::clamp(uR - rs.redDealt, 0, uR);
+        const int M = poolB + poolR;
+
+        if (remR == 0) {
+            st.rankRemaining[r] = {0.0, 0.0, 0.0, 0.0};
+        } else if (st.rankExact[r]) {
+            for (int s = 0; s < 4; ++s) st.rankRemaining[r][s] = static_cast<double>(u[s]);
+        } else if (M > 0) {
+            const double fB = static_cast<double>(poolB) / M;
+            const double fR = static_cast<double>(poolR) / M;
+            st.rankRemaining[r][0] = (uB > 0) ? remR * fB * (static_cast<double>(u[0]) / uB) : 0.0;
+            st.rankRemaining[r][1] = (uB > 0) ? remR * fB * (static_cast<double>(u[1]) / uB) : 0.0;
+            st.rankRemaining[r][2] = (uR > 0) ? remR * fR * (static_cast<double>(u[2]) / uR) : 0.0;
+            st.rankRemaining[r][3] = (uR > 0) ? remR * fR * (static_cast<double>(u[3]) / uR) : 0.0;
+        } else {
+            const double q = remR * 0.25;
+            st.rankRemaining[r] = {q, q, q, q};
+        }
+    }
     return st;
 }
 

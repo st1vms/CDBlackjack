@@ -153,6 +153,9 @@ struct SuitTelemetry {
     std::string dominantSuit;             // "S", "C", "H", or "D"
     double dominantDeltaPct = 0.0;        // max suit share minus 0.25 (e.g. +0.062 = +6.2%)
     double pFlush3 = 0.0625;              // live 3-distinct-rank flush probability (fresh = 6.25%)
+    std::array<std::array<double, 4>, R_COUNT> rankRemaining{};  // remaining [rank][S,C,H,D]
+    std::array<std::array<int, 4>, R_COUNT> rankDealtExact{};    // exact dealt [rank][S,C,H,D]
+    std::array<bool, R_COUNT> rankExact{};                       // true iff exact 4-suit tracking for rank
 };
 
 // ---------------------------------------------------------------------------

@@ -2095,6 +2095,121 @@ function testSplitHandShearAndDimmedPeer(ctx) {
     }
 }
 
+async function testBackgroundLiveFrameBridge() {
+    // 18. Background-tab / Minimized-window / Occluded-window Live Frame Bridge Resilience
+    const origDoc = global.document;
+    const origProc = global.MediaStreamTrackProcessor;
+    const origPerf = global.performance;
+    let fakeNow = 1000;
+    try {
+        global.performance = { now: () => fakeNow };
+        const makeMockCanvas = () => {
+            const cv = { width: 0, height: 0, _luma: 0 };
+            cv.getContext = () => ({
+                clearRect: () => { cv._luma = 0; },
+                drawImage: (src) => {
+                    cv._luma = (src && typeof src._luma === 'number') ? src._luma : 120;
+                },
+                createImageData: (w, h) => ({ data: new Uint8ClampedArray(w * h * 4) }),
+                putImageData: (img) => { cv._luma = img && img.data && img.data.length ? img.data[0] : 0; },
+                getImageData: (x, y, w, h) => {
+                    const data = new Uint8ClampedArray(w * h * 4);
+                    for (let i = 0; i < data.length; i += 4) {
+                        data[i] = cv._luma; data[i + 1] = cv._luma; data[i + 2] = cv._luma; data[i + 3] = 255;
+                    }
+                    return { data };
+                }
+            });
+            return cv;
+        };
+        global.document = {
+            hidden: true, // Simulate switched tab / minimized Chrome window!
+            createElement: (tag) => (tag === 'canvas' ? makeMockCanvas() : {})
+        };
+
+        let nextResolve = null;
+        let closedFrames = 0;
+        let pushedFrames = 0;
+        const pushVideoFrame = (luma, advanceMs) => {
+            fakeNow += advanceMs;
+            pushedFrames++;
+            const vf = {
+                displayWidth: 1280,
+                displayHeight: 720,
+                codedWidth: 1280,
+                codedHeight: 720,
+                _luma: luma,
+                close: () => { closedFrames++; }
+            };
+            const r = nextResolve;
+            nextResolve = null;
+            if (r) r({ value: vf, done: false });
+        };
+
+        global.MediaStreamTrackProcessor = function MockProcessor() {
+            this.readable = {
+                getReader: () => ({
+                    read: () => new Promise((res) => { nextResolve = res; }),
+                    cancel: () => {
+                        if (nextResolve) { const r = nextResolve; nextResolve = null; r({ done: true }); }
+                    }
+                })
+            };
+        };
+
+        const bridge = M.createLiveFrameBridge();
+        assert(bridge, 'createLiveFrameBridge created');
+        const frameEvents = [];
+        bridge.setOnFrame((ts) => frameEvents.push(ts));
+
+        // Simulate Chrome auto-pausing hidden <video> element in a minimized/background tab!
+        const pausedHiddenVideo = { paused: true, readyState: 1, videoWidth: 0, videoHeight: 0 };
+        const fakeStream = { getVideoTracks: () => [{ readyState: 'live', muted: false }] };
+        bridge.attach(fakeStream, pausedHiddenVideo);
+
+        // Wait one microtask so trackReader.read() is awaiting
+        await Promise.resolve();
+        // Frame 1 arrives -> must immediately switch to track-draw & fire onFrame even while document.hidden && video.paused!
+        pushVideoFrame(185, 35);
+        await new Promise(r => setImmediate(r));
+        // Frame 2 arrives 10ms later (high-Hz 100fps burst) -> must be rate-limited & closed cleanly (0 leaks!)
+        pushVideoFrame(190, 10);
+        await new Promise(r => setImmediate(r));
+        // Frame 3 arrives 35ms later -> must rasterize & fire onFrame!
+        pushVideoFrame(200, 35);
+        await new Promise(r => setImmediate(r));
+
+        assert.strictEqual(closedFrames, pushedFrames, `Every VideoFrame must be closed immediately (0 leaks), closed=${closedFrames} vs pushed=${pushedFrames}`);
+        assert.strictEqual(frameEvents.length, 2, `Expected 2 rate-limited onFrame callbacks (skipping 10ms intermediate frame), got ${frameEvents.length}`);
+
+        const dr = bridge.getDrawable();
+        assert(dr && dr.mode === 'track-draw' && dr.w === 1280 && dr.h === 720, `Drawable must use live track-draw canvas while <video> is paused/hidden, got ${JSON.stringify(dr)}`);
+
+        const healthLive = bridge.checkHealth(fakeNow);
+        assert.strictEqual(healthLive.isBlack, false, 'Live TrackProcessor stream must NOT report black while hidden <video> is paused');
+        assert.strictEqual(healthLive.playBlocked, false, 'Live TrackProcessor stream must NOT report playBlocked while hidden <video> is paused');
+        assert.strictEqual(healthLive.trackStalled, false, 'Active stream must NOT report trackStalled');
+
+        const diagLive = bridge.getDiagnostics();
+        assert.strictEqual(diagLive.bgSafe, true, 'Diagnostics must confirm bgSafe=true');
+        assert.strictEqual(diagLive.paused, false, 'Diagnostics must report paused=false while track is pumping');
+
+        // Simulate captured OS window minimized for 3.2s -> trackStalled reports true, then recovers automatically on next frame!
+        fakeNow += 3200;
+        assert.strictEqual(bridge.checkHealth(fakeNow).trackStalled, true, 'Stalled track (>2.8s without frames) must report trackStalled=true');
+        pushVideoFrame(195, 35);
+        await new Promise(r => setImmediate(r));
+        assert.strictEqual(bridge.checkHealth(fakeNow).trackStalled, false, 'Track must auto-recover trackStalled=false on resumed frame');
+
+        bridge.stop();
+        console.log('  [PASS] Background-tab / minimized-window LiveFrameBridge verified (proactive TrackProcessor, hidden+paused <video> immunity, 0 frame leaks, stall recovery)');
+    } finally {
+        global.document = origDoc;
+        global.MediaStreamTrackProcessor = origProc;
+        global.performance = origPerf;
+    }
+}
+
 async function main() {
     console.log('=== Running Scanner Vision, ML, Anti-Duplicate & Persistence Suite ===');
     testExportsAndFeatureExtraction();
@@ -2102,6 +2217,7 @@ async function main() {
     testAntiDuplicateTrackersAndLatency(ctx);
     testBettingPhaseHoleSuppression(ctx);
     testSplitHandShearAndDimmedPeer(ctx);
+    await testBackgroundLiveFrameBridge();
 
     const srvArgIdx = process.argv.indexOf('--server-url');
     if (srvArgIdx >= 0 && process.argv[srvArgIdx + 1]) {

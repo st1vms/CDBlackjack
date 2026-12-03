@@ -913,8 +913,10 @@
             ? `${dims} · PAUSED (${diag.lastPlayError || 'click ▶ Play'})`
             : (streamIsBlack
                 ? `${dims} · BLACK (${diag.mode}, max=${diag.lastMaxLuma})`
-                : `${dims} · LIVE (${diag.mode})`);
-        const cls = (needGesture || streamIsBlack) ? 'sb-suit-mode' : 'sb-suit-mode live';
+                : (diag.trackStalled
+                    ? `${dims} · STALLED (captured window minimized? Use Tab capture)`
+                    : `${dims} · LIVE (${diag.mode}${diag.bgSafe ? ' · BG' : ''})`));
+        const cls = (needGesture || streamIsBlack || diag.trackStalled) ? 'sb-suit-mode' : 'sb-suit-mode live';
 
         ['scanStreamDiag', 'calibStreamDiag'].forEach(id => {
             const el = document.getElementById(id);
@@ -922,7 +924,7 @@
         });
         ['scanLiveMonitorBar', 'calibMonitorRow'].forEach(id => {
             const el = document.getElementById(id);
-            if (el) el.classList.toggle('needs-gesture', needGesture || streamIsBlack);
+            if (el) el.classList.toggle('needs-gesture', needGesture || streamIsBlack || !!diag.trackStalled);
         });
     }
 
@@ -959,17 +961,127 @@
         }
     }
 
+    // Background-tab / minimized-window / unfocused-window resilience:
+    //   1. MediaStreamTrackProcessor event-driven frame push (`frameBridge.setOnFrame`)
+    //   2. Dedicated unthrottled Web Worker heartbeat (`scanner_heartbeat_worker.js`)
+    //   3. Web Locks API freeze-exemption lock + optional Screen Wake Lock
+    let heartbeatWorker = null;
+    let releaseBgLockFn = null;
+    let bgLockActive = false;
+    let screenWakeLock = null;
+    let visibilityBound = false;
+
+    function acquireBackgroundLock() {
+        if (bgLockActive) return;
+        if (typeof navigator !== 'undefined' && navigator.locks && typeof navigator.locks.request === 'function') {
+            bgLockActive = true;
+            try {
+                navigator.locks.request('cdblackjack-live-scanner', () => new Promise((resolve) => {
+                    releaseBgLockFn = resolve;
+                })).catch(() => {});
+            } catch (_) {
+                bgLockActive = false;
+            }
+        }
+        acquireScreenWakeLock();
+    }
+
+    function releaseBackgroundLock() {
+        bgLockActive = false;
+        if (releaseBgLockFn) {
+            try { releaseBgLockFn(); } catch (_) {}
+            releaseBgLockFn = null;
+        }
+        releaseScreenWakeLock();
+    }
+
+    async function acquireScreenWakeLock() {
+        if (screenWakeLock) return;
+        if (typeof document !== 'undefined' && document.hidden) return;
+        if (typeof navigator !== 'undefined' && navigator.wakeLock && typeof navigator.wakeLock.request === 'function') {
+            try {
+                const sentinel = await navigator.wakeLock.request('screen');
+                screenWakeLock = sentinel;
+                sentinel.addEventListener('release', () => {
+                    if (screenWakeLock === sentinel) screenWakeLock = null;
+                });
+            } catch (_) {}
+        }
+    }
+
+    function releaseScreenWakeLock() {
+        if (!screenWakeLock) return;
+        const s = screenWakeLock;
+        screenWakeLock = null;
+        try { s.release(); } catch (_) {}
+    }
+
+    function startHeartbeatWorker() {
+        stopHeartbeatWorker();
+        if (typeof Worker !== 'function') return;
+        try {
+            heartbeatWorker = new Worker('scanner_heartbeat_worker.js?v=70');
+            heartbeatWorker.onmessage = () => {
+                const nowMs = performance.now();
+                if (sourceType === 'display' && frameBridge) {
+                    frameBridge.pumpFromHeartbeat(nowMs);
+                }
+                onPumpTick(nowMs);
+            };
+            heartbeatWorker.onerror = () => {
+                stopHeartbeatWorker();
+            };
+            heartbeatWorker.postMessage({ cmd: 'start', intervalMs: 33 });
+        } catch (_) {
+            heartbeatWorker = null;
+        }
+    }
+
+    function stopHeartbeatWorker() {
+        if (!heartbeatWorker) return;
+        try { heartbeatWorker.postMessage({ cmd: 'stop' }); } catch (_) {}
+        try { heartbeatWorker.terminate(); } catch (_) {}
+        heartbeatWorker = null;
+    }
+
+    function bindVisibilityRecovery() {
+        if (visibilityBound || typeof document === 'undefined') return;
+        visibilityBound = true;
+        const recoverOnForeground = () => {
+            if (!hasSource()) return;
+            if (!document.hidden) {
+                if (videoEl && videoEl.paused && !paused && frameBridge) {
+                    frameBridge.tryPlay(videoEl);
+                }
+                if (rvfcHandle === null && rafHandle === null) {
+                    scheduleNextVideoCallback();
+                }
+                acquireScreenWakeLock();
+                onPumpTick(performance.now());
+            } else if (sourceType === 'display' && frameBridge) {
+                // Immediately ensure TrackProcessor / ImageCapture pump is engaged upon switching tabs or minimizing
+                frameBridge.pumpFromHeartbeat(performance.now());
+            }
+        };
+        document.addEventListener('visibilitychange', recoverOnForeground);
+        if (typeof window !== 'undefined') {
+            window.addEventListener('focus', recoverOnForeground);
+        }
+    }
+
     function onPumpTick(nowMs) {
         if (!hasSource() || !videoEl) return;
         if (sourceType === 'display' && (nowMs - lastBlackCheckMs) >= 400) {
             checkStreamBlackPixels(nowMs);
         }
         const dr = getActiveDrawable();
+        // Live scanning MUST continue at full speed even when tab is hidden, minimized, or unfocused!
         if (!paused && !calibOpen && dr && (videoEl.readyState >= 2 || dr.mode !== 'video') && (nowMs - lastProcessFrameMs) >= 16) {
             lastProcessFrameMs = nowMs;
             processFrame(nowMs);
         }
-        if (calibOpen && (nowMs - lastCalibRenderMs) >= 85) {
+        // Only render calibration preview canvas when tab is visible
+        if (calibOpen && (typeof document === 'undefined' || !document.hidden) && (nowMs - lastCalibRenderMs) >= 85) {
             lastCalibRenderMs = nowMs;
             updateFileTransportUi();
             renderCalibrationPreview();
@@ -980,11 +1092,13 @@
         if (!hasSource() || !videoEl) return;
         if (typeof videoEl.requestVideoFrameCallback === 'function') {
             rvfcHandle = videoEl.requestVideoFrameCallback(() => {
+                rvfcHandle = null;
                 onPumpTick(performance.now());
                 scheduleNextVideoCallback();
             });
         } else {
             rafHandle = requestAnimationFrame((now) => {
+                rafHandle = null;
                 onPumpTick(now);
                 scheduleNextVideoCallback();
             });
@@ -993,16 +1107,27 @@
 
     function startFrameLoop() {
         cancelFrameLoop();
+        bindVisibilityRecovery();
+        acquireBackgroundLock();
         lastProcessFrameMs = 0;
         lastCalibRenderMs = 0;
+        if (frameBridge) {
+            // Event-driven directly from incoming MediaStreamTrackProcessor frames (never throttled!)
+            frameBridge.setOnFrame((nowMs) => onPumpTick(nowMs));
+        }
         scheduleNextVideoCallback();
-        // Steady heartbeat so paused/autoplay-blocked streams & TrackProcessor fallback never stall
+        // Unthrottled Web Worker heartbeat (~30 FPS in hidden/minimized/occluded tabs!)
+        startHeartbeatWorker();
+        // Fallback safety heartbeat if Workers are disabled
         pumpInterval = setInterval(() => {
             onPumpTick(performance.now());
-        }, 55);
+        }, 100);
     }
 
     function cancelFrameLoop() {
+        if (frameBridge) frameBridge.setOnFrame(null);
+        stopHeartbeatWorker();
+        releaseBackgroundLock();
         if (rvfcHandle !== null && videoEl && typeof videoEl.cancelVideoFrameCallback === 'function') {
             try { videoEl.cancelVideoFrameCallback(rvfcHandle); } catch (_) {}
         }

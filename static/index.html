@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Blackjack CD Advantage Engine</title>
-    <link rel="stylesheet" href="style.css?v=31">
+    <link rel="stylesheet" href="style.css?v=32">
 </head>
 <body class="wf-stream preset-infinite">
     <div class="app">
@@ -302,11 +302,17 @@
 
             <!-- Deck Chart (placed in bottomGrid during Stream mode, mainGrid during Hand mode) -->
             <section class="panel" id="panelDeck">
-                <h2>Remaining Deck Composition</h2>
+                <div class="panel-hdr-row">
+                    <h2>Remaining Deck Composition</h2>
+                    <span class="sb-suit-mode live" id="deckSuitBadge" style="display:none;" title="Complete 52-card remaining composition broken down by suit (♠ ♣ ♥ ♦)">52-Card Suit View</span>
+                </div>
                 <div class="chart-wrapper">
                     <canvas id="deckChart"></canvas>
                 </div>
                 <div class="deck-legend" id="deckLegend"></div>
+                <div class="deck-suit-wrap" id="deckSuitWrap" style="display:none;">
+                    <table class="deck-suit-table" id="deckSuitTable" aria-label="Remaining deck composition by rank and suit"></table>
+                </div>
             </section>
 
             <!-- Right: Side Bets & Betting / Micro-BR Ramp -->
@@ -769,8 +775,8 @@
         </div>
     </div>
 
-    <script src="scanner_model.js?v=69"></script>
-    <script src="scanner.js?v=69"></script>
-    <script src="app.js?v=69"></script>
+    <script src="scanner_model.js?v=70"></script>
+    <script src="scanner.js?v=70"></script>
+    <script src="app.js?v=71"></script>
 </body>
 </html>

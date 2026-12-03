@@ -1809,6 +1809,43 @@ int main() {
         auto stEx = exEng.suitTelemetry();
         checkNear(stEx.remaining[0], 0.0, 1e-9, "Exhausted Spades stays at 0");
         checkNear(stEx.remaining[1], 104.0, 1e-9, "Over-clicking exhausted Spades never steals from Clubs");
+
+        // Per-rank 4-suit composition telemetry (13 ranks x [S, C, H, D])
+        CdEngine compEng(Rules::infinitePreset()); // 8D -> 8 of each card
+        auto stFresh = compEng.suitTelemetry();
+        for (int r = R_ACE; r < R_COUNT; ++r) {
+            check(stFresh.rankExact[r], "Fresh shoe rankExact is true");
+            for (int s = 0; s < 4; ++s) {
+                checkNear(stFresh.rankRemaining[r][s], 8.0, 1e-9, "Fresh 8D shoe has 8 of every rank+suit");
+            }
+        }
+        check(compEng.recordCard(R_7, SuitObs::Hearts), "Deal 7H");
+        check(compEng.recordCard(R_7, SuitObs::Hearts), "Deal second 7H");
+        check(compEng.recordCard(R_ACE, SuitObs::Spades), "Deal AS");
+        check(compEng.recordCard(R_K, SuitObs::Black), "Deal color-only Black K");
+        check(compEng.recordCard(R_Q, SuitObs::Unknown), "Deal unsuited Q");
+        auto stComp = compEng.suitTelemetry();
+        check(stComp.rankExact[R_7], "7s remain exact with 4-suit removals");
+        checkNear(stComp.rankRemaining[R_7][2], 6.0, 1e-9, "7H remaining drops to 6");
+        checkNear(stComp.rankRemaining[R_7][0], 8.0, 1e-9, "7S stays 8");
+        checkNear(stComp.rankRemaining[R_ACE][0], 7.0, 1e-9, "AS remaining drops to 7");
+        check(!stComp.rankExact[R_K], "Color-only Black K marks rankExact false");
+        checkNear(stComp.rankRemaining[R_K][0], 7.5, 1e-9, "Color-only Black K splits evenly on KS");
+        checkNear(stComp.rankRemaining[R_K][1], 7.5, 1e-9, "Color-only Black K splits evenly on KC");
+        checkNear(stComp.rankRemaining[R_K][2], 8.0, 1e-9, "Color-only Black K leaves KH at 8");
+        checkNear(stComp.rankRemaining[R_K][3], 8.0, 1e-9, "Color-only Black K leaves KD at 8");
+        check(!stComp.rankExact[R_Q], "Unsuited Q marks rankExact false");
+        checkNear(stComp.rankRemaining[R_Q][0], 7.75, 1e-9, "Unsuited Q expects 7.75 per suit");
+        for (int r = R_ACE; r < R_COUNT; ++r) {
+            double rowSum = stComp.rankRemaining[r][0] + stComp.rankRemaining[r][1] +
+                            stComp.rankRemaining[r][2] + stComp.rankRemaining[r][3];
+            checkNear(rowSum, static_cast<double>(compEng.deck().remaining[r]), 1e-9,
+                      "Per-rank suit remaining always sums to exact deck.remaining[r]");
+        }
+        check(compEng.undoCard(), "Undo unsuited Q");
+        auto stUndo = compEng.suitTelemetry();
+        check(stUndo.rankExact[R_Q], "Undoing unsuited Q restores rankExact=true");
+        checkNear(stUndo.rankRemaining[R_Q][0], 8.0, 1e-9, "Undoing Q restores 8.0 per suit");
     }
 
     std::cout << "All " << g_passed << " verification checks passed!\n";

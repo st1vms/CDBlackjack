@@ -651,6 +651,21 @@ std::string buildTelemetryJson(const SessionState& st) {
     out += ",\"dominantSuit\":\"" + jsonEscape(t.suits.dominantSuit) + "\"";
     out += ",\"dominantDeltaPct\":" + jsonNum(t.suits.dominantDeltaPct * 100.0, 2);
     out += ",\"pFlush3\":" + jsonNum(t.suits.pFlush3, 5);
+    out += ",\"rankRemaining\":[";
+    for (int r = 0; r < bj::R_COUNT; ++r) {
+        if (r > 0) out += ",";
+        out += "[" + jsonNum(t.suits.rankRemaining[r][0], 2) + ","
+                   + jsonNum(t.suits.rankRemaining[r][1], 2) + ","
+                   + jsonNum(t.suits.rankRemaining[r][2], 2) + ","
+                   + jsonNum(t.suits.rankRemaining[r][3], 2) + "]";
+    }
+    out += "]";
+    out += ",\"rankExact\":[";
+    for (int r = 0; r < bj::R_COUNT; ++r) {
+        if (r > 0) out += ",";
+        out += (t.suits.rankExact[r] ? "true" : "false");
+    }
+    out += "]";
     out += "}";
     out += ",\"lastActionSeq\":" + std::to_string(st.lastActionSeq);
     out += ",\"recentCards\":" + recent;

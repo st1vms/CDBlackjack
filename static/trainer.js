@@ -525,8 +525,21 @@
         startPreviewLoop();
     }
 
+    let trHeartbeatWorker = null;
+    let burstStepFn = null;
+    let lastBurstTickMs = 0;
+
+    function stopTrHeartbeat() {
+        if (trHeartbeatWorker) {
+            try { trHeartbeatWorker.postMessage({ cmd: 'stop' }); } catch (_) {}
+            try { trHeartbeatWorker.terminate(); } catch (_) {}
+            trHeartbeatWorker = null;
+        }
+    }
+
     function stopSource() {
         if (renderTimer) { clearInterval(renderTimer); renderTimer = null; }
+        stopTrHeartbeat();
         if (frameBridge) frameBridge.stop();
         if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; }
         if (mediaUrl) { try { URL.revokeObjectURL(mediaUrl); } catch (_) {} mediaUrl = null; }
@@ -547,15 +560,39 @@
 
     function startPreviewLoop() {
         if (renderTimer) clearInterval(renderTimer);
-        renderTimer = setInterval(() => {
+        stopTrHeartbeat();
+        const tick = () => {
+            const nowMs = performance.now();
+            if (sourceKind === 'display' && frameBridge) {
+                frameBridge.pumpFromHeartbeat(nowMs);
+            }
+            if (burstRecording && burstStepFn && (nowMs - lastBurstTickMs) >= 92) {
+                lastBurstTickMs = nowMs;
+                burstStepFn();
+            }
             if (sourceKind === 'display' && videoEl) {
                 checkBlackStream();
             }
-            if (activeTab === 'capture') {
-                renderCaptureCanvas();
-            } else if (activeTab === 'label' && !isFrozen && burstFrames.length === 0) {
-                renderLiveFeedInLabelCanvas();
+            if (!document.hidden) {
+                if (activeTab === 'capture') {
+                    renderCaptureCanvas();
+                } else if (activeTab === 'label' && !isFrozen && burstFrames.length === 0) {
+                    renderLiveFeedInLabelCanvas();
+                }
             }
+        };
+        if (typeof Worker === 'function') {
+            try {
+                trHeartbeatWorker = new Worker('scanner_heartbeat_worker.js?v=70');
+                trHeartbeatWorker.onmessage = tick;
+                trHeartbeatWorker.onerror = () => stopTrHeartbeat();
+                trHeartbeatWorker.postMessage({ cmd: 'start', intervalMs: 80 });
+            } catch (_) {
+                trHeartbeatWorker = null;
+            }
+        }
+        renderTimer = setInterval(() => {
+            if (!trHeartbeatWorker) tick();
         }, 80);
     }
 
@@ -1593,7 +1630,8 @@
         const capCv = document.createElement('canvas');
         const capCtx = capCv.getContext('2d');
 
-        burstTimer = setInterval(() => {
+        lastBurstTickMs = 0;
+        burstStepFn = () => {
             const dNow = getSourceDimensions();
             if (!dNow) return;
             const elapsed = performance.now() - tStart;
@@ -1615,11 +1653,15 @@
                 dataUrl: capCv.toDataURL('image/jpeg', 0.85)
             });
             btn.textContent = `Stop Burst (${(elapsed / 1000).toFixed(1)}s · ${burstFrames.length}f)`;
-        }, 95);
+        };
+        if (!trHeartbeatWorker) {
+            burstTimer = setInterval(burstStepFn, 95);
+        }
     }
 
     function finishBurstRecording() {
         if (burstTimer) { clearInterval(burstTimer); burstTimer = null; }
+        burstStepFn = null;
         burstRecording = false;
         $('btnRecordBurst').textContent = 'Record 8s Burst Clip';
         if (burstFrames.length > 0) {
@@ -2097,7 +2139,7 @@
         }
 
         if (trainWorker) { trainWorker.terminate(); trainWorker = null; }
-        trainWorker = new Worker('scanner_trainer_worker.js?v=69');
+        trainWorker = new Worker('scanner_trainer_worker.js?v=70');
         $('btnRunTraining').disabled = true;
         $('btnPublishModel').disabled = true;
         $('trainProgFill').style.width = '3%';

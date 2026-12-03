@@ -414,6 +414,104 @@ tr.best-row td {
     border-radius: 4px;
 }
 
+/* Complete 52-card Suit Composition Matrix (shown when Scanner is enabled) */
+.deck-suit-wrap {
+    margin-top: 10px;
+    overflow-x: auto;
+    border: 1px solid var(--panel-border);
+    border-radius: 6px;
+    background: var(--panel-alt);
+}
+.deck-suit-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-family: var(--mono);
+    font-size: 0.72rem;
+    text-align: center;
+    table-layout: fixed;
+    min-width: 440px;
+}
+.deck-suit-table th,
+.deck-suit-table td {
+    padding: 4px 2px;
+    border-bottom: 1px solid rgba(44, 51, 64, 0.75);
+    border-right: 1px solid rgba(44, 51, 64, 0.45);
+    white-space: nowrap;
+}
+.deck-suit-table th:last-child,
+.deck-suit-table td:last-child {
+    border-right: none;
+}
+.deck-suit-table tr:last-child td {
+    border-bottom: none;
+}
+.deck-suit-table thead th {
+    background: rgba(15, 19, 27, 0.65);
+    color: var(--muted);
+    font-weight: 700;
+    font-size: 0.70rem;
+    padding: 5px 2px;
+}
+.deck-suit-table thead th.ds-hi {
+    color: #ff6b7a;
+}
+.deck-suit-table thead th.ds-lo {
+    color: #34d399;
+}
+.deck-suit-table thead th.ds-mid {
+    color: #38bdf8;
+}
+.deck-suit-table .ds-suit-hdr {
+    width: 34px;
+    font-weight: 800;
+    font-size: 0.85rem;
+    background: rgba(15, 19, 27, 0.55);
+}
+.deck-suit-table .ds-suit-hdr.ds-s { color: #94a3b8; }
+.deck-suit-table .ds-suit-hdr.ds-c { color: #2dd4bf; }
+.deck-suit-table .ds-suit-hdr.ds-h { color: #f87171; }
+.deck-suit-table .ds-suit-hdr.ds-d { color: #fbbf24; }
+.deck-suit-table .ds-tot-col {
+    width: 38px;
+    font-weight: 700;
+    color: #e8ecf2;
+    background: rgba(15, 19, 27, 0.45);
+}
+.deck-suit-table td.ds-cell {
+    color: #dce3ee;
+    font-weight: 600;
+    transition: background 0.12s ease;
+}
+.deck-suit-table td.ds-cell.cell-zero {
+    color: rgba(152, 162, 179, 0.42);
+    background: rgba(255, 71, 87, 0.08);
+    text-decoration: line-through;
+}
+.deck-suit-table td.ds-cell.cell-low {
+    color: #fca5a5;
+    background: rgba(239, 68, 68, 0.14);
+}
+.deck-suit-table td.ds-cell.cell-rich {
+    color: #6ee7b7;
+    background: rgba(16, 185, 129, 0.14);
+}
+.deck-suit-table td.ds-cell.cell-est {
+    font-style: italic;
+    opacity: 0.86;
+}
+.deck-suit-table tr.ds-tot-row td {
+    background: rgba(15, 19, 27, 0.72);
+    font-weight: 700;
+    color: #e8ecf2;
+    border-top: 1px solid var(--panel-border);
+    padding: 5px 2px;
+}
+.deck-suit-table tr.ds-tot-row td.ds-suit-hdr {
+    font-size: 0.68rem;
+    color: var(--muted);
+    letter-spacing: 0.02em;
+}
+
 /* Side Bets */
 .sidebet-banner {
     padding: 8px 10px;

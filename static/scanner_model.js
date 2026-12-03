@@ -6393,6 +6393,14 @@
         let lastPlayError = '';
         let copyBuf = null;
         let copyImgData = null;
+        let onFrameCb = null;
+        let lastTrackFrameMs = 0;
+        let lastTrackDrawMs = 0;
+        let lastNonBlackProbeMs = 0;
+        let trackFrameCount = 0;
+        let imageCaptureObj = null;
+        let imageCaptureBusy = false;
+        const nowFn = () => (typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now());
 
         function probeDrawableNonBlack(drawable) {
             try {
@@ -6498,7 +6506,7 @@
             return false;
         }
 
-        async function startTrackProcessorFallback() {
+        async function startTrackProcessorFallback(preferTrackOnly) {
             if (pumpRunning || !activeStream) return;
             const [track] = activeStream.getVideoTracks();
             if (!track || track.readyState !== 'live') return;
@@ -6507,6 +6515,8 @@
                 pumpRunning = true;
                 fallbackActive = true;
                 let useCopyTo = false;
+                let initialBlackCount = 0;
+                const minFrameIntervalMs = 28; // ~35 FPS cap (matches 30 FPS Dealer path, drops excess 60/144Hz frames cleanly)
                 try {
                     const proc = new MediaStreamTrackProcessor({ track });
                     trackReader = proc.readable.getReader();
@@ -6514,6 +6524,12 @@
                         const { value: vf, done } = await trackReader.read();
                         if (done || !vf) break;
                         try {
+                            const now = nowFn();
+                            lastTrackFrameMs = now;
+                            // Close intermediate high-refresh frames immediately (0ms) once verified live
+                            if (fallbackHasNonBlack && (now - lastTrackDrawMs) < minFrameIntervalMs) {
+                                continue;
+                            }
                             const fw = vf.displayWidth || vf.codedWidth;
                             const fh = vf.displayHeight || vf.codedHeight;
                             if (fw > 0 && fh > 0) {
@@ -6522,13 +6538,25 @@
                                     fallbackCanvas.height = fh;
                                     copyImgData = fallbackCtx.createImageData(fw, fh);
                                 }
+                                let frameReady = false;
                                 if (!useCopyTo) {
                                     fallbackCtx.drawImage(vf, 0, 0, fw, fh);
-                                    if (probeDrawableNonBlack(fallbackCanvas)) {
-                                        fallbackHasNonBlack = true;
-                                        fallbackMode = 'track-draw';
+                                    const needProbe = !fallbackHasNonBlack || (now - lastNonBlackProbeMs) >= 1500;
+                                    if (!needProbe) {
+                                        frameReady = true;
                                     } else {
-                                        useCopyTo = true;
+                                        lastNonBlackProbeMs = now;
+                                        if (probeDrawableNonBlack(fallbackCanvas)) {
+                                            fallbackHasNonBlack = true;
+                                            fallbackMode = 'track-draw';
+                                            frameReady = true;
+                                        } else if (!fallbackHasNonBlack) {
+                                            initialBlackCount++;
+                                            if (initialBlackCount >= 1) useCopyTo = true;
+                                        } else {
+                                            // Already verified track-draw works; allow transient dark scene frame
+                                            frameReady = true;
+                                        }
                                     }
                                 }
                                 if (useCopyTo && typeof vf.copyTo === 'function' && typeof vf.allocationSize === 'function') {
@@ -6544,10 +6572,24 @@
                                     }
                                     if (unpackVideoFrameToImageData(vf, copyBuf, layout, copyImgData.data)) {
                                         fallbackCtx.putImageData(copyImgData, 0, 0);
-                                        if (probeDrawableNonBlack(fallbackCanvas)) {
-                                            fallbackHasNonBlack = true;
-                                            fallbackMode = 'track-copy:' + (vf.format || 'raw');
+                                        const needProbe = !fallbackHasNonBlack || (now - lastNonBlackProbeMs) >= 1500;
+                                        if (!needProbe) {
+                                            frameReady = true;
+                                        } else {
+                                            lastNonBlackProbeMs = now;
+                                            if (probeDrawableNonBlack(fallbackCanvas)) {
+                                                fallbackHasNonBlack = true;
+                                                fallbackMode = 'track-copy:' + (vf.format || 'raw');
+                                                frameReady = true;
+                                            }
                                         }
+                                    }
+                                }
+                                if (frameReady) {
+                                    lastTrackDrawMs = now;
+                                    trackFrameCount++;
+                                    if (onFrameCb) {
+                                        try { onFrameCb(now); } catch (_) {}
                                     }
                                 }
                             }
@@ -6563,33 +6605,77 @@
                 return;
             }
 
-            // Secondary fallback: ImageCapture.grabFrame()
+            if (preferTrackOnly) return;
+
+            // Secondary fallback: ImageCapture.grabFrame() (also pumpable from Worker heartbeat!)
             if (typeof ImageCapture === 'function') {
                 pumpRunning = true;
                 fallbackActive = true;
                 try {
-                    const ic = new ImageCapture(track);
+                    imageCaptureObj = new ImageCapture(track);
                     while (pumpRunning && track.readyState === 'live') {
-                        try {
-                            const bmp = await ic.grabFrame();
-                            if (bmp && bmp.width > 0 && bmp.height > 0) {
-                                if (fallbackCanvas.width !== bmp.width || fallbackCanvas.height !== bmp.height) {
-                                    fallbackCanvas.width = bmp.width;
-                                    fallbackCanvas.height = bmp.height;
-                                }
-                                fallbackCtx.drawImage(bmp, 0, 0);
-                                if (bmp.close) bmp.close();
-                                if (probeDrawableNonBlack(fallbackCanvas)) {
-                                    fallbackHasNonBlack = true;
-                                    fallbackMode = 'image-capture';
-                                }
-                            }
-                        } catch (_) {}
+                        await grabImageCaptureFrame(nowFn());
                         await new Promise(r => setTimeout(r, 45));
                     }
                 } finally {
+                    imageCaptureObj = null;
                     pumpRunning = false;
                 }
+            }
+        }
+
+        async function grabImageCaptureFrame(nowMs) {
+            if (imageCaptureBusy || !activeStream || typeof ImageCapture !== 'function') return false;
+            const [track] = activeStream.getVideoTracks();
+            if (!track || track.readyState !== 'live') return false;
+            if (!imageCaptureObj) {
+                try { imageCaptureObj = new ImageCapture(track); } catch (_) { return false; }
+            }
+            imageCaptureBusy = true;
+            try {
+                const bmp = await imageCaptureObj.grabFrame();
+                if (bmp && bmp.width > 0 && bmp.height > 0) {
+                    if (fallbackCanvas.width !== bmp.width || fallbackCanvas.height !== bmp.height) {
+                        fallbackCanvas.width = bmp.width;
+                        fallbackCanvas.height = bmp.height;
+                    }
+                    fallbackCtx.drawImage(bmp, 0, 0);
+                    if (bmp.close) bmp.close();
+                    lastTrackFrameMs = nowMs;
+                    lastTrackDrawMs = nowMs;
+                    trackFrameCount++;
+                    if (!fallbackHasNonBlack || (nowMs - lastNonBlackProbeMs) >= 1500) {
+                        lastNonBlackProbeMs = nowMs;
+                        if (probeDrawableNonBlack(fallbackCanvas)) {
+                            fallbackActive = true;
+                            fallbackHasNonBlack = true;
+                            fallbackMode = 'image-capture';
+                        }
+                    }
+                    return fallbackHasNonBlack;
+                }
+            } catch (_) {
+            } finally {
+                imageCaptureBusy = false;
+            }
+            return false;
+        }
+
+        // Driven by unthrottled Web Worker heartbeat on browsers without MediaStreamTrackProcessor
+        // when the tab is hidden/minimized (so ImageCapture keeps delivering fresh frames!)
+        function pumpFromHeartbeat(nowMs) {
+            if (!activeStream) return;
+            if (typeof MediaStreamTrackProcessor === 'function') {
+                if (!pumpRunning) startTrackProcessorFallback(true);
+                return;
+            }
+            const hidden = (typeof document !== 'undefined' && document.hidden);
+            if ((hidden || fallbackActive) && !imageCaptureBusy && (nowMs - lastTrackDrawMs) >= 35) {
+                grabImageCaptureFrame(nowMs).then((ok) => {
+                    if (ok && onFrameCb) {
+                        try { onFrameCb(nowFn()); } catch (_) {}
+                    }
+                });
             }
         }
 
@@ -6598,6 +6684,12 @@
             fallbackActive = false;
             fallbackHasNonBlack = false;
             fallbackMode = 'video';
+            imageCaptureObj = null;
+            imageCaptureBusy = false;
+            lastTrackFrameMs = 0;
+            lastTrackDrawMs = 0;
+            lastNonBlackProbeMs = 0;
+            trackFrameCount = 0;
             if (trackReader) {
                 try { trackReader.cancel(); } catch (_) {}
                 trackReader = null;
@@ -6608,11 +6700,20 @@
             stopFallback();
             activeStream = stream || null;
             activeVideo = videoEl || null;
-            startedAtMs = performance.now();
+            startedAtMs = nowFn();
             lastVideoNonBlackAt = 0;
             lastMaxLuma = 0;
             playBlocked = false;
             lastPlayError = '';
+            // Proactively start MediaStreamTrackProcessor on live display streams so frame capture
+            // runs directly from the MediaStreamTrack (immune to hidden/minimized/occluded <video> freezing!)
+            if (activeStream && typeof MediaStreamTrackProcessor === 'function') {
+                startTrackProcessorFallback(true);
+            }
+        }
+
+        function setOnFrame(cb) {
+            onFrameCb = typeof cb === 'function' ? cb : null;
         }
 
         async function tryPlay(videoEl) {
@@ -6634,6 +6735,13 @@
         }
 
         function checkHealth(nowMs) {
+            if (!activeVideo && !activeStream) return { isBlack: false, playBlocked: false };
+            // If MediaStreamTrackProcessor / ImageCapture is actively delivering live non-black frames,
+            // keep capture healthy EVEN IF Chrome auto-paused the hidden <video> element in a minimized/background tab!
+            if (fallbackActive && fallbackHasNonBlack && fallbackCanvas.width > 0) {
+                const trackStalled = (lastTrackFrameMs > 0 && (nowMs - lastTrackFrameMs) > 2800);
+                return { isBlack: false, playBlocked: false, mode: fallbackMode, trackStalled };
+            }
             if (!activeVideo) return { isBlack: false, playBlocked: false };
             if (!activeVideo.paused && playBlocked) {
                 playBlocked = false;
@@ -6641,31 +6749,30 @@
             }
             if (activeVideo.paused) {
                 playBlocked = true;
-                return { isBlack: true, playBlocked: true, mode: 'paused' };
-            }
-            if (fallbackActive && fallbackHasNonBlack && fallbackCanvas.width > 0) {
-                return { isBlack: false, playBlocked: false, mode: fallbackMode };
+                return { isBlack: true, playBlocked: true, mode: 'paused', trackStalled: false };
             }
             if (activeVideo.videoWidth > 0 && activeVideo.videoHeight > 0 && activeVideo.readyState >= 2) {
                 if (probeDrawableNonBlack(activeVideo)) {
                     lastVideoNonBlackAt = nowMs;
                     fallbackMode = 'video';
-                    return { isBlack: false, playBlocked: false, mode: 'video' };
+                    return { isBlack: false, playBlocked: false, mode: 'video', trackStalled: false };
                 }
                 // Video is playing with valid dimensions, yet drawImage(video) returned black -> engage TrackProcessor/copyTo fallback!
                 if (activeStream && !pumpRunning && (nowMs - startedAtMs) >= 600) {
-                    startTrackProcessorFallback();
+                    startTrackProcessorFallback(false);
                 }
                 return {
                     isBlack: (nowMs - startedAtMs) >= 900 && (nowMs - lastVideoNonBlackAt) >= 900,
                     playBlocked: false,
-                    mode: pumpRunning ? 'probing-fallback' : 'video-black'
+                    mode: pumpRunning ? 'probing-fallback' : 'video-black',
+                    trackStalled: false
                 };
             }
             return {
                 isBlack: (nowMs - startedAtMs) >= 1600,
                 playBlocked: activeVideo.paused,
-                mode: 'waiting'
+                mode: 'waiting',
+                trackStalled: false
             };
         }
 
@@ -6683,22 +6790,31 @@
             const v = activeVideo;
             const tracks = activeStream ? activeStream.getVideoTracks() : [];
             const tr = tracks[0] || null;
+            const usingTrack = !!(fallbackActive && fallbackHasNonBlack && fallbackCanvas.width > 0);
+            const now = nowFn();
+            const trackStalled = !!(usingTrack && lastTrackFrameMs > 0 && (now - lastTrackFrameMs) > 2800);
             return {
-                width: v ? (v.videoWidth || fallbackCanvas.width || 0) : 0,
-                height: v ? (v.videoHeight || fallbackCanvas.height || 0) : 0,
-                paused: v ? !!v.paused : true,
+                width: usingTrack ? fallbackCanvas.width : (v ? (v.videoWidth || fallbackCanvas.width || 0) : 0),
+                height: usingTrack ? fallbackCanvas.height : (v ? (v.videoHeight || fallbackCanvas.height || 0) : 0),
+                paused: usingTrack ? false : (v ? !!v.paused : true),
                 readyState: v ? v.readyState : 0,
-                playBlocked,
+                playBlocked: usingTrack ? false : playBlocked,
                 lastPlayError,
                 trackState: tr ? tr.readyState : 'none',
                 trackMuted: tr ? !!tr.muted : false,
-                mode: fallbackHasNonBlack ? fallbackMode : (v && !v.paused ? 'video' : 'paused'),
+                mode: usingTrack ? fallbackMode : (v && !v.paused ? 'video' : 'paused'),
+                bgSafe: usingTrack,
+                trackStalled,
+                trackFrameCount,
+                lastTrackFrameMs,
                 lastMaxLuma
             };
         }
 
         return {
             attach,
+            setOnFrame,
+            pumpFromHeartbeat,
             tryPlay,
             checkHealth,
             getDrawable,

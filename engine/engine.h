@@ -289,6 +289,8 @@ struct BettingConfig {
     int dynamicSpreadMax = 1;     // Classic 8D: 1 = static playerSeats; 2 = dynamic 1->2 on +EV; 3 = dynamic 1->3 on +EV
     bool wongOutAdaptive = false; // True = shoe-age-aware exit (tighter early in shoe, relaxed right before shuffle)
     bool combineBustIt = false;   // Infinite 8D: include covariance-aware +EV Bust It side-bet sizing & combined RoR
+    double sideBetMin = 0.0;      // Table side-bet minimum stake (€/$); <=0 = auto (chipStep or min(minBet, 1.0))
+    double sideBetMax = 0.0;      // Table side-bet maximum stake (€/$); <=0 = auto (maxBet)
 };
 
 // ---------------------------------------------------------------------------
@@ -431,8 +433,22 @@ struct SideBetMetrics {
     double ev = 0.0;
     double winProb = 0.0;
     double variance = 0.0;
-    double kellyUnits = 0.0;
+    double kellyUnits = 0.0;       // Fractional exact discrete log-utility Kelly (kellyFrac * exactFullKelly)
     bool profitable = false;
+
+    // Exact discrete log-utility & live joint-portfolio sizing fields
+    double exactFullKelly = 0.0;   // Exact argmax_{w in [0,1)} E[ln(1 + w * X)] over exact payout tiers
+    double quadFullKelly = 0.0;    // Mean-variance approximation EV / Var (for diagnostics)
+    double covWithMain = 0.0;      // Live exact Cov(Main, SideBet) on current shoe
+    double corrWithMain = 0.0;     // Live exact Corr(Main, SideBet) on current shoe
+    double minEdgeToBet = 0.0;     // Live minimum EV required to clear cov hurdle + min chip utility > 0
+    double maxSafeBet = 0.0;       // Zero-growth overbetting ceiling (€/$ where marginal growth returns to 0)
+    double rawOptimalBet = 0.0;    // Continuous joint-optimal stake (€/$) before discrete chip rounding
+    double recommendedBet = 0.0;   // Final discrete joint-optimal stake (€/$) respecting limits, chips & cov
+    double expectedProfit = 0.0;   // Expected profit (€/$) = recommendedBet * ev
+    double logGrowthGain = 0.0;    // Marginal CRRA/log-growth gain at recommendedBet
+    std::string signal = "SKIP";   // "BET", "SNIPE", "HOLD", "WARM", "SKIP"
+    std::string reason;            // Concise actionable explanation (when to bet / why held / stake summary)
 };
 
 struct SideBetResults {
@@ -451,13 +467,26 @@ struct SideBetResults {
     double bustProb4c = 0.0;           // 4-card dealer bust (2:1)
     double bustProb5c = 0.0;           // 5-card dealer bust (9:1)
     double bustProb6Plus = 0.0;        // 6+ card dealer bust (50:1 / 100:1 / 250:1)
+    double bustProbPush = 0.0;         // Player Natural BJ automatic push (0:1)
+    double bustProb6c = 0.0;           // 6-card dealer bust (50:1)
+    double bustProb7c = 0.0;           // 7-card dealer bust (100:1)
+    double bustProb8Plus = 0.0;        // 8+ card dealer bust (250:1)
     double bustLowDensityDelta = 0.0;  // Remaining density delta of 2/3/A vs fresh (3/13)
 
     // Exact pre-deal Hot 3 tier breakdown (sums to hot3.winProb)
     double hot3Prob19_20 = 0.0;        // Total 19 (1:1) or 20 (2:1)
+    double hot3Prob19 = 0.0;           // Total 19 (1:1)
+    double hot3Prob20 = 0.0;           // Total 20 (2:1)
     double hot3Prob21 = 0.0;           // Total 21 suited (20:1) or unsuited (4:1), excl. 7-7-7
+    double hot3Prob21Unsuited = 0.0;   // Total 21 unsuited (4:1)
+    double hot3Prob21Suited = 0.0;     // Total 21 suited (20:1)
     double hot3Prob777 = 0.0;          // 7-7-7 (100:1)
     double hot3FuelDensityDelta = 0.0; // Remaining density delta of 7/A vs fresh (2/13)
+
+    // Exact pre-deal Any Pair / Perfect Pairs tier breakdown (sums to winProb)
+    double pairProbSuited = 0.0;       // Same rank + same suit (25:1)
+    double pairProbColored = 0.0;      // Same rank + same color diff suit (12:1 PP / 8:1 AP)
+    double pairProbMixed = 0.0;        // Same rank + diff color (6:1 PP / 8:1 AP)
 
     // Exact pre-deal 21+3 tier breakdown (sums to twentyOnePlus3.winProb)
     double p21Flush = 0.0;             // Flush (5:1)
@@ -466,12 +495,28 @@ struct SideBetResults {
     double p21StraightFlush = 0.0;     // Straight Flush (40:1)
     double p21SuitedTrips = 0.0;       // Suited Trips (100:1)
 
+    // Exact live pairwise covariances among side bets
+    double covPair21Plus3 = 0.0;       // Live Cov(AnyPair or PerfectPairs, 21+3)
+    double covHot321Plus3 = 0.0;       // Live Cov(Hot3, 21+3)
+    double covPairHot3 = 0.0;          // Live Cov(AnyPair or PerfectPairs, Hot3)
+
     // Best pre-round side bet among those applicable in the active preset
     std::string bestSideBetId;
     std::string bestSideBetName;
     double bestSideBetEv = -1.0;
     double bestSideBetKelly = 0.0;
     bool anySideBetProfitable = false;
+
+    // Exact joint multi-bet side-bet portfolio recommendation (Main + ALL applicable side bets)
+    double totalRecommendedBet = 0.0;  // Total stake across all recommended side bets (€/$)
+    double totalExpectedProfit = 0.0;  // Expected side-bet profit (€/$)
+    double combinedRoundEv = 0.0;      // Combined Main + Side Bets expected profit (€/$)
+    double combinedRoundSd = 0.0;      // Combined Main + Side Bets std dev (€/$) incl. exact cov matrix
+    double jointLogGrowthGain = 0.0;   // Exact joint CRRA/log-growth gain from recommended side-bet portfolio
+    bool anyRecommended = false;       // True iff >=1 applicable side bet has recommendedBet > 0
+    bool overrideSkip = false;         // True iff sniping side bet(s) on SKIP HAND is net +EV & positive growth
+    double effectiveSbMin = 1.0;       // Resolved minimum side-bet stake (€/$)
+    double effectiveSbMax = 100.0;     // Resolved maximum side-bet stake (€/$)
 };
 
 // ---------------------------------------------------------------------------
@@ -582,6 +627,7 @@ struct ActiveDeviation {
     double evGain = 0.0;
     std::string note;
     bool isRiskAverse = false;
+    std::string category;          // "ins", "hard", "soft", "pair", "fallback", "charlie", "cd_split", "ra"
 };
 
 struct StrategyGrid {
@@ -598,11 +644,14 @@ struct StrategyGrid {
     bool takeInsurance = false;
     bool takeEvenMoney = false;    // respects RA certainty equivalent for natural BJ vs A
     bool evenMoneyRaOverride = false;
+    bool insCondSplit = false;     // Pre-Deal: 0T/1T/2T conditional Insurance disagrees with overall shoe
     double insEv0Tens = 0.0;       // Pre-Deal conditional Insurance EV if holding 0 Tens
     double insEv1Ten = 0.0;        // Pre-Deal conditional Insurance EV if holding 1 Ten
     double insEv2Tens = 0.0;       // Pre-Deal conditional Insurance EV if holding 2 Tens
     bool preDealMode = false;      // false = Post-Deal (Streamed), true = Pre-Deal (Next Hand)
     int deviationCount = 0;
+    int charlieDeviationCount = 0;
+    int cdSplitDeviationCount = 0;
 };
 
 // ---------------------------------------------------------------------------
@@ -683,8 +732,10 @@ public:
     // Analytical Play-All full-shoe profitability profile (cached per rules + betting config).
     PlayAllProfile playAllProfile(const BettingConfig& betting) const;
 
-    // Exact pre-round side-bet EVs and variances (cached per shoe state).
+    // Exact pre-round side-bet EVs, variances, exact discrete log-Kelly & joint portfolio sizing.
     SideBetResults sideBets(Rank dealerUp, double kellyFraction) const;
+    SideBetResults sideBets(Rank dealerUp, const BettingConfig& betting,
+                            const PreRoundMetrics* preRoundOpt = nullptr) const;
 
     // Live 30x10 Composition-Dependent Strategy Matrix for the current shoe.
     // When `preDeal` is false (default, Streamed/Post-Deal), evaluates on `deck_` as-is.
@@ -784,15 +835,32 @@ private:
     mutable double freshShoeCov_ = 0.49;
 
     // Cached pre-round & side-bet computations per stateVersion_
+    struct Joint3CardOutcome {
+        double prob = 0.0;
+        double xPair = -1.0;  // AnyPair (Infinite) or PerfectPairs (Classic) net profit/unit
+        double xHot3 = -1.0;  // Hot 3 net profit/unit
+        double x21p3 = -1.0;  // 21+3 net profit/unit
+        double mainEv = 0.0;  // Conditional E[Main | this outcome]
+    };
+
     mutable uint64_t cachedPreRoundVersion_ = 0;
     mutable double cachedPreRoundEv_ = 0.0;
     mutable double cachedPreRoundVar_ = 1.30;
     mutable double cachedPreRoundCov_ = 0.49;
+    mutable std::array<std::array<std::array<double, 11>, 11>, 11> cachedMainEvTriple_{};
+    mutable std::array<double, 11> cachedMainNoBjByUp_{};
+    mutable std::array<double, 11> cachedMainBustNumByUp_{};
+    mutable std::array<double, 11> cachedBustProbNoBjByUp_{};
+    mutable double cachedPlayerBjMainEv_ = 1.43;
 
     mutable uint64_t cachedSideBetVersion_ = 0;
     mutable uint64_t cachedSideBetSuitVersion_ = 0;
     mutable Rank cachedSideBetDealer_ = R_NONE;
+    mutable bool cachedSideBetHasMainCov_ = false;
     mutable SideBetResults cachedSideBets_{};
+    mutable std::vector<Joint3CardOutcome> cachedJoint3Outcomes_;
+    mutable std::array<double, 8> cachedBustProbs_{};
+    mutable std::array<double, 8> cachedBustMainEv_{};
 
     mutable uint64_t cachedGridVersion_ = 0;
     mutable bool cachedGridRiskAverse_ = false;
@@ -834,6 +902,8 @@ private:
     mutable PlayAllProfile cachedProfile_{};
 
     void ensureBasicStrategy() const;
+    void ensurePreRoundCache() const;
+    void ensureSideBetBase(Rank dealerUp, bool needMainCov) const;
     void bumpVersion() { ++stateVersion_; ++suitVersion_; }
     void bumpSuitVersion() { ++suitVersion_; }
 };

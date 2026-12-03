@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Blackjack CD Advantage Engine</title>
-    <link rel="stylesheet" href="style.css?v=33">
+    <link rel="stylesheet" href="style.css?v=34">
 </head>
 <body class="wf-stream preset-infinite">
     <div class="app">
@@ -436,18 +436,30 @@
                 </div>
 
                 <div class="sb-hdr-row">
-                    <h3>Side Bets (+EV Detector)</h3>
+                    <h3>Side Bets (Exact CRRA Sizing)</h3>
                     <span class="sb-suit-mode" id="sideBetSuitBadge" title="Suit probability source used for 21+3, Any Pair, Perfect Pairs &amp; Hot 3">Rank-Only (Bayesian)</span>
                 </div>
+                <div class="sb-limits-row">
+                    <label class="sb-limit-field" title="Table side-bet minimum stake (€/$). Leave blank or 0 for Auto (chip step or min €1).">
+                        <span>SB Min</span>
+                        <input type="number" id="sideBetMinInput" min="0" step="0.5" placeholder="Auto" class="bankroll-input sb-limit-input">
+                    </label>
+                    <label class="sb-limit-field" title="Table side-bet maximum stake (€/$). Leave blank or 0 for Auto (main Max Bet).">
+                        <span>SB Max</span>
+                        <input type="number" id="sideBetMaxInput" min="0" step="1" placeholder="Auto" class="bankroll-input sb-limit-input">
+                    </label>
+                </div>
                 <div class="sidebet-banner" id="bestSideBetBanner">SKIP SIDE BETS</div>
+                <div class="sb-portfolio-strip" id="sideBetPortfolioSummary" style="display:none;"></div>
 
                 <div id="sideBetList">
                     <div class="sidebet" id="sb-anyPair">
                         <div>
                             <div class="sidebet-name">Any Pair <span class="sb-pay">(25:1 / 8:1)</span></div>
-                            <div class="sidebet-sub" id="metaAnyPair">Win: — · Kelly: —</div>
+                            <div class="sidebet-sub" id="metaAnyPair">Win: — · Need: —</div>
                         </div>
                         <div class="sidebet-right">
+                            <span class="sb-signal-pill" id="sigAnyPair">SKIP</span>
                             <div class="sidebet-ev" id="evAnyPair">—</div>
                             <div class="light" id="lightAnyPair"></div>
                         </div>
@@ -456,9 +468,10 @@
                     <div class="sidebet" id="sb-perfectPairs">
                         <div>
                             <div class="sidebet-name">Perfect Pairs <span class="sb-pay">(25/12/6)</span></div>
-                            <div class="sidebet-sub" id="metaPerfectPairs">Win: — · Kelly: —</div>
+                            <div class="sidebet-sub" id="metaPerfectPairs">Win: — · Need: —</div>
                         </div>
                         <div class="sidebet-right">
+                            <span class="sb-signal-pill" id="sigPerfectPairs">SKIP</span>
                             <div class="sidebet-ev" id="evPerfectPairs">—</div>
                             <div class="light" id="lightPerfectPairs"></div>
                         </div>
@@ -467,11 +480,12 @@
                     <div class="sidebet" id="sb-bustIt">
                         <div>
                             <div class="sidebet-name">Bust It <span class="sb-pay">(1:1..250:1 · BJ Push)</span></div>
-                            <div class="sidebet-sub" id="metaBustIt">Win: — · Kelly: —</div>
+                            <div class="sidebet-sub" id="metaBustIt">Win: — · Need: —</div>
                             <div class="sidebet-sub sb-detail" id="detailBustIt">3c — · 4c — · 5c — · 6c+ —</div>
                             <div class="sidebet-sub live-bust" id="liveBustIt" style="display:none;"></div>
                         </div>
                         <div class="sidebet-right">
+                            <span class="sb-signal-pill" id="sigBustIt">SKIP</span>
                             <div class="sidebet-ev" id="evBustIt">—</div>
                             <div class="light" id="lightBustIt"></div>
                         </div>
@@ -480,10 +494,11 @@
                     <div class="sidebet" id="sb-hot3">
                         <div>
                             <div class="sidebet-name">Hot 3 <span class="sb-pay">(100/20/4/2/1)</span></div>
-                            <div class="sidebet-sub" id="metaHot3">Win: — · Kelly: —</div>
+                            <div class="sidebet-sub" id="metaHot3">Win: — · Need: —</div>
                             <div class="sidebet-sub sb-detail" id="detailHot3">19–20 — · 21 — · 777 —</div>
                         </div>
                         <div class="sidebet-right">
+                            <span class="sb-signal-pill" id="sigHot3">SKIP</span>
                             <div class="sidebet-ev" id="evHot3">—</div>
                             <div class="light" id="lightHot3"></div>
                         </div>
@@ -492,10 +507,11 @@
                     <div class="sidebet" id="sb-twentyOnePlus3">
                         <div>
                             <div class="sidebet-name">21+3 <span class="sb-pay">(100/40/30/10/5)</span></div>
-                            <div class="sidebet-sub" id="meta21Plus3">Win: — · Kelly: —</div>
+                            <div class="sidebet-sub" id="meta21Plus3">Win: — · Need: —</div>
                             <div class="sidebet-sub sb-detail" id="detail21Plus3">Flush — · Str — · Trips — · SF —</div>
                         </div>
                         <div class="sidebet-right">
+                            <span class="sb-signal-pill" id="sig21Plus3">SKIP</span>
                             <div class="sidebet-ev" id="ev21Plus3">—</div>
                             <div class="light" id="light21Plus3"></div>
                         </div>
@@ -777,6 +793,6 @@
 
     <script src="scanner_model.js?v=70"></script>
     <script src="scanner.js?v=70"></script>
-    <script src="app.js?v=72"></script>
+    <script src="app.js?v=73"></script>
 </body>
 </html>

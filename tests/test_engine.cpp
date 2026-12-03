@@ -1,6 +1,7 @@
 // test_engine.cpp — Exhaustive mathematical, exactness, and deviation
 // verification suite for CdEngine.
 
+#include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <iomanip>
@@ -1846,6 +1847,438 @@ int main() {
         auto stUndo = compEng.suitTelemetry();
         check(stUndo.rankExact[R_Q], "Undoing unsuited Q restores rankExact=true");
         checkNear(stUndo.rankRemaining[R_Q][0], 8.0, 1e-9, "Undoing Q restores 8.0 per suit");
+    }
+
+    // -----------------------------------------------------------------------
+    // 23. Complete Deviations, Edge-Rule Fixes, Charlie & Conditional Splits
+    // -----------------------------------------------------------------------
+    {
+        // A. RSA (resplitAces=true, hitSplitAces=false): post-split A,A MUST split!
+        Rules rRsa = Rules::classicPreset(false, 3);
+        rRsa.resplitAces = true;
+        rRsa.hitSplitAces = false;
+        CdEngine rsaEng(rRsa);
+        HandOptions rsaOpts{};
+        rsaOpts.isSplitHand = true;
+        rsaOpts.splitOriginRank = R_ACE;
+        rsaOpts.splitsUsed = 1;
+        check(rsaEng.basicStrategyAction({R_ACE, R_ACE}, R_6, rsaOpts) == Action::Split,
+              "RSA Basic Strategy splits post-split A,A vs 6 when resplitAces=true & hitSplitAces=false");
+        auto evRsa = rsaEng.evaluate({R_ACE, R_ACE}, R_6, rsaOpts);
+        check(evRsa.best == Action::Split && evRsa.split > evRsa.stand,
+              "RSA evaluate() splits post-split A,A vs 6");
+
+        // B. Post-split A,A Soft 12 when hitSplitAces=true, DAS=true, resplitAces=false
+        Rules rHsa = Rules::classicPreset(false, 1);
+        rHsa.hitSplitAces = true;
+        rHsa.doubleAfterSplit = true;
+        rHsa.resplitAces = false;
+        CdEngine hsaEng(rHsa);
+        hsaEng.recordCard(R_ACE);
+        hsaEng.recordCard(R_ACE);
+        hsaEng.recordCard(R_6);
+        HandOptions hsaOpts{};
+        hsaOpts.isSplitHand = true;
+        hsaOpts.splitOriginRank = R_ACE;
+        hsaOpts.splitsUsed = 1;
+        Action bsSoft12 = hsaEng.basicStrategyAction({R_ACE, R_ACE}, R_6, hsaOpts);
+        check(bsSoft12 == Action::Hit || bsSoft12 == Action::Double,
+              "Post-split Soft 12 (A,A with hitSplitAces & no RSA) has valid Hit/Double Basic Strategy (not None)");
+        auto evHsa = hsaEng.evaluate({R_ACE, R_ACE}, R_6, hsaOpts);
+        check(evHsa.best == bsSoft12 && !evHsa.isDeviation,
+              "Fresh-shoe post-split Soft 12 (A,A) matches exact Basic Strategy with no false deviation");
+
+        // C. Post-split non-resplittable 8,8 gets Hard 16 deviation label (not Pair label)
+        CdEngine ps88(Rules::classicPreset(false, 1));
+        for (int k = 0; k < 48; ++k) ps88.recordCard(R_5); // push TC positive so 16 vs 10 stands
+        for (int k = 0; k < 24; ++k) ps88.recordCard(R_4);
+        HandOptions psOpts{};
+        psOpts.isSplitHand = true;
+        psOpts.splitOriginRank = R_8;
+        psOpts.splitsUsed = 1; // maxSplits == 1 -> cannot resplit!
+        auto evPs88 = ps88.evaluate({R_8, R_8}, R_10, psOpts);
+        check(evPs88.best == Action::Stand && evPs88.isDeviation,
+              "High-count post-split non-resplittable 8,8 vs 10 stands as deviation");
+        check(evPs88.deviationNote.find("16 vs 10") != std::string::npos,
+              "Post-split non-resplittable 8,8 deviation labeled as Hard 16 vs 10 (not Pair)");
+
+        // D. ENHC 6-Card Charlie: dealer BJ still beats 6CC under ENHC, auto-wins 1.0 under Peek
+        Rules rEnhc6cc = Rules::infinitePreset();
+        rEnhc6cc.europeanNoHoleCard = true;
+        CdEngine enhc6Eng(rEnhc6cc);
+        CdEngine peek6Eng(Rules::infinitePreset());
+        Hand h6c{R_2, R_3, R_3, R_4, R_4, R_4};
+        auto evEnhc6 = enhc6Eng.evaluate(h6c, R_ACE);
+        auto evPeek6 = peek6Eng.evaluate(h6c, R_ACE);
+        checkNear(evPeek6.stand, 1.0, 1e-12, "American Peek 6-Card Charlie vs Ace auto-wins +1.0");
+        double pBjFresh = static_cast<double>(4 * 4 * 8) / (52 * 8);
+        checkNear(evEnhc6.stand, 1.0 - 2.0 * pBjFresh, 1e-9,
+                  "ENHC 6-Card Charlie vs Ace accounts for dealer Blackjack loss (1 - 2*P(BJ))");
+
+        // E. 6-Card Charlie Grid (16 rows incl. 4c S19, 5c 12, 5c 18, 5c S18+) & Active Deviations
+        CdEngine infFresh(Rules::infinitePreset());
+        auto gFreshInf = infFresh.strategyGrid(false, 0.01, true);
+        check(gFreshInf.charlie.size() == 16, "Infinite 6CC grid has all 16 Charlie rows");
+        check(gFreshInf.charlieDeviationCount == 0 && gFreshInf.deviationCount == 0,
+              "Fresh 8D Infinite Pre-Deal grid has 0 false Charlie or CD-Split deviations");
+
+        CdEngine infNeg(Rules::infinitePreset());
+        for (int k = 0; k < 28; ++k) {
+            infNeg.recordCard(R_10);
+            infNeg.recordCard(R_J);
+            infNeg.recordCard(R_Q);
+            infNeg.recordCard(R_ACE);
+        }
+        auto gNegInf = infNeg.strategyGrid(false, 0.01, true);
+        check(gNegInf.charlieDeviationCount > 0,
+              "Negative-TC Infinite shoe surfaces 6-Card Charlie deviations in charlieDeviationCount");
+        bool saw4cS19 = false;
+        for (const auto& d : gNegInf.activeDeviations) {
+            if (d.hand == "4c S19" && d.category == "charlie") { saw4cS19 = true; break; }
+        }
+        check(saw4cS19, "4c S19 Charlie deviation appears in activeDeviations with category=='charlie'");
+
+        CdEngine infPos(Rules::infinitePreset());
+        for (Rank r : {R_2, R_3, R_4, R_5, R_6}) {
+            for (int k = 0; k < 24; ++k) infPos.recordCard(r);
+        }
+        auto gPosInf = infPos.strategyGrid(false, 0.01, true);
+        bool saw5c12 = false;
+        for (const auto& d : gPosInf.activeDeviations) {
+            if (d.hand == "5c 12" && d.category == "charlie") { saw5c12 = true; break; }
+        }
+        check(saw5c12, "High-TC 5c 12 Charlie Stand deviation appears in activeDeviations");
+
+        // F. Pre-Deal 2-Card Composition-Dependent (CD) Hand Split Detection
+        //    (1) Fresh 1D: canonical 10+2 vs 4 hits while 9+3/8+4/7+5 stand (annotated on 12 vs 4 cell & dev note)
+        //    (2) Slightly +TC 1D (remove one 5): canonical 10+6 vs 10 still Hits (== Basic) while 9+7 vs 10
+        //        flips to Stand (!= Basic), firing an explicit cd_split active deviation!
+        Rules r1d = Rules::classicPreset(false, 1);
+        r1d.decks = 1;
+        CdEngine cdSplitEng(r1d);
+        auto g1dFresh = cdSplitEng.strategyGrid(false, 0.01, true);
+        check(g1dFresh.hard[5].cells[2].note.find("CD Split: 9+3") != std::string::npos,
+              "Fresh 1D Hard 12 vs 4 annotates CD Split: 9+3 -> S vs canonical 10+2 -> H");
+        cdSplitEng.recordCard(R_5);
+        auto g1d = cdSplitEng.strategyGrid(false, 0.01, true);
+        bool saw97Split = false;
+        for (const auto& d : g1d.activeDeviations) {
+            if (d.category == "cd_split" && d.hand == "9+7" && d.dealer == "10" && d.cdCode == "S") {
+                saw97Split = true;
+            }
+        }
+        check(g1d.cdSplitDeviationCount > 0 && saw97Split,
+              "Pre-Deal strategyGrid detects 9+7 vs 10 -> Stand CD hand split while 10+6 vs 10 still Hits");
+
+        // G. Pre-Deal Conditional Insurance Split (INS(0T) when uncond is -EV & SKIP w/ 2T when uncond is +EV)
+        // Build N = 302, Tens = 100 -> Pre-Deal denom = 301 -> 3*100 - 301 = -1 (NO uncond),
+        // but 0T denom = 299 -> 3*100 - 299 = +1 (TAKE with 0 Tens!)
+        CdEngine insCond0(Rules::infinitePreset());
+        // Fresh 8D has 416 cards, 128 Tens, 288 non-Tens.
+        // Remove 28 Tens (leaving 100) and 86 non-Tens (leaving 202) -> N = 302!
+        for (int k = 0; k < 28; ++k) insCond0.recordCard(R_10);
+        {
+            int remNonT = 86;
+            for (int r = R_2; r <= R_9 && remNonT > 0; ++r) {
+                int take = std::min(remNonT, 16);
+                for (int k = 0; k < take; ++k) insCond0.recordCard(static_cast<Rank>(r));
+                remNonT -= take;
+            }
+        }
+        auto gIns0 = insCond0.strategyGrid(false, 0.01, true);
+        check(!gIns0.takeInsurance && gIns0.insCondSplit && gIns0.insEv0Tens > 0.0,
+              "Pre-Deal T=100, N=302 triggers insCondSplit with +EV 0-Ten Insurance");
+        check(!gIns0.activeDeviations.empty() &&
+              gIns0.activeDeviations[0].hand == "INS(0T)" &&
+              gIns0.activeDeviations[0].category == "ins",
+              "Conditional Pre-Deal INS(0T) surfaces first in activeDeviations");
+
+        // Remove 1 more non-Ten? Wait: want N=302, T=101 -> denom=301 -> 3*101-301=+2 (TAKE uncond),
+        // while 2T has T=99, denom=299 -> 3*99-299=-2 (SKIP w/ 2 Tens!)
+        CdEngine insCond2(Rules::infinitePreset());
+        for (int k = 0; k < 27; ++k) insCond2.recordCard(R_10); // 101 Tens left
+        {
+            int remNonT = 87;
+            for (int r = R_2; r <= R_9 && remNonT > 0; ++r) {
+                int take = std::min(remNonT, 16);
+                for (int k = 0; k < take; ++k) insCond2.recordCard(static_cast<Rank>(r));
+                remNonT -= take;
+            }
+        }
+        auto gIns2 = insCond2.strategyGrid(false, 0.01, true);
+        check(gIns2.takeInsurance && gIns2.insCondSplit && gIns2.insEv2Tens < 0.0,
+              "Pre-Deal T=101, N=302 triggers insCondSplit with -EV 2-Ten Insurance");
+        check(!gIns2.activeDeviations.empty() &&
+              gIns2.activeDeviations[0].note.find("SKIP w/ 2 Tens") != std::string::npos,
+              "Pre-Deal TAKE Insurance annotates [SKIP w/ 2 Tens] when 2T flips negative");
+
+        // H. Exact without-replacement suitTelemetry().pFlush3
+        Rules r1Fl = Rules::classicPreset(false, 1);
+        r1Fl.decks = 2;
+        CdEngine flEng(r1Fl);
+        // Leave ONLY 2 Spades of Ace and 2 Hearts of King (N = 4 -> 0 possible 3-card flushes!)
+        for (int r = R_ACE; r < R_COUNT; ++r) {
+            for (int s = 0; s < 4; ++s) {
+                SuitObs so = static_cast<SuitObs>(static_cast<int>(SuitObs::Spades) + s);
+                if (r == R_ACE && s == 0) continue; // keep 2 AS
+                if (r == R_K && s == 2) continue;   // keep 2 KH
+                flEng.recordCard(static_cast<Rank>(r), so);
+                flEng.recordCard(static_cast<Rank>(r), so);
+            }
+        }
+        auto stFl0 = flEng.suitTelemetry();
+        auto sbFl0 = flEng.sideBets(R_NONE, 0.25);
+        checkNear(stFl0.pFlush3, 0.0, 1e-12,
+                  "Exact without-replacement pFlush3 == 0.0 for {AS,AS,KH,KH} (fixes old avgP1^3=0.25 bug)");
+        checkNear(stFl0.pFlush3, sbFl0.p21Flush + sbFl0.p21StraightFlush + sbFl0.p21SuitedTrips, 1e-12,
+                  "suitTelemetry().pFlush3 matches exact 21+3 flush sum to 1e-12");
+
+        // Partial exact 4-suit 8D shoe: pFlush3 matches exact 21+3 flush sum identically
+        CdEngine fl8(Rules::infinitePreset());
+        for (int k = 0; k < 8; ++k) {
+            fl8.recordCard(R_7, SuitObs::Clubs);
+            fl8.recordCard(R_8, SuitObs::Hearts);
+            fl8.recordCard(R_9, SuitObs::Diamonds);
+        }
+        auto stFl8 = fl8.suitTelemetry();
+        auto sbFl8 = fl8.sideBets(R_NONE, 0.25);
+        checkNear(stFl8.pFlush3, sbFl8.p21Flush + sbFl8.p21StraightFlush + sbFl8.p21SuitedTrips, 1e-12,
+                  "8D exact 4-suit pFlush3 matches 21+3 Flush+SF+ST identically to 1e-12");
+    }
+
+    // -----------------------------------------------------------------------
+    // 24. Exact Discrete Log-Utility / CRRA Kelly, Live 6x6 Covariance Matrix
+    //     & Joint Multi-Bet Discrete Side-Bet Portfolio Optimizer
+    // -----------------------------------------------------------------------
+    {
+        // A. Live Exact 6x6 Covariance Matrix on Fresh 8D Infinite (verified vs 600k MC!)
+        CdEngine freshInf(Rules::infinitePreset());
+        BettingConfig stdCfg{5000.0, 0.25, 5.0, 100.0, 0.50, 1, 0,
+                             BettingMode::Kelly, SkipPolicy::PlayAll, 1.0, -1.0, 0};
+        auto sbFresh = freshInf.sideBets(R_NONE, stdCfg);
+        std::cout << std::fixed << std::setprecision(4)
+                  << "  [Sec24] Fresh 8D Inf Covs: Main-Bust=" << sbFresh.bustIt.covWithMain
+                  << " (rho=" << sbFresh.bustIt.corrWithMain << ")"
+                  << " | Pair-21+3=" << sbFresh.covPair21Plus3
+                  << " | Hot3-21+3=" << sbFresh.covHot321Plus3
+                  << " | Pair-Hot3=" << sbFresh.covPairHot3
+                  << " | Main-AP=" << sbFresh.anyPair.covWithMain
+                  << " | Main-H3=" << sbFresh.hot3.covWithMain
+                  << " | Main-21+3=" << sbFresh.twentyOnePlus3.covWithMain << "\n";
+
+        check(sbFresh.bustIt.covWithMain > 0.80 && sbFresh.bustIt.covWithMain < 0.98,
+              "Live exact Cov(Main, BustIt) on fresh 8D Infinite matches MC ~0.883");
+        check(sbFresh.bustIt.corrWithMain > 0.22 && sbFresh.bustIt.corrWithMain < 0.28,
+              "Live exact Corr(Main, BustIt) on fresh 8D Infinite matches MC ~0.25");
+        check(sbFresh.covPair21Plus3 > 2.20 && sbFresh.covPair21Plus3 < 2.38,
+              "Live exact Cov(AnyPair, 21+3) matches analytical ~2.286");
+        check(sbFresh.covHot321Plus3 > 1.80 && sbFresh.covHot321Plus3 < 1.98,
+              "Live exact Cov(Hot3, 21+3) matches analytical ~1.891");
+        check(sbFresh.covPairHot3 > 0.18 && sbFresh.covPairHot3 < 0.26,
+              "Live exact Cov(AnyPair, Hot3) matches analytical ~0.217");
+        check(sbFresh.anyPair.covWithMain > 0.08 && sbFresh.anyPair.covWithMain < 0.18,
+              "Live exact Cov(Main, AnyPair) matches MC ~0.122");
+        check(sbFresh.hot3.covWithMain > 0.05 && sbFresh.hot3.covWithMain < 0.15,
+              "Live exact Cov(Main, Hot3) matches MC ~0.091");
+        check(sbFresh.twentyOnePlus3.covWithMain > 0.04 && sbFresh.twentyOnePlus3.covWithMain < 0.15,
+              "Live exact Cov(Main, 21+3) matches MC ~0.087");
+
+        // Fresh 8D: all side bets SKIP with recommendedBet == 0 and positive live minEdgeToBet
+        check(!sbFresh.anyRecommended && sbFresh.totalRecommendedBet == 0.0,
+              "Fresh 8D Infinite recommends €0 side bets");
+        check(sbFresh.bustIt.signal == "SKIP" && sbFresh.bustIt.minEdgeToBet > 0.0,
+              "Fresh 8D Bust It signal is SKIP with positive live minEdgeToBet hurdle");
+
+        // B. Brute-force 1e-12 exactness of pairwise covariances on a 12-card exact 4-suit deck
+        Rules rSmall = Rules::infinitePreset();
+        rSmall.decks = 1;
+        CdEngine smallEng(rSmall);
+        struct Crd { Rank r; int s; };
+        std::vector<Crd> keep = {
+            {R_7, 0}, {R_7, 0}, // wait: 1D has max 1 per suit, pick 12 distinct 1D cards!
+        };
+        keep = {
+            {R_ACE, 0}, {R_ACE, 1}, {R_7, 0}, {R_7, 1}, {R_7, 2},
+            {R_8, 0},   {R_9, 0},   {R_10, 0}, {R_10, 2}, {R_J, 0}, {R_Q, 0}, {R_K, 3}
+        };
+        for (int r = R_ACE; r < R_COUNT; ++r) {
+            for (int s = 0; s < 4; ++s) {
+                bool inKeep = false;
+                for (const auto& c : keep) if (c.r == r && c.s == s) { inKeep = true; break; }
+                if (!inKeep) smallEng.recordCard(static_cast<Rank>(r),
+                                                 static_cast<SuitObs>(static_cast<int>(SuitObs::Spades) + s));
+            }
+        }
+        auto sbSmall = smallEng.sideBets(R_NONE, stdCfg);
+        auto isStr3 = [](Rank a, Rank b, Rank c) {
+            int r[3] = {static_cast<int>(a), static_cast<int>(b), static_cast<int>(c)};
+            std::sort(r, r + 3);
+            if (r[0] == 1 && r[1] == 12 && r[2] == 13) return true;
+            return (r[1] == r[0] + 1) && (r[2] == r[1] + 1);
+        };
+        double sAp = 0, sH3 = 0, s21 = 0, sAp21 = 0, sH321 = 0, sApH3 = 0;
+        int nDeals = 0;
+        // Enumerate all ordered (P1, P2, U) with P1 < P2 index
+        for (size_t i = 0; i < keep.size(); ++i) {
+            for (size_t j = i + 1; j < keep.size(); ++j) {
+                for (size_t k = 0; k < keep.size(); ++k) {
+                    if (k == i || k == j) continue;
+                    ++nDeals;
+                    const auto& P1 = keep[i]; const auto& P2 = keep[j]; const auto& U = keep[k];
+                    double xAp = -1.0;
+                    if (P1.r == P2.r) xAp = (P1.s == P2.s) ? 25.0 : 8.0;
+                    bool fl = (P1.s == P2.s && P2.s == U.s);
+                    bool tr = (P1.r == P2.r && P2.r == U.r);
+                    bool st = (!tr && P1.r != P2.r && P2.r != U.r && P1.r != U.r && isStr3(P1.r, P2.r, U.r));
+                    double x21 = -1.0;
+                    if (tr) x21 = fl ? 100.0 : 30.0;
+                    else if (st) x21 = fl ? 40.0 : 10.0;
+                    else if (fl) x21 = 5.0;
+                    double xH3 = -1.0;
+                    if (P1.r == R_7 && P2.r == R_7 && U.r == R_7) xH3 = 100.0;
+                    else {
+                        int tot = handTotal({P1.r, P2.r, U.r}).total;
+                        if (tot == 21) xH3 = fl ? 20.0 : 4.0;
+                        else if (tot == 20) xH3 = 2.0;
+                        else if (tot == 19) xH3 = 1.0;
+                    }
+                    sAp += xAp; sH3 += xH3; s21 += x21;
+                    sAp21 += xAp * x21; sH321 += xH3 * x21; sApH3 += xAp * xH3;
+                }
+            }
+        }
+        sAp /= nDeals; sH3 /= nDeals; s21 /= nDeals;
+        checkNear(sbSmall.covPair21Plus3, sAp21 / nDeals - sAp * s21, 1e-12,
+                  "Exact Cov(AnyPair, 21+3) matches brute-force ordered deals to 1e-12");
+        checkNear(sbSmall.covHot321Plus3, sH321 / nDeals - sH3 * s21, 1e-12,
+                  "Exact Cov(Hot3, 21+3) matches brute-force ordered deals to 1e-12");
+        checkNear(sbSmall.covPairHot3, sApH3 / nDeals - sAp * sH3, 1e-12,
+                  "Exact Cov(AnyPair, Hot3) matches brute-force ordered deals to 1e-12");
+
+        // C. Exact Discrete Log-Utility Full Kelly Verification (G'(f*) == 0 to 1e-10 & > 1.5x Quad Kelly on Bust It)
+        CdEngine bustHigh(Rules::infinitePreset());
+        for (Rank r : {R_ACE, R_7, R_8, R_9}) {
+            for (int k = 0; k < 28; ++k) bustHigh.recordCard(r);
+        }
+        auto sbBH = bustHigh.sideBets(R_NONE, stdCfg);
+        check(sbBH.bustIt.profitable && sbBH.bustIt.exactFullKelly > 0.0,
+              "High Bust It shoe has positive exactFullKelly");
+        check(sbBH.bustIt.exactFullKelly > 1.5 * sbBH.bustIt.quadFullKelly,
+              "Exact discrete log-utility Kelly > 1.5x quadratic EV/Var on skewed 250:1 Bust It");
+        {
+            double f = sbBH.bustIt.exactFullKelly;
+            double pLoss = 1.0 - sbBH.bustProbPush - sbBH.bustProb3c - sbBH.bustProb4c -
+                           sbBH.bustProb5c - sbBH.bustProb6c - sbBH.bustProb7c - sbBH.bustProb8Plus;
+            double g1 = pLoss * (-1.0 / (1.0 - f))
+                      + sbBH.bustProb3c * (1.0 / (1.0 + 1.0 * f))
+                      + sbBH.bustProb4c * (2.0 / (1.0 + 2.0 * f))
+                      + sbBH.bustProb5c * (9.0 / (1.0 + 9.0 * f))
+                      + sbBH.bustProb6c * (50.0 / (1.0 + 50.0 * f))
+                      + sbBH.bustProb7c * (100.0 / (1.0 + 100.0 * f))
+                      + sbBH.bustProb8Plus * (250.0 / (1.0 + 250.0 * f));
+            checkNear(g1, 0.0, 1e-10, "Bust It exactFullKelly satisfies G'(f*) == 0 to 1e-10");
+        }
+
+        // D. HOLD vs BET, custom sideBetMin / sideBetMax, maxSafeBet & Betting/SideBet panel agreement
+        BettingConfig holdCfg{100.0, 0.25, 5.0, 25.0, 0.50, 1, 0,
+                              BettingMode::Kelly, SkipPolicy::PlayAll, 1.0, -1.0, 0};
+        holdCfg.sideBetMin = 5.0;  // €5 min chip on €100 BR (Quarter Kelly) -> overbets growth ceiling!
+        holdCfg.sideBetMax = 25.0;
+        auto sbHold = bustHigh.sideBets(R_NONE, holdCfg);
+        check(sbHold.bustIt.profitable && sbHold.bustIt.signal == "HOLD" &&
+              sbHold.bustIt.recommendedBet == 0.0 && sbHold.bustIt.ev < sbHold.bustIt.minEdgeToBet,
+              "€5 min side-bet chip on €100 Quarter-Kelly BR triggers HOLD (ev < minEdgeToBet)");
+
+        BettingConfig betCfg{5000.0, 0.50, 5.0, 100.0, 0.50, 1, 0,
+                             BettingMode::Kelly, SkipPolicy::PlayAll, 1.0, -1.0, 0};
+        betCfg.combineBustIt = true;
+        betCfg.sideBetMin = 1.0;
+        betCfg.sideBetMax = 25.0;
+        auto pmAgree = bustHigh.preRoundMetrics(betCfg);
+        auto sbAgree = bustHigh.sideBets(R_NONE, betCfg, &pmAgree);
+        check(sbAgree.bustIt.signal == "BET" && sbAgree.bustIt.recommendedBet >= 1.0 &&
+              sbAgree.bustIt.recommendedBet <= 25.0 &&
+              sbAgree.bustIt.recommendedBet < sbAgree.bustIt.maxSafeBet &&
+              sbAgree.bustIt.logGrowthGain > 0.0,
+              "Well-funded shoe produces BET within [sideBetMin, sideBetMax] and < maxSafeBet");
+        checkNear(pmAgree.bustItRecBet, sbAgree.bustIt.recommendedBet, 1e-9,
+                  "preRoundMetrics().bustItRecBet matches sideBets().bustIt.recommendedBet identically");
+
+        // E. Simultaneous Multi-Side-Bet Joint Portfolio & Cross-Bet Correlation Trimming (AnyPair + 21+3 + Hot3)
+        CdEngine multiSb(Rules::infinitePreset());
+        // Heavy Spade + 7/A concentration: deal C, H, D of non-7/A ranks to make BOTH 21+3 & Hot 3 (and AnyPair) +EV!
+        for (Rank r : {R_2, R_3, R_4, R_5, R_6, R_8, R_9, R_J, R_Q, R_K}) {
+            for (int k = 0; k < 7; ++k) {
+                multiSb.recordCard(r, SuitObs::Clubs);
+                multiSb.recordCard(r, SuitObs::Hearts);
+                multiSb.recordCard(r, SuitObs::Diamonds);
+            }
+        }
+        // Also deal C/H/D of 7s & Aces so remaining 7s & Aces are Spade-rich!
+        for (int k = 0; k < 5; ++k) {
+            multiSb.recordCard(R_7, SuitObs::Clubs);
+            multiSb.recordCard(R_7, SuitObs::Hearts);
+            multiSb.recordCard(R_7, SuitObs::Diamonds);
+            multiSb.recordCard(R_ACE, SuitObs::Clubs);
+            multiSb.recordCard(R_ACE, SuitObs::Hearts);
+            multiSb.recordCard(R_ACE, SuitObs::Diamonds);
+        }
+        BettingConfig multiCfg{5000.0, 0.25, 5.0, 200.0, 0.50, 1, 0,
+                               BettingMode::Kelly, SkipPolicy::PlayAll, 1.0, -1.0, 0};
+        auto sbMulti = multiSb.sideBets(R_NONE, multiCfg);
+        int nRec = (sbMulti.anyPair.recommendedBet > 0 ? 1 : 0) +
+                   (sbMulti.hot3.recommendedBet > 0 ? 1 : 0) +
+                   (sbMulti.twentyOnePlus3.recommendedBet > 0 ? 1 : 0) +
+                   (sbMulti.bustIt.recommendedBet > 0 ? 1 : 0);
+        std::cout << std::fixed << std::setprecision(2)
+                  << "  [Sec24] Multi-SB Portfolio: AP=" << sbMulti.anyPair.ev * 100 << "% (€" << sbMulti.anyPair.recommendedBet << ")"
+                  << " | H3=" << sbMulti.hot3.ev * 100 << "% (€" << sbMulti.hot3.recommendedBet << ")"
+                  << " | 21+3=" << sbMulti.twentyOnePlus3.ev * 100 << "% (€" << sbMulti.twentyOnePlus3.recommendedBet << ")"
+                  << " | TotalSB=€" << sbMulti.totalRecommendedBet
+                  << " | NetEV=€" << sbMulti.combinedRoundEv << " | SD=€" << sbMulti.combinedRoundSd << "\n";
+        check(nRec >= 2 && sbMulti.anyRecommended,
+              "Simultaneous multi-+EV shoe recommends >= 2 side bets in joint CRRA portfolio");
+        checkNear(sbMulti.totalRecommendedBet,
+                  sbMulti.anyPair.recommendedBet + sbMulti.hot3.recommendedBet +
+                  sbMulti.twentyOnePlus3.recommendedBet + sbMulti.bustIt.recommendedBet, 1e-9,
+                  "totalRecommendedBet equals exact sum of recommended side-bet stakes");
+        check(sbMulti.jointLogGrowthGain > 0.0 && sbMulti.combinedRoundSd > 0.0,
+              "Joint multi-bet portfolio reports positive jointLogGrowthGain and combinedRoundSd");
+
+        // Verify 21+3 exactFullKelly root G'(f*) == 0 to 1e-10
+        {
+            double f = sbMulti.twentyOnePlus3.exactFullKelly;
+            check(f > 0.0, "21+3 exactFullKelly > 0 on Spade-enriched shoe");
+            double pL = 1.0 - sbMulti.twentyOnePlus3.winProb;
+            double g1 = pL * (-1.0 / (1.0 - f))
+                      + sbMulti.p21Flush * (5.0 / (1.0 + 5.0 * f))
+                      + sbMulti.p21Straight * (10.0 / (1.0 + 10.0 * f))
+                      + sbMulti.p21Trips * (30.0 / (1.0 + 30.0 * f))
+                      + sbMulti.p21StraightFlush * (40.0 / (1.0 + 40.0 * f))
+                      + sbMulti.p21SuitedTrips * (100.0 / (1.0 + 100.0 * f));
+            checkNear(g1, 0.0, 1e-10, "21+3 exactFullKelly satisfies G'(f*) == 0 to 1e-10");
+        }
+
+        // F. Exact SKIP HAND Snipe Criterion: rejects snipe when €5 main drag > side-bet gain,
+        //    accepts snipe when €1 main + side-bet is net +EV AND positive CRRA growth!
+        // Use bustHigh (main edge is strongly -EV ~ -2.8%, Bust It EV ~ +8-10%)
+        BettingConfig dragSkip{200.0, 0.25, 25.0, 100.0, 0.50, 1, 0,
+                               BettingMode::Kelly, SkipPolicy::OneInTwo, 1.0, -1.0, 0};
+        dragSkip.sideBetMin = 1.0;
+        dragSkip.sideBetMax = 5.0; // capped at €5 SB vs €25 -EV main drag -> net -EV!
+        auto sbNoSnipe = bustHigh.sideBets(R_NONE, dragSkip);
+        check(!sbNoSnipe.overrideSkip && !sbNoSnipe.anyRecommended && sbNoSnipe.bustIt.signal == "HOLD",
+              "Exact snipe rejects SKIP override when €25 -EV main drag exceeds capped €5 side-bet gain");
+
+        BettingConfig goodSnipe{300.0, 0.50, 1.0, 25.0, 0.50, 1, 0,
+                                BettingMode::Kelly, SkipPolicy::OneInTwo, 1.0, -1.0, 0};
+        goodSnipe.sideBetMin = 1.0;
+        goodSnipe.sideBetMax = 10.0;
+        auto sbDoSnipe = bustHigh.sideBets(R_NONE, goodSnipe);
+        check(sbDoSnipe.overrideSkip && sbDoSnipe.anyRecommended &&
+              sbDoSnipe.bustIt.signal == "SNIPE" &&
+              sbDoSnipe.combinedRoundEv > 0.0 && sbDoSnipe.jointLogGrowthGain > 0.0,
+              "Exact snipe accepts SKIP override when €1 main + Bust It yields net +EV and positive CRRA growth");
     }
 
     std::cout << "All " << g_passed << " verification checks passed!\n";

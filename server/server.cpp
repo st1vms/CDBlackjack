@@ -79,6 +79,18 @@ std::string sideBetJson(const bj::SideBetMetrics& m, double bankroll) {
     out += ",\"kellyUnits\":" + jsonNum(m.kellyUnits);
     out += ",\"kellyAmount\":" + jsonNum(m.kellyUnits * bankroll, 2);
     out += ",\"profitable\":" + std::string(m.profitable ? "true" : "false");
+    out += ",\"exactFullKelly\":" + jsonNum(m.exactFullKelly, 5);
+    out += ",\"quadFullKelly\":" + jsonNum(m.quadFullKelly, 5);
+    out += ",\"covWithMain\":" + jsonNum(m.covWithMain, 4);
+    out += ",\"corrWithMain\":" + jsonNum(m.corrWithMain, 4);
+    out += ",\"minEdgeToBet\":" + jsonNum(m.minEdgeToBet, 5);
+    out += ",\"maxSafeBet\":" + jsonNum(m.maxSafeBet, 2);
+    out += ",\"rawOptimalBet\":" + jsonNum(m.rawOptimalBet, 2);
+    out += ",\"recommendedBet\":" + jsonNum(m.recommendedBet, 2);
+    out += ",\"expectedProfit\":" + jsonNum(m.expectedProfit, 4);
+    out += ",\"logGrowthGain\":" + jsonNum(m.logGrowthGain, 6);
+    out += ",\"signal\":\"" + jsonEscape(m.signal) + "\"";
+    out += ",\"reason\":\"" + jsonEscape(m.reason) + "\"";
     out += "}";
     return out;
 }
@@ -119,6 +131,7 @@ std::string activeDevsJson(const std::vector<bj::ActiveDeviation>& devs) {
         out += ",\"gain\":" + jsonNum(d.evGain, 4);
         out += ",\"note\":\"" + jsonEscape(d.note) + "\"";
         out += ",\"ra\":" + std::string(d.isRiskAverse ? "true" : "false");
+        out += ",\"cat\":\"" + jsonEscape(d.category) + "\"";
         out += "}";
     }
     out += "]";
@@ -532,38 +545,58 @@ std::string buildTelemetryJson(const SessionState& st) {
     out += ",\"twentyOnePlus3\":" + sideBetJson(t.sideBets.twentyOnePlus3, bankroll);
     out += ",\"liveDealerBustProb\":" + jsonNum(t.sideBets.liveDealerBustProb);
     out += ",\"liveBustItEv\":" + jsonNum(t.sideBets.liveBustItEv);
+    out += ",\"bustProbPush\":" + jsonNum(t.sideBets.bustProbPush, 5);
     out += ",\"bustProb3c\":" + jsonNum(t.sideBets.bustProb3c, 5);
     out += ",\"bustProb4c\":" + jsonNum(t.sideBets.bustProb4c, 5);
     out += ",\"bustProb5c\":" + jsonNum(t.sideBets.bustProb5c, 5);
+    out += ",\"bustProb6c\":" + jsonNum(t.sideBets.bustProb6c, 5);
+    out += ",\"bustProb7c\":" + jsonNum(t.sideBets.bustProb7c, 5);
+    out += ",\"bustProb8Plus\":" + jsonNum(t.sideBets.bustProb8Plus, 5);
     out += ",\"bustProb6Plus\":" + jsonNum(t.sideBets.bustProb6Plus, 5);
     out += ",\"bustLowDensityDelta\":" + jsonNum(t.sideBets.bustLowDensityDelta, 4);
+    out += ",\"hot3Prob19\":" + jsonNum(t.sideBets.hot3Prob19, 5);
+    out += ",\"hot3Prob20\":" + jsonNum(t.sideBets.hot3Prob20, 5);
     out += ",\"hot3Prob19_20\":" + jsonNum(t.sideBets.hot3Prob19_20, 5);
+    out += ",\"hot3Prob21Unsuited\":" + jsonNum(t.sideBets.hot3Prob21Unsuited, 5);
+    out += ",\"hot3Prob21Suited\":" + jsonNum(t.sideBets.hot3Prob21Suited, 5);
     out += ",\"hot3Prob21\":" + jsonNum(t.sideBets.hot3Prob21, 5);
     out += ",\"hot3Prob777\":" + jsonNum(t.sideBets.hot3Prob777, 5);
     out += ",\"hot3FuelDensityDelta\":" + jsonNum(t.sideBets.hot3FuelDensityDelta, 4);
+    out += ",\"pairProbSuited\":" + jsonNum(t.sideBets.pairProbSuited, 5);
+    out += ",\"pairProbColored\":" + jsonNum(t.sideBets.pairProbColored, 5);
+    out += ",\"pairProbMixed\":" + jsonNum(t.sideBets.pairProbMixed, 5);
     out += ",\"p21Flush\":" + jsonNum(t.sideBets.p21Flush, 5);
     out += ",\"p21Straight\":" + jsonNum(t.sideBets.p21Straight, 5);
     out += ",\"p21Trips\":" + jsonNum(t.sideBets.p21Trips, 5);
     out += ",\"p21StraightFlush\":" + jsonNum(t.sideBets.p21StraightFlush, 5);
     out += ",\"p21SuitedTrips\":" + jsonNum(t.sideBets.p21SuitedTrips, 5);
+    out += ",\"covPair21Plus3\":" + jsonNum(t.sideBets.covPair21Plus3, 4);
+    out += ",\"covHot321Plus3\":" + jsonNum(t.sideBets.covHot321Plus3, 4);
+    out += ",\"covPairHot3\":" + jsonNum(t.sideBets.covPairHot3, 4);
     out += ",\"bestId\":\"" + jsonEscape(t.sideBets.bestSideBetId) + "\"";
     out += ",\"bestName\":\"" + jsonEscape(t.sideBets.bestSideBetName) + "\"";
     out += ",\"bestEv\":" + jsonNum(t.sideBets.bestSideBetEv);
     out += ",\"bestKelly\":" + jsonNum(t.sideBets.bestSideBetKelly);
     out += ",\"bestKellyAmount\":" + jsonNum(t.sideBets.bestSideBetKelly * bankroll, 2);
-    bool sbOverrideSkip = t.preRound.bustItOverrideSkip ||
-                          (t.preRound.shouldSkip && t.sideBets.anySideBetProfitable &&
-                           t.sideBets.bestSideBetKelly > 0.0 &&
-                           ((t.preRound.edge + t.sideBets.bestSideBetEv) > 0.005));
     out += ",\"anyProfitable\":" + std::string(t.sideBets.anySideBetProfitable ? "true" : "false");
-    out += ",\"overrideSkip\":" + std::string(sbOverrideSkip ? "true" : "false");
-    out += ",\"combinedEv\":" + jsonNum(t.preRound.edge + t.sideBets.bestSideBetEv, 4);
+    out += ",\"anyRecommended\":" + std::string(t.sideBets.anyRecommended ? "true" : "false");
+    out += ",\"overrideSkip\":" + std::string((t.sideBets.overrideSkip || t.preRound.bustItOverrideSkip) ? "true" : "false");
+    out += ",\"totalRecommendedBet\":" + jsonNum(t.sideBets.totalRecommendedBet, 2);
+    out += ",\"totalExpectedProfit\":" + jsonNum(t.sideBets.totalExpectedProfit, 4);
+    out += ",\"combinedRoundEv\":" + jsonNum(t.sideBets.combinedRoundEv, 4);
+    out += ",\"combinedRoundSd\":" + jsonNum(t.sideBets.combinedRoundSd, 3);
+    out += ",\"jointLogGrowthGain\":" + jsonNum(t.sideBets.jointLogGrowthGain, 6);
+    out += ",\"effectiveSbMin\":" + jsonNum(t.sideBets.effectiveSbMin, 2);
+    out += ",\"effectiveSbMax\":" + jsonNum(t.sideBets.effectiveSbMax, 2);
+    out += ",\"combinedEv\":" + jsonNum(t.sideBets.combinedRoundEv, 4);
     out += "}";
 
     out += ",\"kellyFraction\":" + jsonNum(st.betting.kellyFraction, 2);
     out += ",\"bankroll\":" + jsonNum(st.betting.bankroll, 2);
     out += ",\"minBet\":" + jsonNum(st.betting.minBet, 2);
     out += ",\"maxBet\":" + jsonNum(st.betting.maxBet, 2);
+    out += ",\"sideBetMin\":" + jsonNum(st.betting.sideBetMin, 2);
+    out += ",\"sideBetMax\":" + jsonNum(st.betting.sideBetMax, 2);
     out += ",\"penetration\":" + jsonNum(st.betting.penetration, 2);
     out += ",\"bettingMode\":\"" + std::string(bj::bettingModeName(st.betting.bettingMode)) + "\"";
     out += ",\"skipPolicy\":\"" + std::string(bj::skipPolicyName(st.betting.skipPolicy)) + "\"";
@@ -619,8 +652,11 @@ std::string buildTelemetryJson(const SessionState& st) {
     out += ",\"insEv0Tens\":" + jsonNum(grid.insEv0Tens);
     out += ",\"insEv1Ten\":" + jsonNum(grid.insEv1Ten);
     out += ",\"insEv2Tens\":" + jsonNum(grid.insEv2Tens);
+    out += ",\"insCondSplit\":" + std::string(grid.insCondSplit ? "true" : "false");
     out += ",\"preDeal\":" + std::string(grid.preDealMode ? "true" : "false");
     out += ",\"deviationCount\":" + std::to_string(grid.deviationCount);
+    out += ",\"charlieDeviationCount\":" + std::to_string(grid.charlieDeviationCount);
+    out += ",\"cdSplitDeviationCount\":" + std::to_string(grid.cdSplitDeviationCount);
     out += ",\"activeDeviations\":" + activeDevsJson(grid.activeDeviations);
     out += ",\"hard\":" + gridRowsJson(grid.hard);
     out += ",\"soft\":" + gridRowsJson(grid.soft);
@@ -1080,6 +1116,12 @@ int main(int argc, char** argv) {
                 if (jsonGetDouble(msg, "maxBet", dval) && dval >= 0.0) {
                     state->betting.maxBet = std::max(state->betting.minBet, dval);
                 }
+                if (jsonGetDouble(msg, "sideBetMin", dval) && dval >= 0.0) {
+                    state->betting.sideBetMin = std::clamp(dval, 0.0, 10000.0);
+                }
+                if (jsonGetDouble(msg, "sideBetMax", dval) && dval >= 0.0) {
+                    state->betting.sideBetMax = std::clamp(dval, 0.0, 100000.0);
+                }
                 if (jsonGetDouble(msg, "penetration", dval)) {
                     state->betting.penetration = std::clamp(dval, 0.25, 0.90);
                 }
@@ -1108,6 +1150,14 @@ int main(int argc, char** argv) {
                 double maxB;
                 if (jsonGetDouble(msg, "maxBet", maxB) && maxB >= 0.0) {
                     state->betting.maxBet = std::max(state->betting.minBet, maxB);
+                }
+                double sbMinV;
+                if (jsonGetDouble(msg, "sideBetMin", sbMinV) && sbMinV >= 0.0) {
+                    state->betting.sideBetMin = std::clamp(sbMinV, 0.0, 10000.0);
+                }
+                double sbMaxV;
+                if (jsonGetDouble(msg, "sideBetMax", sbMaxV) && sbMaxV >= 0.0) {
+                    state->betting.sideBetMax = std::clamp(sbMaxV, 0.0, 100000.0);
                 }
                 double pen;
                 if (jsonGetDouble(msg, "penetration", pen)) {
@@ -1171,6 +1221,8 @@ int main(int argc, char** argv) {
                 state->betting.wongOutEdge = -0.008;  // Smart Adaptive cold-shoe exit
                 state->betting.wongOutAdaptive = true;
                 state->betting.combineBustIt = true;
+                state->betting.sideBetMin = 0.0;
+                state->betting.sideBetMax = 0.0;
                 state->betting.consecSkips = 0;
             } else if (type == "round_outcome") {
                 std::string result;

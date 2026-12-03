@@ -2237,6 +2237,159 @@ function testSplitHandShearAndDimmedPeer(ctx) {
         );
         console.log('  [PASS] Fast Center Hole recognition verified (90ms slide, 1-frame crisp rescue, 90ms back-to-back distinct card)');
     }
+
+    // 21. Dealer Finger Occlusion Immunity on Physical Hole Cards (5♦, 10♦, 9♣ + Clean Card Non-Regression + Live stepHole)
+    {
+        // 21a. Color predicate separation across cool-lit rosy skin, warm peach/tan/brown skin, crimson ink, paper, felt, black ink
+        assert.strictEqual(M.isDealerFingerSkin(206, 145, 142), true, 'Cool-lit rosy dealer skin must match');
+        assert.strictEqual(M.isDealerFingerSkin(208, 131, 131), true, 'Rosy studio fingertip must match');
+        assert.strictEqual(M.isDealerFingerSkin(145, 81, 78), true, 'Shaded rosy dealer finger must match');
+        assert.strictEqual(M.isDealerFingerSkin(196, 148, 128), true, 'Warm peach dealer skin must match');
+        assert.strictEqual(M.isDealerFingerSkin(120, 82, 66), true, 'Darker brown dealer skin must match');
+        assert.strictEqual(M.isDealerFingerSkin(210, 38, 42), false, 'Crimson red card ink must NEVER match');
+        assert.strictEqual(M.isDealerFingerSkin(170, 58, 60), false, 'Dimmed crimson red ink must NEVER match');
+        assert.strictEqual(M.isDealerFingerSkin(242, 242, 244), false, 'White card paper must NEVER match');
+        assert.strictEqual(M.isDealerFingerSkin(236, 232, 222), false, 'Warm off-white paper must NEVER match');
+        assert.strictEqual(M.isDealerFingerSkin(220, 201, 190), false, 'Warm-tinted card paper edge must NEVER match');
+        assert.strictEqual(M.isDealerFingerSkin(85, 77, 72), false, 'Dark table felt must NEVER match');
+        assert.strictEqual(M.isDealerFingerSkin(106, 77, 73), false, 'Warm dark felt border must NEVER match');
+        assert.strictEqual(M.isDealerFingerSkin(115, 100, 90), false, 'Light brown felt border must NEVER match');
+        assert.strictEqual(M.isDealerFingerSkin(28, 30, 34), false, 'Black card ink must NEVER match');
+
+        // Helper: draw 4-corner physical Hole card (upright top-left rank + top-right suit, 180°-rotated bottom-right rank + bottom-left suit)
+        const stampRank180 = (rgba, w, h, x0, y0, rank, scale, col) => {
+            const drawRotBmp = (bmp, ox, oy) => {
+                const rows = bmp.length, cols = bmp[0].length;
+                for (let r = 0; r < rows; r++) {
+                    for (let c = 0; c < cols; c++) {
+                        if (bmp[rows - 1 - r][cols - 1 - c] === '1') {
+                            fillRect(rgba, w, h, ox + c * scale, oy + r * scale, scale, scale, col);
+                        }
+                    }
+                }
+            };
+            if (rank === '10') {
+                // Upright '10' has '1' left, '0' right -> rotated 180° has '0' left, '1' right!
+                drawRotBmp(GLYPH_5X7['0'], x0, y0);
+                drawRotBmp(GLYPH_5X7['1'], x0 + 5 * scale, y0);
+            } else {
+                drawRotBmp(GLYPH_5X7[rank], x0, y0);
+            }
+        };
+        const stampSuitPip180 = (rgba, w, h, cx, cy, radius, suit, col) => {
+            const tmpS = Math.ceil(radius * 2 + 6);
+            const tmp = createRgba(tmpS, tmpS, [0, 0, 0]);
+            const half = Math.floor(tmpS / 2);
+            stampSuitPip(tmp, tmpS, tmpS, half, half, radius, suit, [255, 255, 255]);
+            for (let y = 0; y < tmpS; y++) {
+                for (let x = 0; x < tmpS; x++) {
+                    if (tmp[(y * tmpS + x) * 4] > 128) {
+                        const px = Math.round(cx + (half - x));
+                        const py = Math.round(cy + (half - y));
+                        if (px >= 0 && px < w && py >= 0 && py < h) {
+                            const i = (py * w + px) * 4;
+                            rgba[i] = col[0]; rgba[i + 1] = col[1]; rgba[i + 2] = col[2]; rgba[i + 3] = 255;
+                        }
+                    }
+                }
+            }
+        };
+        const makePhysicalHoleCard = (rank, suit, fingerOpts) => {
+            const hw = 96, hh = 96;
+            const buf = createRgba(hw, hh, [76, 66, 58]); // realistic warm dark-brown Evolution table felt
+            const cx = 24, cy = 20, cw = 46, ch = 56;
+            fillRect(buf, hw, hh, cx, cy, cw, ch, [238, 236, 234]);
+            const isRed = (suit === 'H' || suit === 'D');
+            const ink = isRed ? [208, 36, 42] : [26, 28, 34];
+            if (!fingerOpts || !fingerOpts.hideTopLeft) {
+                stampRank(buf, hw, hh, cx + 4, cy + 4, rank, 2, ink);
+            }
+            stampSuitPip(buf, hw, hh, cx + cw - 11, cy + 12, 5.8, suit, ink);
+            if (!fingerOpts || !fingerOpts.hideBottom) {
+                stampSuitPip180(buf, hw, hh, cx + 11, cy + ch - 12, 5.8, suit, ink);
+                const brW = rank === '10' ? 18 : 10;
+                stampRank180(buf, hw, hh, cx + cw - brW - 4, cy + ch - 18, rank, 2, ink);
+            }
+            if (fingerOpts && fingerOpts.fingerOverTopLeft) {
+                // Dealer finger shaft entering from above the top card border (y = 0..cy+18)
+                fillRect(buf, hw, hh, cx + 2, 0, 18, cy + 16, [206, 145, 142]);
+                // Rosy studio fingertip + paler pink nail tip covering the top-left rank!
+                fillRect(buf, hw, hh, cx + 4, cy + 14, 15, 7, [212, 156, 154]);
+                fillRect(buf, hw, hh, cx + 6, cy + 19, 10, 4, [218, 174, 172]);
+            }
+            if (fingerOpts && fingerOpts.partialFingerOverTopLeft) {
+                // Covers upper 75% of top-left rank, leaving a corrupted bottom sliver peeking out
+                fillRect(buf, hw, hh, cx + 2, 0, 19, cy + 12, [204, 140, 138]);
+                fillRect(buf, hw, hh, cx + 5, cy + 11, 14, 4, [214, 160, 158]);
+            }
+            return { rgba: buf, w: hw, h: hh };
+        };
+
+        const cfgFinger = M.mergeConfig('infinite', {
+            tracker: { holeConfirmFrames: 2, holeSettleMs: 50, holeEmptyClearMs: 180, holeCooldownMs: 600, holeEmitDelayMs: 600, motionMeanMax: 2.5 }
+        });
+
+        // 21b. Exact user scenario: 5♦ with dealer fingertip covering top-left -> MUST detect exact 5D via bottom-right 180° fallback!
+        const f5D = makePhysicalHoleCard('5', 'D', { fingerOverTopLeft: true });
+        const d5D = M.detectInfiniteHoleZone(f5D.rgba, f5D.w, f5D.h, hydratedInf, cfgFinger, {});
+        assert(d5D && d5D.card, 'Finger-occluded 5♦ in Hole must still detect a valid card');
+        assert.strictEqual(`${d5D.card.rank}${d5D.card.suit}`, '5D', `Finger-occluded 5♦ must classify as 5D (not 10D!), got ${d5D.card.rank}${d5D.card.suit}`);
+        assert.strictEqual(d5D.card.feats.rankInverted, true, 'Finger-occluded 5♦ must fall back to bottom-right 180°-rotated rank');
+
+        // 21c. 10♦ with dealer finger partially covering top-left (leaving a sliver of '10' peeking out) -> MUST still classify exact 10D via bottom-right!
+        const f10D = makePhysicalHoleCard('10', 'D', { partialFingerOverTopLeft: true });
+        const d10D = M.detectInfiniteHoleZone(f10D.rgba, f10D.w, f10D.h, hydratedInf, cfgFinger, {});
+        assert(d10D && d10D.card, 'Partially finger-occluded 10♦ in Hole must detect a valid card');
+        assert.strictEqual(`${d10D.card.rank}${d10D.card.suit}`, '10D', `Partially finger-occluded 10♦ must classify as 10D, got ${d10D.card.rank}${d10D.card.suit}`);
+        assert.strictEqual(d10D.card.feats.rankInverted, true, 'Partially finger-occluded 10♦ must fall back to bottom-right 180°-rotated rank');
+
+        // 21d. Black card (9♣) with dealer finger covering top-left -> MUST classify exact 9C via bottom-right 180° fallback!
+        const f9C = makePhysicalHoleCard('9', 'C', { fingerOverTopLeft: true });
+        const d9C = M.detectInfiniteHoleZone(f9C.rgba, f9C.w, f9C.h, hydratedInf, cfgFinger, {});
+        assert(d9C && d9C.card, 'Finger-occluded black 9♣ in Hole must detect a valid card');
+        assert.strictEqual(`${d9C.card.rank}${d9C.card.suit}`, '9C', `Finger-occluded 9♣ must classify as 9C, got ${d9C.card.rank}${d9C.card.suit}`);
+        assert.strictEqual(d9C.card.feats.rankInverted, true, 'Finger-occluded 9♣ must fall back to bottom-right 180°-rotated rank');
+
+        // 21e. Clean cards (5♦ & 7♠) on warm brown felt WITHOUT finger -> MUST keep upright top-left rank (rankInverted=false)!
+        const c5D = makePhysicalHoleCard('5', 'D', {});
+        const dc5D = M.detectInfiniteHoleZone(c5D.rgba, c5D.w, c5D.h, hydratedInf, cfgFinger, {});
+        assert(dc5D && dc5D.card && `${dc5D.card.rank}${dc5D.card.suit}` === '5D' && dc5D.card.feats.rankInverted === false,
+            `Clean 5♦ must use top-left upright rank, got ${dc5D && dc5D.card ? dc5D.card.rank + dc5D.card.suit + ' inv=' + dc5D.card.feats.rankInverted : 'null'}`);
+        const c7S = makePhysicalHoleCard('7', 'S', {});
+        const dc7S = M.detectInfiniteHoleZone(c7S.rgba, c7S.w, c7S.h, hydratedInf, cfgFinger, {});
+        assert(dc7S && dc7S.card && `${dc7S.card.rank}${dc7S.card.suit}` === '7S' && dc7S.card.feats.rankInverted === false,
+            `Clean 7♠ must use top-left upright rank, got ${dc7S && dc7S.card ? dc7S.card.rank + dc7S.card.suit + ' inv=' + dc7S.card.feats.rankInverted : 'null'}`);
+
+        // 21f. Half-slid card where finger covers top-left AND bottom-right is not yet visible -> MUST NOT hallucinate rank from suit pip!
+        const halfOccl = makePhysicalHoleCard('5', 'D', { fingerOverTopLeft: true, hideBottom: true });
+        const dHalf = M.detectInfiniteHoleZone(halfOccl.rgba, halfOccl.w, halfOccl.h, hydratedInf, cfgFinger, {});
+        assert(!dHalf || !dHalf.card, `Half-slid card with both rank corners hidden must not hallucinate rank from ♦ pip, got ${dHalf && dHalf.card ? dHalf.card.rank + dHalf.card.suit : 'null'}`);
+
+        // 21g. Live stepHole() sequence: 5♦ enters with finger on top-left -> finger lifts off -> card exits => emits ONLY ['5D'] (0 phantom 10D, 0 duplicate!)
+        const trkF = M.createInfiniteSlotTracker(() => cfgFinger, () => hydratedInf);
+        const emptyF = createRgba(96, 96, [76, 66, 58]);
+        let tNow = 2000;
+        const fEmits = [];
+        const stepF = (buf, dt) => {
+            tNow += dt;
+            const res = trkF.stepHole(buf, 96, 96, tNow, {});
+            if (Array.isArray(res) && res.length) fEmits.push(...res.map(c => `${c.rank}${c.suit}`));
+        };
+        stepF(emptyF, 30);
+        stepF(emptyF, 30);
+        // Finger covers top-left of 5♦ on initial entry frames
+        for (let i = 0; i < 4; i++) stepF(f5D.rgba, 30);
+        // Dealer lifts finger -> clean 5♦ visible
+        for (let i = 0; i < 4; i++) stepF(c5D.rgba, 30);
+        // Card leaves Hole -> empty felt + delay flush
+        for (let i = 0; i < 30; i++) stepF(emptyF, 30);
+        assert.deepStrictEqual(
+            fEmits,
+            ['5D'],
+            `Live stepHole() across finger-entry -> finger-lift of 5♦ must emit ONLY ['5D'], got ${JSON.stringify(fEmits)}`
+        );
+        console.log('  [PASS] Dealer finger occlusion immunity verified (5♦/10♦/9♣ 180° bottom-right fallback, clean card non-regression, live stepHole 0 phantom/dup)');
+    }
 }
 
 async function testBackgroundLiveFrameBridge() {

@@ -375,6 +375,22 @@
         return (gb / Math.max(1, rb)) >= 0.34;
     }
 
+    // Filters dealer fingers/hands/skin entering physical felt cards (covers both cool-lit fair/rosy
+    // studio skin where G ≈ B and warm peach/tan/olive/brown skin where G > B), while strictly
+    // rejecting dark table felt (R < 112, Lum < 86, or redness < 32), white/warm card paper
+    // (redness < 32 or Lum > 205), black card ink (R < 112), and deep crimson ink (G/R < 0.50 or redness > 88).
+    function isDealerFingerSkin(r, g, b) {
+        if (r < 112) return false;
+        const maxGB = g > b ? g : b;
+        const redness = r - maxGB;
+        if (redness < 32 || redness > 88) return false;
+        const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+        if (lum < 86 || lum > 205) return false;
+        if (g < r * 0.50 || b < r * 0.42) return false;
+        if (g < b - 10) return false;
+        return true;
+    }
+
     function isWhitePaper(r, g, b, lumMin, satMax) {
         const lum = 0.299 * r + 0.587 * g + 0.114 * b;
         if (lum < lumMin) return false;
@@ -909,6 +925,98 @@
             }
         }
 
+        // Build border-entering dealer-finger / skin occlusion mask on physical felt zones (Hole, Classic felt)
+        // so a dealer's fingertip entering from the top/left/right edge over the top-left corner of a card
+        // (e.g. sliding a 5♦, 10♦, 3♥, or 9♣ into the center Hole) is NEVER mistaken for red or black card ink,
+        // allowing automatic 180° fallback to the unobstructed bottom-right corner — while strictly NEVER firing
+        // on clean cards' interior blurred red digits, warm paper, or dark brown table felt!
+        const isPhysicalZone = (zoneKey === 'hole' || zoneKey === 'dealerFelt' || zoneKey === 'seat');
+        const skinOccluded = sharedScratch.u8('ef_skin', area);
+        let skinCount = 0;
+        let topLeftSkinCount = 0;
+        let wX0 = rw, wY0 = rh, wX1 = -1, wY1 = -1;
+        if (isPhysicalZone) {
+            for (let ly = 0; ly < rh; ly++) {
+                const ro = ly * rw;
+                for (let lx = 0; lx < rw; lx++) {
+                    if (whiteMask[ro + lx]) {
+                        if (lx < wX0) wX0 = lx;
+                        if (lx > wX1) wX1 = lx;
+                        if (ly < wY0) wY0 = ly;
+                        if (ly > wY1) wY1 = ly;
+                    }
+                }
+            }
+            if (wX1 < wX0) { wX0 = 0; wY0 = 0; wX1 = rw - 1; wY1 = rh - 1; }
+
+            // Seed ONLY from dealer fingers entering across the top, left, or right outer border
+            // (never the bottom border where clean Hole cards frequently have clipped inverted red digits!)
+            const sqx = sharedScratch.i32('ef_sqx', area);
+            const sqy = sharedScratch.i32('ef_sqy', area);
+            let sHead = 0, sTail = 0;
+            for (let ly = 0; ly < rh; ly++) {
+                const isTopBorder = (ly <= 2);
+                const isBotBorder = (ly >= rh - 3);
+                const y = y0 + ly;
+                for (let lx = 0; lx < rw; lx++) {
+                    if (!isTopBorder && lx > 1 && lx < rw - 2) continue;
+                    if (isBotBorder && !isTopBorder) continue;
+                    const p = ly * rw + lx;
+                    if (whiteMask[p]) continue;
+                    const idx = (y * lw + (x0 + lx)) * 4;
+                    const r = localRgba[idx], g = localRgba[idx + 1], b = localRgba[idx + 2];
+                    if (isDealerFingerSkin(r, g, b)) {
+                        skinOccluded[p] = 1;
+                        sqx[sTail] = lx; sqy[sTail] = ly; sTail++;
+                    }
+                }
+            }
+            const minBorderSeeds = Math.max(4, Math.min(8, Math.round(Math.min(rw, rh) * 0.14)));
+            if (sTail >= minBorderSeeds) {
+                skinCount = sTail;
+                // 8-connected BFS flood-fill from verified border-entering finger skin into contiguous
+                // skin + pale-pink fingernail/tip pixels (stops dead at crisp white paper, deep crimson
+                // ink G/R < 0.52 or redness > 88, and dark black ink R < 112).
+                const sdx = [-1, 0, 1, -1, 1, -1, 0, 1];
+                const sdy = [-1, -1, -1, 0, 0, 1, 1, 1];
+                while (sHead < sTail) {
+                    const cx = sqx[sHead], cy = sqy[sHead]; sHead++;
+                    for (let d = 0; d < 8; d++) {
+                        const nx = cx + sdx[d], ny = cy + sdy[d];
+                        if (nx < 0 || nx >= rw || ny < 0 || ny >= rh) continue;
+                        const np = ny * rw + nx;
+                        if (skinOccluded[np] || whiteMask[np]) continue;
+                        const idx = ((y0 + ny) * lw + (x0 + nx)) * 4;
+                        const r = localRgba[idx], g = localRgba[idx + 1], b = localRgba[idx + 2];
+                        const maxGB = g > b ? g : b;
+                        const redness = r - maxGB;
+                        const isContiguousSkin = isDealerFingerSkin(r, g, b) ||
+                            (r >= 112 && g >= r * 0.52 && b >= r * 0.44 && g >= b - 12 &&
+                             redness >= 12 && redness <= 88 && lums[np] < paperLum - 6);
+                        if (isContiguousSkin) {
+                            skinOccluded[np] = 1;
+                            skinCount++;
+                            sqx[sTail] = nx; sqy[sTail] = ny; sTail++;
+                        }
+                    }
+                }
+                const cardW = Math.max(1, wX1 - wX0 + 1);
+                const cardH = Math.max(1, wY1 - wY0 + 1);
+                const tlX1 = Math.min(rw, wX0 + Math.max(1, Math.floor(cardW * 0.52)));
+                const tlY1 = Math.min(rh, wY0 + Math.max(1, Math.floor(cardH * 0.48)));
+                for (let ly = wY0; ly < tlY1; ly++) {
+                    const ro = ly * rw;
+                    for (let lx = wX0; lx < tlX1; lx++) {
+                        if (skinOccluded[ro + lx]) topLeftSkinCount++;
+                    }
+                }
+            } else if (sTail > 0) {
+                for (let k = 0; k < sTail; k++) skinOccluded[sqy[k] * rw + sqx[k]] = 0;
+            }
+        }
+        const tlCardArea = Math.max(1, Math.floor(Math.max(1, wX1 - wX0 + 1) * 0.52) * Math.floor(Math.max(1, wY1 - wY0 + 1) * 0.48));
+        const topLeftSkinFrac = skinCount > 0 ? (topLeftSkinCount / tlCardArea) : 0;
+
         // Measure ink & chroma
         let redInk = 0, blackInk = 0, sumRedness = 0, sumSat = 0, inkPxCount = 0;
         let edgeGradSum = 0;
@@ -921,6 +1029,7 @@
                     edgeGradSum += Math.abs(lums[p] - lums[p - 1]) + Math.abs(lums[p] - lums[p - rw]);
                 }
                 if (!cardInterior[p]) continue;
+                if (isPhysicalZone && skinOccluded[p]) continue;
                 const x = x0 + lx;
                 if (localExcl &&
                     x >= localExcl.x && x < localExcl.x + localExcl.w &&
@@ -992,6 +1101,7 @@
             for (let lx = 0; lx < rw; lx++) {
                 const p = ly * rw + lx;
                 if (!cardInterior[p]) continue;
+                if (isPhysicalZone && skinOccluded[p]) continue;
                 const x = x0 + lx;
                 if (localExcl &&
                     x >= localExcl.x && x < localExcl.x + localExcl.w &&
@@ -1058,6 +1168,22 @@
         }
 
         if (!o.forceExtract && blobs.length === 0) return null;
+
+        const skinTouchPad = Math.max(2, Math.min(5, Math.round(Math.min(rw, rh) * 0.08)));
+        const blobTouchesSkin = (b) => {
+            if (!isPhysicalZone || skinCount === 0 || !b) return false;
+            const sx0 = Math.max(wX0, b.bx0 - skinTouchPad);
+            const sy0 = Math.max(wY0, b.by0 - skinTouchPad);
+            const sx1 = Math.min(wX1, b.bx1 + skinTouchPad);
+            const sy1 = Math.min(wY1, b.by1 + skinTouchPad);
+            for (let ly = sy0; ly <= sy1; ly++) {
+                const ro = ly * rw;
+                for (let lx = sx0; lx <= sx1; lx++) {
+                    if (skinOccluded[ro + lx]) return true;
+                }
+            }
+            return false;
+        };
 
         const zoneAnchor = o.customAnchors || (cfg.anchors && cfg.anchors[zoneKey]) || null;
         const isNarrowStrip = (rw < rh * 0.58);
@@ -1254,35 +1380,53 @@
         }
 
         if (!rankBox && blobs.length > 0) {
+            // Check whether a clean unobstructed bottom-right 180°-rotated rank exists so a
+            // finger-occluded top-left corner automatically falls back to the clean bottom-right corner!
+            const hasCleanBottomRight = isPhysicalZone && !isNarrowStrip && skinCount > 0 && blobs.some(b => {
+                const cx = 0.5 * (b.bx0 + b.bx1), cy = 0.5 * (b.by0 + b.by1);
+                return cx >= rw * 0.45 && cy >= rh * 0.48 &&
+                    b.bh >= Math.max(5, rh * 0.12) && b.bh <= rh * 0.68 &&
+                    !blobTouchesSkin(b);
+            });
+
             // Find primary top-left rank glyph blob (allowing narrow '1' of '10' with bw >= 2!)
             let primary = null;
             let bestScore = -1e9;
-            for (const b of blobs) {
-                if (b.by0 > rh * 0.48) continue;
-                if (!isNarrowStrip && b.bx0 > rw * 0.52) continue;
-                if (b.bh < Math.max(5, rh * 0.12) || b.bh > rh * 0.68) continue;
-                const sc = -b.by0 * 1.8 - b.bx0 * 1.3 + Math.min(18, b.bh) * 0.9;
-                if (sc > bestScore) {
-                    bestScore = sc;
-                    primary = b;
+            if (!(hasCleanBottomRight && topLeftSkinFrac >= 0.14)) {
+                for (const b of blobs) {
+                    if (b.by0 > rh * 0.48) continue;
+                    if (!isNarrowStrip && (b.bx0 > rw * 0.48 || 0.5 * (b.bx0 + b.bx1) > rw * 0.54)) continue;
+                    if (b.bh < Math.max(5, rh * 0.12) || b.bh > rh * 0.68) continue;
+                    if (hasCleanBottomRight && blobTouchesSkin(b)) continue;
+                    const sc = -b.by0 * 1.8 - b.bx0 * 1.3 + Math.min(18, b.bh) * 0.9;
+                    if (sc > bestScore) {
+                        bestScore = sc;
+                        primary = b;
+                    }
                 }
             }
             if (!primary && !isNarrowStrip) {
-                // Top-left is covered (e.g., card buried under a hit/bust card above-left):
+                // Top-left is covered (e.g., dealer finger or hit/bust card above-left):
                 // fall back to the bottom-right 180°-rotated rank corner before picking a top-right suit pip!
                 let brScore = -1e9;
                 for (const b of blobs) {
                     const cx = 0.5 * (b.bx0 + b.bx1), cy = 0.5 * (b.by0 + b.by1);
                     if (cx < rw * 0.45 || cy < rh * 0.48) continue;
                     if (b.bh < Math.max(5, rh * 0.12) || b.bh > rh * 0.68) continue;
-                    const sc = b.by1 * 1.5 + b.bx1 * 1.2 + Math.min(18, b.bh) * 0.9;
+                    const skinPen = blobTouchesSkin(b) ? -20 : 0;
+                    const sc = b.by1 * 1.5 + b.bx1 * 1.2 + Math.min(18, b.bh) * 0.9 + skinPen;
                     if (sc > brScore) {
                         brScore = sc;
                         primary = b;
                     }
                 }
             }
-            if (!primary) primary = blobs[0];
+            if (!primary) {
+                // If a dealer finger covered the top-left corner AND no unobstructed bottom-right rank
+                // exists yet (e.g. card only halfway into the Hole), do NOT hallucinate a rank from a suit pip!
+                if (isPhysicalZone && !isNarrowStrip && skinCount > 0 && !o.forceExtract) return null;
+                primary = blobs[0];
+            }
             let rx0 = primary.bx0, ry0 = primary.by0, rx1 = primary.bx1, ry1 = primary.by1;
             rankBlobCount = 1;
             rankHoleCount = primary.holes;
@@ -1472,8 +1616,9 @@
                 if (posScore < 0) continue;
 
                 const holePen = b.holes === 1 ? -0.6 : 0;
+                const skinPipPen = blobTouchesSkin(b) ? -5.0 : 0;
                 const sqScore = 1.0 - Math.abs(aspect - 0.96);
-                const sc = posScore + sqScore + Math.min(0.6, b.area / 110) + holePen;
+                const sc = posScore + sqScore + Math.min(0.6, b.area / 110) + holePen + skinPipPen;
                 if (sc > bestPipScore) {
                     bestPipScore = sc;
                     bestPip = b;
@@ -5079,6 +5224,7 @@
                 const r = rgba[i], g = rgba[i + 1], b = rgba[i + 2];
                 const lum = pixelLum(r, g, b);
                 if (r > g && (r - b) > 28 && lum < 208) continue;
+                if (isDealerFingerSkin(r, g, b)) continue;
                 if (isGoldCoinOrSparkle(r, g, b)) continue;
                 if (isWhitePaper(r, g, b, holeLumMin, holeSatMax)) {
                     mask[y * w + x] = 1;
@@ -6975,6 +7121,7 @@
         rectSumIntegral,
         measureFastMotion,
         isGoldCoinOrSparkle,
+        isDealerFingerSkin,
         normalizeVec,
         l2Normalize,
         nccScore,

@@ -5991,8 +5991,64 @@
             const cooldownMs = tr.sameCardCooldownMs || 900;
             const nccMin = tr.sameSlotNccMin || 0.60;
 
-            const commitOverlaySlot = (sl, cardRef) => {
+            const commitOverlaySlot = (sl, cardRef, activeUsedSlotIdx, activeCardsCount) => {
                 if (!sl || sl.confirmed) return;
+                const suitThresh = typeof tr.suitConfMin === 'number' ? tr.suitConfMin : 0.65;
+                const rankThresh = typeof tr.rankConfMin === 'number' ? tr.rankConfMin : 0.50;
+                let emitSuit = sl.suit;
+                if (SUITS.includes(emitSuit) && (sl.suitConf || 0) < suitThresh) emitSuit = sl.color || emitSuit;
+                const emitRank = (sl.rank && (sl.rankConf || 0) >= rankThresh) ? sl.rank : '';
+
+                // Orphaned-confirmed-slot anti-duplicate guard:
+                // If an already-confirmed slot of the EXACT same card is currently UNMATCHED in st.slots
+                // (e.g. Player Card #1 shifted left/down when Card #2/#3 arrived in rapid succession and
+                // temporarily missed a frame), relocate that confirmed slot instead of emitting a duplicate!
+                if (activeUsedSlotIdx) {
+                    const cc = cfg.colorCalib || {};
+                    let bestOrphanIdx = -1;
+                    let bestOrphanScore = -1e9;
+                    for (let oi = 0; oi < st.slots.length; oi++) {
+                        if (activeUsedSlotIdx.has(oi)) continue;
+                        const orp = st.slots[oi];
+                        if (!orp || orp === sl || !orp.confirmed || orp.color !== sl.color) continue;
+                        if (isDealerZone && sl.box.x > orp.box.x + Math.max(12, orp.box.w * 0.35)) continue;
+                        const bothR = !!(orp.rank && emitRank);
+                        const sameR = !!(bothR && orp.rank === emitRank);
+                        if (bothR && !sameR) continue;
+                        const orpFour = SUITS.includes(orp.suit);
+                        const slFour = SUITS.includes(emitSuit);
+                        const sameS = (orpFour && slFour && orp.suit === emitSuit);
+                        const compatS = sameS || !orpFour || !slFour ||
+                            (sameR && Math.min(orp.suitConf || 0, sl.suitConf || 0) < 0.90);
+                        if (!compatS) continue;
+
+                        const iouOrp = boxIoU(orp.box, sl.box);
+                        const shiftedOrNear = (
+                            iouOrp >= 0.08 ||
+                            (sl.box.x <= orp.box.x + Math.max(14, sl.box.w * 0.40) &&
+                             Math.abs(sl.box.y - orp.box.y) <= Math.max(24, sl.box.h * 1.25))
+                        );
+                        const orpPhysGone = !isConfirmedSlotPhysicallyPresent(rgba, w, h, orp.box, cc);
+                        if (!shiftedOrNear && !orpPhysGone) continue;
+
+                        const sc = (sameR ? 3.0 : 0) + (sameS ? 2.0 : 0.5) + iouOrp * 2.0 + (orpPhysGone ? 1.0 : 0);
+                        if (sc > bestOrphanScore) {
+                            bestOrphanScore = sc;
+                            bestOrphanIdx = oi;
+                        }
+                    }
+                    if (bestOrphanIdx >= 0) {
+                        const orp = st.slots[bestOrphanIdx];
+                        orp.box = sl.box;
+                        if (sl.appearanceHash) orp.appearanceHash = sl.appearanceHash;
+                        orp.lastSeenMs = nowMs;
+                        orp.latestCard = cardRef || sl.latestCard || orp.latestCard;
+                        activeUsedSlotIdx.add(bestOrphanIdx);
+                        sl._mergedIntoOrphan = true;
+                        return;
+                    }
+                }
+
                 sl.confirmed = true;
                 const isDup = st.recentCommitted.some(rc =>
                     (nowMs - rc.ts) < cooldownMs &&
@@ -6003,11 +6059,6 @@
                 );
                 if (isDup) return;
 
-                const suitThresh = typeof tr.suitConfMin === 'number' ? tr.suitConfMin : 0.65;
-                const rankThresh = typeof tr.rankConfMin === 'number' ? tr.rankConfMin : 0.50;
-                let emitSuit = sl.suit;
-                if (SUITS.includes(emitSuit) && (sl.suitConf || 0) < suitThresh) emitSuit = sl.color || emitSuit;
-                const emitRank = (sl.rank && (sl.rankConf || 0) >= rankThresh) ? sl.rank : '';
                 const finalCard = Object.assign({}, cardRef || sl.latestCard || {}, {
                     box: sl.box,
                     color: sl.color,
@@ -6021,28 +6072,36 @@
                     // FAST HOLE is exclusively the center Player barcode scanner (Dealer cards stay on the
                     // dealer's own upper felt row and never go through FAST HOLE during dealing).
                     // Scoping Hole dedup strictly to 'player' guarantees a Player 7♦ never suppresses a Dealer 7♦!
+                    // Check in strict FIFO / exact-first order (recentHoleEmits are older already-emitted cards,
+                    // pendingHoleEmits are newer waiting cards) so when 2 cards enter the Hole in ~2 seconds,
+                    // Card #1 confirming in Player consumes its own already-emitted recentHoleEmits entry
+                    // instead of stealing Card #2's pendingHoleEmits slot and duplicating Card #1!
                     const holeMemWin = Math.max(4800, tr.holeDedupWindowMs || 3800);
                     recentHoleEmits = recentHoleEmits.filter(rh => (nowMs - rh.ts) <= holeMemWin);
-                    let hIdx = pendingHoleEmits.findIndex(ph => doesCardMatchHole(finalCard, ph.card, false));
-                    if (hIdx < 0) hIdx = pendingHoleEmits.findIndex(ph => doesCardMatchHole(finalCard, ph.card, true));
-                    if (hIdx >= 0) {
-                        // Overlay confirmed before Hole timer expired -> absorb pending Hole emit (1-to-1 paired!)
-                        pendingHoleEmits.splice(hIdx, 1);
+                    let rIdx = recentHoleEmits.findIndex(rh => doesCardMatchHole(finalCard, rh.card, false));
+                    if (rIdx >= 0) {
+                        recentHoleEmits.splice(rIdx, 1);
+                        alreadyEmittedByHole = true;
                     } else {
-                        // Hole already emitted this exact Player card a moment ago -> consume 1 entry & suppress duplicate!
-                        let rIdx = recentHoleEmits.findIndex(rh => doesCardMatchHole(finalCard, rh.card, false));
-                        if (rIdx < 0) {
-                            rIdx = recentHoleEmits.findIndex(rh =>
-                                (nowMs - rh.ts) <= 2800 && doesCardMatchHole(finalCard, rh.card, true)
-                            );
-                        }
-                        if (rIdx >= 0) {
-                            recentHoleEmits.splice(rIdx, 1);
-                            alreadyEmittedByHole = true;
+                        let hIdx = pendingHoleEmits.findIndex(ph => doesCardMatchHole(finalCard, ph.card, false));
+                        if (hIdx >= 0) {
+                            // Overlay confirmed before Hole timer expired -> absorb pending Hole emit (1-to-1 paired!)
+                            pendingHoleEmits.splice(hIdx, 1);
                         } else {
-                            // Only record in recentPlayerCommits if NOT already paired with a Hole scan,
-                            // so a real 2nd 7♦ arriving shortly after in Hole is never falsely dropped!
-                            recentPlayerCommits.push({ card: finalCard, ts: nowMs });
+                            rIdx = recentHoleEmits.findIndex(rh => doesCardMatchHole(finalCard, rh.card, true));
+                            if (rIdx >= 0) {
+                                recentHoleEmits.splice(rIdx, 1);
+                                alreadyEmittedByHole = true;
+                            } else {
+                                hIdx = pendingHoleEmits.findIndex(ph => doesCardMatchHole(finalCard, ph.card, true));
+                                if (hIdx >= 0) {
+                                    pendingHoleEmits.splice(hIdx, 1);
+                                } else {
+                                    // Only record in recentPlayerCommits if NOT already paired with a Hole scan,
+                                    // so a real 2nd 7♦ arriving shortly after in Hole is never falsely dropped!
+                                    recentPlayerCommits.push({ card: finalCard, ts: nowMs });
+                                }
+                            }
                         }
                     }
                 }
@@ -6150,9 +6209,11 @@
             st.recentCommitted = st.recentCommitted.filter(rc => (nowMs - rc.ts) <= Math.max(cooldownMs, 4000));
 
             // Match detected `cards` to existing persistent `st.slots`!
-            // Pass 1: Global best-score-first proximity + appearance matching so an overlapping new
-            // adjacent same-color card (e.g. Dealer flips 9♦ next to narrowed A♦ strip, or 3♠ covers
-            // the right half of 10♣ causing a narrowed strip misread) NEVER spawns a duplicate!
+            // Pass 1A (CONFIRMED slots first) -> Pass 2 (CONFIRMED slot large-shift relocation) ->
+            // Pass 3 (UNCONFIRMED slots only for remaining cards):
+            // Matching confirmed slots strictly BEFORE unconfirmed slots guarantees that a transient
+            // 1-frame flicker on a shifted/covered Card #1 can NEVER spawn an unconfirmed slot that
+            // hijacks Card #1 away from its confirmed slot and re-emits a duplicate!
             const usedSlotIdx = new Set();
             const matchedSlotForCard = new Int32Array(cards.length).fill(-1);
 
@@ -6173,25 +6234,71 @@
                 }
             }
 
+            // On Player overlay, detect underneath cards (e.g. Card #1 whose top-right or top edge is
+            // overlapped by Card #2/#3) and unobstructed newly-dealt top-right cards of the same color,
+            // so Card #1 stays locked to its confirmed slot when it shifts left/down and Card #2 never steals it!
+            const playerHasOverlapCard = new Uint8Array(cards.length);
+            const playerIsTopRightOverSameColor = new Uint8Array(cards.length);
+            if (!isDealerZone && cards.length > 1) {
+                for (let ci = 0; ci < cards.length; ci++) {
+                    const c = cards[ci];
+                    for (let oi = 0; oi < cards.length; oi++) {
+                        if (oi === ci) continue;
+                        const o = cards[oi];
+                        const rightOrDiagOverlap = (
+                            o.box.x > c.box.x + c.box.w * 0.14 &&
+                            o.box.x < c.box.x + c.box.w * 1.15 &&
+                            o.box.y < c.box.y + c.box.h * 0.55 &&
+                            (o.box.y + o.box.h) > c.box.y - c.box.h * 0.30
+                        );
+                        const topStackOverlap = (
+                            Math.abs(o.box.x - c.box.x) <= c.box.w * 0.55 &&
+                            o.box.y < c.box.y - c.box.h * 0.20 &&
+                            (o.box.y + o.box.h) >= c.box.y - Math.max(8, c.box.h * 0.25)
+                        );
+                        if (rightOrDiagOverlap || topStackOverlap) {
+                            playerHasOverlapCard[ci] = 1;
+                            break;
+                        }
+                    }
+                }
+                for (let ci = 0; ci < cards.length; ci++) {
+                    if (playerHasOverlapCard[ci]) continue;
+                    const c = cards[ci];
+                    for (let oi = 0; oi < cards.length; oi++) {
+                        if (oi === ci || !playerHasOverlapCard[oi]) continue;
+                        const o = cards[oi];
+                        if (o.color !== c.color) continue;
+                        if (c.box.x > o.box.x + o.box.w * 0.14 &&
+                            c.box.x < o.box.x + o.box.w * 1.25 &&
+                            c.box.y < o.box.y + o.box.h * 0.35) {
+                            playerIsTopRightOverSameColor[ci] = 1;
+                            break;
+                        }
+                    }
+                }
+            }
+
             const pass1Pairs = [];
             const clippedSlotMatchFlags = new Uint8Array(cards.length);
             const dealerCoveredMatchFlags = new Uint8Array(cards.length);
+            const playerCoveredMatchFlags = new Uint8Array(cards.length);
             for (let ci = 0; ci < cards.length; ci++) {
                 const c = cards[ci];
                 for (let si = 0; si < st.slots.length; si++) {
                     const sl = st.slots[si];
-                    if (sl.color !== c.color) continue;
+                    if (!sl.confirmed || sl.color !== c.color) continue;
                     // Confirmed Dealer cards only stay in place or shift LEFT as new cards append on the right —
                     // a newly dealt card sitting >= 35% of card width to the RIGHT of sl (even an identical 8-deck card!)
                     // can NEVER claim sl's slot!
-                    if (isDealerZone && sl.confirmed && c.box.x > sl.box.x + Math.max(12, sl.box.w * 0.35)) continue;
+                    if (isDealerZone && c.box.x > sl.box.x + Math.max(12, sl.box.w * 0.35)) continue;
 
                     const iou = boxIoU(sl.box, c.box);
                     const dxNorm = Math.abs((sl.box.x + sl.box.w * 0.5) - (c.box.x + c.box.w * 0.5)) / Math.max(1, w);
                     const dyNorm = Math.abs((sl.box.y + sl.box.h * 0.5) - (c.box.y + c.box.h * 0.5)) / Math.max(1, h);
-                    const maxDxNorm = (isDealerZone && sl.confirmed && dealerHasRightCard[ci]) ? 0.48 : 0.34;
-                    // Allow horizontal shift up to 34% (or 48% for covered Dealer strips) and vertical up to 24%
-                    if (iou < 0.05 && (dxNorm > maxDxNorm || dyNorm > 0.24)) continue;
+                    const maxDxNorm = ((isDealerZone && dealerHasRightCard[ci]) || (!isDealerZone && playerHasOverlapCard[ci])) ? 0.48 : 0.34;
+                    // Allow horizontal shift up to 34% (or 48% for covered Dealer/Player cards) and vertical up to 28%
+                    if (iou < 0.05 && (dxNorm > maxDxNorm || dyNorm > 0.28)) continue;
 
                     // Detect a top-clipped or in-place occluded sub-box sitting inside an already-confirmed
                     // Player card slot (e.g. LOSE/BUST overlay clipping top of Card #1 on Normal or Split hands):
@@ -6204,7 +6311,7 @@
                     const cInsideSl = interArea / Math.max(1, c.box.w * c.box.h);
                     const sameBottomLeft = Math.abs(c.box.x - sl.box.x) <= Math.max(8, sl.box.w * 0.28) &&
                         Math.abs((c.box.y + c.box.h) - (sl.box.y + sl.box.h)) <= Math.max(8, sl.box.h * 0.24);
-                    const isClippedSameSlot = (!isDealerZone && sl.confirmed && (
+                    const isClippedSameSlot = (!isDealerZone && (
                         (cInsideSl >= 0.72 && sameBottomLeft && c.box.h < sl.box.h * 0.88) ||
                         (iou >= 0.76 && sameBottomLeft)
                     ));
@@ -6224,30 +6331,51 @@
                         (sl.box.x - c.box.x) <= Math.max(40, sl.box.w * 1.25) &&
                         (c.box.w < sl.box.w * 0.94 || Math.abs(c.box.w - sl.box.w) <= sl.box.w * 0.30);
                     const inPlaceCoveredStrip = !!dealerHasRightCard[ci] && iou >= 0.62 && sameLeftEdge;
-                    const isDealerCoveredSlot = isDealerZone && sl.confirmed && sameRowY && (
+                    const isDealerCoveredSlot = isDealerZone && sameRowY && (
                         inPlaceNarrowed || shiftedLeftStrip || inPlaceCoveredStrip
                     );
-                    const isSlotLocked = isClippedSameSlot || isDealerCoveredSlot;
+
+                    // Detect an already-confirmed Player card (e.g. Card #1) that shifted left/down and now has
+                    // Card #2/#3 overlapping its top-right or top edge (switching it from top-right pip to
+                    // bottom-left pip): lock it to its confirmed slot so suit/rank flicker never duplicates it!
+                    const sameRank = (sl.rank && c.rank && sl.rank === c.rank) ? 1 : 0;
+                    const playerShiftedLeftOrDown = (
+                        !isDealerZone && !!playerHasOverlapCard[ci] &&
+                        c.box.x <= sl.box.x + Math.max(10, sl.box.w * 0.25) &&
+                        (sl.box.x - c.box.x) <= Math.max(48, sl.box.w * 1.45) &&
+                        c.box.y >= sl.box.y - Math.max(10, sl.box.h * 0.24) &&
+                        c.box.y <= sl.box.y + Math.max(52, sl.box.h * 1.15)
+                    );
+                    const isPlayerCoveredSlot = playerShiftedLeftOrDown && (
+                        sameRank === 1 ||
+                        (iou >= 0.20 && Math.abs(c.box.y - sl.box.y) <= Math.max(18, sl.box.h * 0.45)) ||
+                        (Math.abs(c.box.x - sl.box.x) <= Math.max(14, sl.box.w * 0.35) && c.box.y >= sl.box.y && c.box.y <= sl.box.y + Math.max(42, sl.box.h * 0.95))
+                    );
+                    const isSlotLocked = isClippedSameSlot || isDealerCoveredSlot || isPlayerCoveredSlot;
 
                     const appSim = (sl.appearanceHash && c.appearanceHash) ? nccScore(sl.appearanceHash, c.appearanceHash) : 0;
-                    const sameRank = (sl.rank && c.rank && sl.rank === c.rank) ? 1 : 0;
-                    const diffStrongRank = (sl.confirmed && sl.rank && c.rank && sl.rankConf >= 0.78 && c.rankConf >= 0.78 && sl.rank !== c.rank);
+                    const diffStrongRank = (sl.rank && c.rank && sl.rankConf >= 0.78 && c.rankConf >= 0.78 && sl.rank !== c.rank);
                     if (!isSlotLocked && diffStrongRank && (iou < 0.78 || appSim < 0.75)) continue;
 
                     const sameSuit = (SUITS.includes(sl.suit) && SUITS.includes(c.suit) && sl.suit === c.suit) ? 1 : 0;
-                    const diffStrongSuit = (sl.confirmed && SUITS.includes(sl.suit) && SUITS.includes(c.suit) &&
+                    const diffStrongSuit = (SUITS.includes(sl.suit) && SUITS.includes(c.suit) &&
                                             sl.suitConf >= 0.80 && c.suitConf >= 0.80 && sl.suit !== c.suit);
                     if (!isSlotLocked && diffStrongSuit && (iou < 0.78 || appSim < 0.75)) continue;
 
-                    // Confirmed Dealer cards only stay in place or shift LEFT as new cards append on the right:
-                    // penalize rightward jumps so a newly dealt right-hand card (even an identical 8-deck card!)
-                    // can NEVER steal a confirmed left-hand slot away from its covered strip!
-                    const dealerRightJumpPen = (isDealerZone && sl.confirmed &&
+                    // Confirmed cards only stay in place or shift LEFT/DOWN as new cards append on the right/up-right:
+                    // penalize rightward/up-right steals so a newly dealt card (even an identical 8-deck card!)
+                    // can NEVER steal a confirmed lower-left slot away from its shifted/covered Card #1!
+                    const dealerRightJumpPen = (isDealerZone &&
                         c.box.x > sl.box.x + Math.max(10, sl.box.w * 0.32)) ? 2.8 : 0;
-                    const lockedBonus = isDealerCoveredSlot ? (inPlaceNarrowed ? 4.4 : 3.6) : (isClippedSameSlot ? 1.4 : 0);
-                    const score = iou * 2.2 + appSim * 1.8 + sameRank * 1.6 + sameSuit * 1.0 + lockedBonus - dxNorm * 1.5 - dyNorm * 1.5 - dealerRightJumpPen;
+                    const playerTopRightStealPen = (!isDealerZone && playerIsTopRightOverSameColor[ci] &&
+                        c.box.x > sl.box.x + Math.max(6, sl.box.w * 0.12) &&
+                        c.box.y <= sl.box.y + Math.max(6, sl.box.h * 0.12)) ? 2.6 : 0;
+                    const lockedBonus = isDealerCoveredSlot
+                        ? (inPlaceNarrowed ? 4.4 : 3.6)
+                        : (isPlayerCoveredSlot ? 2.8 : (isClippedSameSlot ? 1.4 : 0));
+                    const score = iou * 2.2 + appSim * 1.8 + sameRank * 1.6 + sameSuit * 1.0 + lockedBonus - dxNorm * 1.5 - dyNorm * 1.5 - dealerRightJumpPen - playerTopRightStealPen;
                     if (isSlotLocked || iou >= 0.18 || appSim >= nccMin || (sameRank && dxNorm < 0.34)) {
-                        pass1Pairs.push({ ci, si, score, isClippedSameSlot, isDealerCoveredSlot });
+                        pass1Pairs.push({ ci, si, score, isClippedSameSlot, isDealerCoveredSlot, isPlayerCoveredSlot });
                     }
                 }
             }
@@ -6258,14 +6386,14 @@
                 usedSlotIdx.add(p.si);
                 if (p.isClippedSameSlot) clippedSlotMatchFlags[p.ci] = 1;
                 if (p.isDealerCoveredSlot) dealerCoveredMatchFlags[p.ci] = 1;
+                if (p.isPlayerCoveredSlot) playerCoveredMatchFlags[p.ci] = 1;
             }
 
-            // Pass 2 (Split / Dealer-Fanning Large-Shift Relocation Match):
+            // Pass 2 (Split / Rapid Multi-Card Fanning Large-Shift Relocation Match — CONFIRMED slots):
             // Handles BOTH:
             //   - Player SPLIT: 2 confirmed center cards jump far Left ('/') & Right ('\', dimmed).
-            //   - Dealer reveal/draw: confirmed full up-card shrinks into a narrow left strip and shifts left.
-            // Relocates any UNMATCHED confirmed slot whose exact card identity reappeared elsewhere in the zone,
-            // while genuine new 8-deck duplicates still emit (because the original card stays matched in Pass 1)!
+            //   - Rapid 2-card/3-card Player shift or Dealer reveal: confirmed card shifts far left/down.
+            // Runs BEFORE Pass 3 (unconfirmed slots) so an unconfirmed slot can NEVER steal a confirmed card!
             if (zoneKey === 'player' || zoneKey === 'dealer') {
                 const confirmedSlotsList = st.slots.filter(s => s.confirmed);
                 const relocPairs = [];
@@ -6300,7 +6428,9 @@
                             (!bothRanked && (appSim >= Math.max(0.45, nccMin - 0.15) || (sameSuit && cards.length <= confirmedSlotsList.length)));
                         if (!validReloc) continue;
 
-                        const score = (sameRank ? 3.0 : 0) + (sameSuit ? 2.0 : 0.6) + appSim * 1.5 - dxNorm * 0.8 - dyNorm * 0.6;
+                        const stealPen = (!isDealerZone && playerIsTopRightOverSameColor[ci] &&
+                            c.box.x > sl.box.x + Math.max(6, sl.box.w * 0.12)) ? 2.2 : 0;
+                        const score = (sameRank ? 3.0 : 0) + (sameSuit ? 2.0 : 0.6) + appSim * 1.5 - dxNorm * 0.8 - dyNorm * 0.6 - stealPen;
                         relocPairs.push({ ci, si, score });
                     }
                 }
@@ -6338,6 +6468,37 @@
                 st.jumpCutTicks = 0;
             }
 
+            // Pass 3: Match remaining unmatched cards against UNCONFIRMED pending slots only!
+            {
+                const unconfPairs = [];
+                for (let ci = 0; ci < cards.length; ci++) {
+                    if (matchedSlotForCard[ci] >= 0) continue;
+                    const c = cards[ci];
+                    for (let si = 0; si < st.slots.length; si++) {
+                        if (usedSlotIdx.has(si)) continue;
+                        const sl = st.slots[si];
+                        if (sl.confirmed || sl.color !== c.color) continue;
+                        const iou = boxIoU(sl.box, c.box);
+                        const dxNorm = Math.abs((sl.box.x + sl.box.w * 0.5) - (c.box.x + c.box.w * 0.5)) / Math.max(1, w);
+                        const dyNorm = Math.abs((sl.box.y + sl.box.h * 0.5) - (c.box.y + c.box.h * 0.5)) / Math.max(1, h);
+                        if (iou < 0.05 && (dxNorm > 0.34 || dyNorm > 0.24)) continue;
+                        const appSim = (sl.appearanceHash && c.appearanceHash) ? nccScore(sl.appearanceHash, c.appearanceHash) : 0;
+                        const sameRank = (sl.rank && c.rank && sl.rank === c.rank) ? 1 : 0;
+                        const sameSuit = (SUITS.includes(sl.suit) && SUITS.includes(c.suit) && sl.suit === c.suit) ? 1 : 0;
+                        const score = iou * 2.2 + appSim * 1.8 + sameRank * 1.6 + sameSuit * 1.0 - dxNorm * 1.5 - dyNorm * 1.5;
+                        if (iou >= 0.18 || appSim >= nccMin || (sameRank && dxNorm < 0.34)) {
+                            unconfPairs.push({ ci, si, score });
+                        }
+                    }
+                }
+                unconfPairs.sort((a, b) => b.score - a.score);
+                for (const up of unconfPairs) {
+                    if (matchedSlotForCard[up.ci] >= 0 || usedSlotIdx.has(up.si)) continue;
+                    matchedSlotForCard[up.ci] = up.si;
+                    usedSlotIdx.add(up.si);
+                }
+            }
+
             const needConfirmFrames = isDealerZone
                 ? Math.max(1, typeof tr.dealerConfirmFrames === 'number' ? tr.dealerConfirmFrames : 2)
                 : Math.max(2, tr.confirmFrames || 3);
@@ -6348,9 +6509,9 @@
                 if (si >= 0) {
                     const sl = st.slots[si];
                     const isClippedLock = !!(clippedSlotMatchFlags[ci] && sl.confirmed);
-                    const isDealerCoveredLock = !!(dealerCoveredMatchFlags[ci] && sl.confirmed);
-                    if (isDealerCoveredLock) {
-                        // Covered Dealer strip permanently narrows/shifts left: track its new strip bounds
+                    const isCoveredLock = !!((dealerCoveredMatchFlags[ci] || playerCoveredMatchFlags[ci]) && sl.confirmed);
+                    if (isCoveredLock) {
+                        // Covered Dealer strip or shifted-left/overlapped Player Card #1: track its new bounds
                         // while preserving the card's original confirmed rank & suit identity!
                         sl.box = c.box;
                         if (c.appearanceHash) sl.appearanceHash = c.appearanceHash;
@@ -6384,7 +6545,7 @@
                     sl.latestCard = c;
 
                     if (!sl.confirmed && sl.seenFrames >= needConfirmFrames) {
-                        commitOverlaySlot(sl, c);
+                        commitOverlaySlot(sl, c, usedSlotIdx, cards.length);
                     }
                 } else {
                     const suitVotes = {};
@@ -6413,13 +6574,13 @@
                     };
                     st.slots.push(newSlot);
                     if (needConfirmFrames <= 1) {
-                        commitOverlaySlot(newSlot, c);
+                        commitOverlaySlot(newSlot, c, usedSlotIdx, cards.length);
                     }
                 }
             }
 
-            // Drop unconfirmed ephemeral noise slots that disappeared for > 350ms (keep confirmed slots until round end!)
-            st.slots = st.slots.filter(sl => sl.confirmed || (nowMs - sl.lastSeenMs) <= 350);
+            // Drop merged orphan duplicates and unconfirmed ephemeral noise slots that disappeared for > 350ms
+            st.slots = st.slots.filter(sl => !sl._mergedIntoOrphan && (sl.confirmed || (nowMs - sl.lastSeenMs) <= 350));
 
             return { emitted, activeCards: cards };
         }

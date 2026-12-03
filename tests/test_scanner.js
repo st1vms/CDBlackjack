@@ -2390,6 +2390,230 @@ function testSplitHandShearAndDimmedPeer(ctx) {
         );
         console.log('  [PASS] Dealer finger occlusion immunity verified (5♦/10♦/9♣ 180° bottom-right fallback, clean card non-regression, live stepHole 0 phantom/dup)');
     }
+
+    // 22. Rapid 2-Cards-in-2s Hole+Player Anti-Duplicate (Covered/Shifted Player Card #1 Lock, Confirmed-First Matching, Orphan Guard & FIFO Hole Dedup)
+    {
+        const cfg2s = M.mergeConfig('infinite', {
+            tracker: {
+                confirmFrames: 4,
+                motionMeanMax: 2.5,
+                motionBlockMax: 12,
+                emptyClearMs: 550,
+                minBoxConf: 0.50,
+                holeConfirmFrames: 2,
+                holeSettleMs: 90,
+                holeEmptyClearMs: 180,
+                holeCooldownMs: 1200,
+                holeEmitDelayMs: 1500,
+                holeDedupWindowMs: 3800
+            }
+        });
+
+        const hw = 90, hh = 90;
+        const emptyH = createRgba(hw, hh, [24, 28, 26]);
+        const makeHoleBuf = (r, s) => {
+            const b = createRgba(hw, hh, [24, 28, 26]);
+            drawInfiniteCard(b, hw, hh, 18, 16, 46, 54, r, s, 240);
+            return b;
+        };
+
+        // Helper: draw 4-corner Infinite Player card (upright top-left rank + top-right suit, 180°-inverted bottom-left suit)
+        const drawPlayer4Corner = (rgba, w, h, x0, y0, cw, ch, rank, suit, paperLum) => {
+            drawInfiniteCard(rgba, w, h, x0, y0, cw, ch, rank, suit, paperLum || 242);
+            const isRed = (suit === 'H' || suit === 'D');
+            const ink = isRed ? [215, 34, 42] : [24, 27, 33];
+            const tmpS = 18;
+            const tmp = createRgba(tmpS, tmpS, [0, 0, 0]);
+            stampSuitPip(tmp, tmpS, tmpS, 9, 9, 5.8, suit, [255, 255, 255]);
+            const cx = x0 + 11, cy = y0 + ch - 11;
+            for (let yy = 0; yy < tmpS; yy++) {
+                for (let xx = 0; xx < tmpS; xx++) {
+                    if (tmp[(yy * tmpS + xx) * 4] > 128) {
+                        const px = Math.round(cx + (9 - xx));
+                        const py = Math.round(cy + (9 - yy));
+                        if (px >= 0 && px < w && py >= 0 && py < h) {
+                            const i = (py * w + px) * 4;
+                            rgba[i] = ink[0]; rgba[i + 1] = ink[1]; rgba[i + 2] = ink[2]; rgba[i + 3] = 255;
+                        }
+                    }
+                }
+            }
+        };
+
+        // 22a. 5♦ confirms alone at center -> ~1.8s later K♠ enters Hole & overlaps 5♦'s top-right as 5♦ shifts left
+        //      with a 1-frame rank/suit flicker on 5♦ during transition -> MUST emit ONLY ['5D', 'KS'] (0 duplicate 5D!)
+        {
+            const trk = M.createInfiniteSlotTracker(() => cfg2s, () => hydratedInf);
+            const emits = [];
+            let now = 1000;
+            const stepBoth = (hBuf, pBuf, dt) => {
+                now += dt;
+                const he = trk.stepHole(hBuf, hw, hh, now, {});
+                if (he.length) emits.push(...he.map(c => ({ src: 'H', card: `${c.rank}${c.suit}`, box: c.box })));
+                const pe = trk.stepOverlayZone('player', pBuf, zw, zh, 960, 720, now, {}).emitted;
+                if (pe.length) emits.push(...pe.map(c => ({ src: 'P', card: `${c.rank}${c.suit}`, box: c.box })));
+            };
+
+            const emptyP = createRgba(zw, zh, [24, 28, 34]);
+            const p1Alone = createRgba(zw, zh, [24, 28, 34]);
+            drawPlayer4Corner(p1Alone, zw, zh, 146, 74, 46, 56, '5', 'D', 240);
+
+            // Frame with 1-frame flicker on shifted 5♦ (looks like 5♥/6♥ for 1 frame right as K♠ overlaps top-right!)
+            const p2Flicker = createRgba(zw, zh, [24, 28, 34]);
+            drawPlayer4Corner(p2Flicker, zw, zh, 124, 78, 46, 56, '6', 'H', 240);
+            drawPlayer4Corner(p2Flicker, zw, zh, 150, 52, 46, 56, 'K', 'S', 242);
+
+            // Settled 2-card hand: shifted 5♦ (lower-left) + K♠ (upper-right overlapping 5♦'s top-right)
+            const p2Clean = createRgba(zw, zh, [24, 28, 34]);
+            drawPlayer4Corner(p2Clean, zw, zh, 124, 78, 46, 56, '5', 'D', 240);
+            drawPlayer4Corner(p2Clean, zw, zh, 150, 52, 46, 56, 'K', 'S', 242);
+
+            const h5D = makeHoleBuf('5', 'D');
+            const hKS = makeHoleBuf('K', 'S');
+
+            // t = 0..240ms: 5♦ enters Hole
+            for (let i = 0; i < 4; i++) stepBoth(h5D, emptyP, 60);
+            // t = 240..1200ms: 5♦ leaves Hole and confirms on Player overlay
+            for (let i = 0; i < 14; i++) stepBoth(emptyH, p1Alone, 65);
+            assert.deepStrictEqual(emits.map(e => e.card), ['5D'], `Expected initial [5D], got ${JSON.stringify(emits)}`);
+
+            // t = ~1.8s: K♠ enters Hole
+            for (let i = 0; i < 4; i++) stepBoth(hKS, p1Alone, 60);
+            // K♠ appears on Player overlay with 1-frame flicker on shifted 5♦, then settles cleanly!
+            for (let i = 0; i < 3; i++) stepBoth(emptyH, p2Flicker, 65);
+            for (let i = 0; i < 14; i++) stepBoth(emptyH, p2Clean, 65);
+            // Let Hole timers fully drain
+            for (let i = 0; i < 25; i++) stepBoth(emptyH, p2Clean, 65);
+
+            assert.deepStrictEqual(
+                emits.map(e => e.card),
+                ['5D', 'KS'],
+                `Shifted/covered Player Card #1 (5♦) with transition flicker after 2nd card (K♠) MUST NOT duplicate, got ${JSON.stringify(emits)}`
+            );
+        }
+
+        // 22b. Identical-suit pair [8♥, 8♥] dealt ~1.8s apart: Card #1 shifts left & covered while Card #2 lands up-right
+        //      -> Card #2 MUST NOT steal Card #1's slot; total emits MUST be ['8H', '8H'] with Card #2's upper-right box!
+        {
+            const trk = M.createInfiniteSlotTracker(() => cfg2s, () => hydratedInf);
+            const emits = [];
+            let now = 5000;
+            const stepBoth = (hBuf, pBuf, dt) => {
+                now += dt;
+                const he = trk.stepHole(hBuf, hw, hh, now, {});
+                if (he.length) emits.push(...he.map(c => ({ src: 'H', card: `${c.rank}${c.suit}`, box: c.box })));
+                const pe = trk.stepOverlayZone('player', pBuf, zw, zh, 960, 720, now, {}).emitted;
+                if (pe.length) emits.push(...pe.map(c => ({ src: 'P', card: `${c.rank}${c.suit}`, box: c.box })));
+            };
+
+            const emptyP = createRgba(zw, zh, [24, 28, 34]);
+            const p1 = createRgba(zw, zh, [24, 28, 34]);
+            drawPlayer4Corner(p1, zw, zh, 146, 74, 46, 56, '8', 'H', 240);
+
+            const p2 = createRgba(zw, zh, [24, 28, 34]);
+            drawPlayer4Corner(p2, zw, zh, 126, 78, 46, 56, '8', 'H', 240);
+            drawPlayer4Corner(p2, zw, zh, 152, 50, 46, 56, '8', 'H', 242);
+
+            const h8H = makeHoleBuf('8', 'H');
+            for (let i = 0; i < 4; i++) stepBoth(h8H, emptyP, 60);
+            for (let i = 0; i < 16; i++) stepBoth(emptyH, p1, 65);
+            // ~1.8s later: 2nd 8♥ enters Hole -> lands up-right on Player overlay
+            for (let i = 0; i < 8; i++) stepBoth(emptyH, p1, 65);
+            for (let i = 0; i < 4; i++) stepBoth(h8H, p1, 60);
+            for (let i = 0; i < 28; i++) stepBoth(emptyH, p2, 65);
+
+            assert.deepStrictEqual(
+                emits.map(e => e.card),
+                ['8H', '8H'],
+                `Pair [8H, 8H] dealt ~1.8s apart must emit exactly ['8H', '8H'], got ${JSON.stringify(emits)}`
+            );
+            assert(
+                emits[1].src === 'P' && emits[1].box && emits[1].box.x >= 145 && emits[1].box.y <= 58,
+                `2nd 8H emit must be the new upper-right Card #2 box (not stolen Card #1!), got ${JSON.stringify(emits[1])}`
+            );
+        }
+
+        // 22c. FIFO Hole<->Player dedup: 5♦ enters Hole at t=0 -> expires into recentHoleEmits at t=1.6s before Player settles ->
+        //      5♦ #2 enters Hole at t=1.8s (in pendingHoleEmits) -> Player settles [5♦, 5♦] at t=2.2s => MUST emit ONLY 2 cards (0 dup!)
+        {
+            const trk = M.createInfiniteSlotTracker(() => cfg2s, () => hydratedInf);
+            const emits = [];
+            let now = 10000;
+            const stepBoth = (hBuf, pBuf, dt) => {
+                now += dt;
+                const he = trk.stepHole(hBuf, hw, hh, now, {});
+                if (he.length) emits.push(...he.map(c => ({ src: 'H', card: `${c.rank}${c.suit}` })));
+                const pe = trk.stepOverlayZone('player', pBuf, zw, zh, 960, 720, now, {}).emitted;
+                if (pe.length) emits.push(...pe.map(c => ({ src: 'P', card: `${c.rank}${c.suit}` })));
+            };
+
+            const emptyP = createRgba(zw, zh, [24, 28, 34]);
+            const pBoth = createRgba(zw, zh, [24, 28, 34]);
+            drawPlayer4Corner(pBoth, zw, zh, 126, 78, 46, 56, '5', 'D', 240);
+            drawPlayer4Corner(pBoth, zw, zh, 152, 50, 46, 56, '5', 'D', 242);
+
+            const h5D = makeHoleBuf('5', 'D');
+            // t=0..240ms: 1st 5♦ enters Hole
+            for (let i = 0; i < 4; i++) stepBoth(h5D, emptyP, 60);
+            // t=240..1740ms: Player overlay delayed/animating -> 1st 5♦ emits from Hole into recentHoleEmits!
+            for (let i = 0; i < 25; i++) stepBoth(emptyH, emptyP, 60);
+            assert.deepStrictEqual(emits.map(e => e.card), ['5D'], '1st 5♦ should emit from Hole at ~1.6s');
+            // t=1800ms: 2nd 5♦ enters Hole (sits in pendingHoleEmits!)
+            for (let i = 0; i < 4; i++) stepBoth(h5D, emptyP, 60);
+            // t=2100ms+: Player overlay settles showing BOTH [5♦, 5♦] simultaneously!
+            for (let i = 0; i < 30; i++) stepBoth(emptyH, pBoth, 65);
+
+            assert.deepStrictEqual(
+                emits.map(e => e.card),
+                ['5D', '5D'],
+                `FIFO Hole<->Player dedup across 2 rapid cards in ~2s must emit ONLY ['5D', '5D'] (0 dup!), got ${JSON.stringify(emits)}`
+            );
+        }
+
+        // 22d. Rapid 2-card burst on existing 1-card hand (1 card [3♥] -> 3-card diagonal [3♥, A♦, K♣] shifting 3♥ far left in ~2s)
+        {
+            const trk = M.createInfiniteSlotTracker(() => cfg2s, () => hydratedInf);
+            const emits = [];
+            let now = 20000;
+            const stepBoth = (hBuf, pBuf, dt) => {
+                now += dt;
+                const he = trk.stepHole(hBuf, hw, hh, now, {});
+                if (he.length) emits.push(...he.map(c => `${c.rank}${c.suit}`));
+                const pe = trk.stepOverlayZone('player', pBuf, zw, zh, 960, 720, now, {}).emitted;
+                if (pe.length) emits.push(...pe.map(c => `${c.rank}${c.suit}`));
+            };
+
+            const emptyP = createRgba(zw, zh, [24, 28, 34]);
+            const p1 = createRgba(zw, zh, [24, 28, 34]);
+            drawPlayer4Corner(p1, zw, zh, 150, 82, 46, 56, '3', 'H', 240);
+
+            // 3♥ shifted 46px left as A♦ and K♣ stack up-right in rapid succession!
+            const p3 = createRgba(zw, zh, [24, 28, 34]);
+            drawPlayer4Corner(p3, zw, zh, 104, 82, 46, 56, '3', 'H', 240);
+            drawPlayer4Corner(p3, zw, zh, 130, 56, 46, 56, 'A', 'D', 242);
+            drawPlayer4Corner(p3, zw, zh, 156, 30, 46, 56, 'K', 'C', 242);
+
+            const h3H = makeHoleBuf('3', 'H');
+            const hAD = makeHoleBuf('A', 'D');
+            const hKC = makeHoleBuf('K', 'C');
+
+            for (let i = 0; i < 4; i++) stepBoth(h3H, emptyP, 60);
+            for (let i = 0; i < 12; i++) stepBoth(emptyH, p1, 65);
+            // Rapid A♦ then K♣ in ~1.5s into Hole while Player transitions directly to 3-card fan!
+            for (let i = 0; i < 4; i++) stepBoth(hAD, p1, 60);
+            for (let i = 0; i < 8; i++) stepBoth(emptyH, p1, 60);
+            for (let i = 0; i < 4; i++) stepBoth(hKC, p1, 60);
+            for (let i = 0; i < 32; i++) stepBoth(emptyH, p3, 65);
+
+            assert.deepStrictEqual(
+                emits.slice().sort(),
+                ['3H', 'AD', 'KC'],
+                `Rapid 1->3 card fan shifting Card #1 (3♥) far left must emit ONLY [3H, AD, KC], got ${JSON.stringify(emits)}`
+            );
+        }
+
+        console.log('  [PASS] Rapid 2-cards-in-2s Hole+Player anti-duplicate verified (covered Card #1 lock, no pair steal, FIFO Hole dedup, 1->3 far shift)');
+    }
 }
 
 async function testBackgroundLiveFrameBridge() {

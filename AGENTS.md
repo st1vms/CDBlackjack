@@ -28,3 +28,6 @@ Your operations are strictly bound by the following security parameters and acce
    - Always use the Context7 mcp tool to search for library documentation and information, rather than looking at the library source code on the computer.
    - Employ the Playwright MCP tool for all browser automation, UI testing, and web interaction tasks.
    - Always use a virtual environment when working with Python.
+
+7. Task Completion:
+   - Whenever you complete a task, always include a short suggested commit message in your final response (without running any version control commands).

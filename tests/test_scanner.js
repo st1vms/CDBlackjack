@@ -1644,6 +1644,96 @@ function testSplitHandShearAndDimmedPeer(ctx) {
         );
         console.log('  [PASS] Cross-zone identical card (Player 7♦ + Dealer 7♦): both emit cleanly with 0 false suppression');
     }
+
+    // 16. Dealer Wearing Bright White Shirt / Sleeve Inside DEALER Box (Standalone + Dimmed + Touching Cards)
+    {
+        const cfgShirt = M.mergeConfig('infinite', { tracker: { minBoxConf: 0.50 } });
+        const dw = 220, dh = 120;
+        const paintWhiteSleeve = (buf, xStart) => {
+            // Slanted bright white dress shirt sleeve touching top, right & bottom borders (with subtle fabric folds)
+            for (let y = 0; y < dh; y++) {
+                const lx0 = Math.max(0, xStart + Math.round((y - 20) * 0.14));
+                const lx1 = Math.min(dw - 1, lx0 + 68);
+                for (let x = lx0; x <= lx1; x++) {
+                    const fold = ((x + y) % 19 < 2) ? -14 : 0;
+                    const i = (y * dw + x) * 4;
+                    buf[i] = 232 + fold; buf[i + 1] = 231 + fold; buf[i + 2] = 234 + fold; buf[i + 3] = 255;
+                }
+            }
+        };
+
+        // 16a. Exact screenshot scenario: Dealer 7♥ (h=48) on left + tall white shirt sleeve (h=120) on right
+        const s1 = createRgba(dw, dh, [34, 30, 28]);
+        drawInfiniteCard(s1, dw, dh, 38, 28, 36, 48, '7', 'H', 240);
+        paintWhiteSleeve(s1, 152);
+        const det1 = M.detectInfiniteDealerZone(s1, dw, dh, 960, 720, hydratedInf, cfgShirt, {});
+        assert.deepStrictEqual(
+            det1.map(c => `${c.rank}${c.suit}`),
+            ['7H'],
+            `Dealer 7♥ alongside tall white shirt sleeve must still detect [7H], got ${JSON.stringify(det1.map(c => c.rank + c.suit))}`
+        );
+
+        // 16b. Dimmed Dealer 7♥ (sitting out, lum=154) + bright white shirt sleeve (lum=232) on right -> dimmed fallback must still trigger!
+        const s2 = createRgba(dw, dh, [34, 30, 28]);
+        drawInfiniteCard(s2, dw, dh, 38, 28, 36, 48, '7', 'H', 154);
+        paintWhiteSleeve(s2, 152);
+        const det2 = M.detectInfiniteDealerZone(s2, dw, dh, 960, 720, hydratedInf, cfgShirt, {});
+        assert.deepStrictEqual(
+            det2.map(c => `${c.rank}${c.suit}`),
+            ['7H'],
+            `Dimmed Dealer 7♥ alongside bright white shirt sleeve must trigger dimmed fallback & detect [7H], got ${JSON.stringify(det2.map(c => c.rank + c.suit))}`
+        );
+
+        // 16c. 2-card Dealer hand [A♦, K♠] physically TOUCHING the white shirt sleeve on the right!
+        const s3 = createRgba(dw, dh, [34, 30, 28]);
+        paintWhiteSleeve(s3, 108);
+        drawInfiniteCard(s3, dw, dh, 36, 28, 44, 62, 'A', 'D', 240);
+        // Add real Evolution bottom-left diamond pip on A♦ (visible when Card #2 overlaps right half!)
+        stampSuitPip(s3, dw, dh, 47, 72, 6.2, 'D', [215, 34, 42]);
+        // Realistic light-grey card overlap seam (lum ~196 -> single white component touching white sleeve!)
+        fillRect(s3, dw, dh, 62, 28, 2, 62, [196, 198, 202]);
+        drawInfiniteCard(s3, dw, dh, 64, 28, 44, 62, 'K', 'S', 242);
+        const det3 = M.detectInfiniteDealerZone(s3, dw, dh, 960, 720, hydratedInf, cfgShirt, {});
+        assert.deepStrictEqual(
+            det3.map(c => `${c.rank}${c.suit}`),
+            ['AD', 'KS'],
+            `Dealer hand [A♦, K♠] physically touching white shirt sleeve must separate cleanly, got ${JSON.stringify(det3.map(c => c.rank + c.suit))}`
+        );
+
+        // 16d. Dealer's shaded white dress shirt (lum ~206) DIRECTLY BEHIND 7♥ (lum=244) on all 4 sides!
+        const s4 = createRgba(dw, dh, [206, 205, 210]);
+        drawInfiniteCard(s4, dw, dh, 38, 28, 36, 48, '7', 'H', 244);
+        const det4 = M.detectInfiniteDealerZone(s4, dw, dh, 960, 720, hydratedInf, cfgShirt, {});
+        assert.deepStrictEqual(
+            det4.map(c => `${c.rank}${c.suit}`),
+            ['7H'],
+            `Dealer 7♥ directly in front of shaded white dress shirt must separate via high-luma pass, got ${JSON.stringify(det4.map(c => c.rank + c.suit))}`
+        );
+
+        // 16e. Moving bright white sleeve waving back & forth on the right side of DEALER box every frame
+        // must NEVER freeze or stall stationary 7♥ on the left!
+        const cfgShirtWave = M.mergeConfig('infinite', {
+            tracker: { dealerConfirmFrames: 2, motionMeanMax: 2.5, motionBlockMax: 12.0, minBoxConf: 0.50 }
+        });
+        const trkShirt = M.createInfiniteSlotTracker(() => cfgShirtWave, () => hydratedInf);
+        let tS = 1000;
+        const shirtEmits = [];
+        for (let f = 0; f < 5; f++) {
+            const frame = createRgba(dw, dh, [34, 30, 28]);
+            drawInfiniteCard(frame, dw, dh, 38, 28, 36, 48, '7', 'H', 242);
+            // Oscillate bright white sleeve wildly by 26px across the right side every single frame!
+            paintWhiteSleeve(frame, (f % 2 === 0) ? 132 : 158);
+            tS += 34;
+            const res = trkShirt.stepOverlayZone('dealer', frame, dw, dh, 960, 720, tS, {});
+            for (const c of res.emitted) shirtEmits.push(`${c.rank}${c.suit}`);
+        }
+        assert.deepStrictEqual(
+            shirtEmits,
+            ['7H'],
+            `Stationary Dealer 7♥ must still lock in & emit while bright white shirt sleeve waves on right, got ${JSON.stringify(shirtEmits)}`
+        );
+        console.log('  [PASS] Dealer white-shirt immunity verified (tall sleeve, dimmed card, touching [A♦,K♠], shirt-behind-card, waving sleeve)');
+    }
 }
 
 async function main() {

@@ -332,6 +332,31 @@
         };
     }
 
+    // Per-card local luma diff in 2x-subsampled space so moving dealer clothes/arms elsewhere
+    // inside the DEALER box never freeze stationary cards!
+    function measureBoxSubLumDiff(prevSubLums, curSubLums, w, h, box) {
+        if (!prevSubLums || !curSubLums || !box) return 99;
+        const sw = (w >> 1) || 1;
+        const sh = (h >> 1) || 1;
+        if (prevSubLums.length !== sw * sh || curSubLums.length !== sw * sh) return 99;
+        const sx0 = Math.max(0, Math.floor(box.x / 2));
+        const sy0 = Math.max(0, Math.floor(box.y / 2));
+        const sx1 = Math.min(sw - 1, Math.floor((box.x + box.w - 1) / 2));
+        const sy1 = Math.min(sh - 1, Math.floor((box.y + box.h - 1) / 2));
+        let sum = 0, cnt = 0;
+        for (let sy = sy0; sy <= sy1; sy++) {
+            const rowOff = sy * sw;
+            for (let sx = sx0; sx <= sx1; sx++) {
+                const c = curSubLums[rowOff + sx];
+                const p = prevSubLums[rowOff + sx];
+                if (c === 255 || p === 255) continue;
+                sum += Math.abs(c - p);
+                cnt++;
+            }
+        }
+        return cnt > 0 ? (sum / cnt) : 99;
+    }
+
     // -----------------------------------------------------------------------
     // 2. Canonical Suit Templates & Raster Utilities
     // -----------------------------------------------------------------------
@@ -2600,152 +2625,310 @@
         // Tolerate both tightly cropped 16:9 game frames AND full-window ("Full Frame") YouTube captures
         const minCardH = Math.max(15, Math.round(gH * 0.028));
         const maxBadgeH = Math.max(13, Math.round(gH * 0.025));
+        // Real 2D Dealer overlay cards sit at ~0.045..0.095*gH (never taller than ~0.115*gH)
+        const maxCardH = Math.max(minCardH + 18, Math.round(gH * 0.115));
         const baseLum = typeof cc.paperLumMin === 'number' ? cc.paperLumMin : 178;
         const baseSat = typeof cc.paperSatMax === 'number' ? cc.paperSatMax : 42;
-        let comps = findWhiteComponents(rgba, w, h, baseLum, baseSat, minCardH, minCardH * 6);
-        // Automatic dimmed-card fallback when sitting out ("WAIT FOR NEXT GAME")
-        if (baseLum <= 195 && !comps.some(c => c.h > maxBadgeH)) {
-            const dimLum = Math.max(122, baseLum - 46);
-            comps = findWhiteComponents(rgba, w, h, dimLum, Math.min(34, baseSat), minCardH, minCardH * 6);
-        }
-        const maxCompH = comps.reduce((m, c) => (c.h > m ? c.h : m), 0);
-        const cards = [];
 
-        for (const rawComp of comps) {
-            if (rawComp.h <= maxBadgeH) continue;
-            // Reject small wide score oval (e.g. "16") whether standalone or sitting below real dealer cards
-            if (rawComp.h < Math.round(gH * 0.032) && rawComp.w > rawComp.h * 1.40) continue;
-            if (maxCompH >= 20 && rawComp.h < maxCompH * 0.65) continue;
-
-            // Measure component's own peak paper brightness so dimmed cards aren't falsely trimmed
-            const rawW = rawComp.w;
-            let peakLum = 180;
-            {
-                const hist = new Uint32Array(256);
-                let nCnt = 0;
-                for (let y = rawComp.y0 + 2; y <= rawComp.y1 - 2; y++) {
-                    for (let x = rawComp.x0; x <= rawComp.x1; x++) {
-                        const i = (y * w + x) * 4;
-                        const r = rgba[i], g = rgba[i + 1], b = rgba[i + 2];
-                        const sat = Math.max(r, g, b) - Math.min(r, g, b);
-                        if (sat <= 36) {
-                            const l = Math.max(0, Math.min(255, Math.round(pixelLum(r, g, b))));
-                            hist[l]++;
-                            nCnt++;
-                        }
-                    }
-                }
-                if (nCnt > 0) {
-                    const tgt = Math.max(1, Math.floor(nCnt * 0.85));
-                    let acc = 0;
-                    for (let l = 0; l < 256; l++) {
-                        acc += hist[l];
-                        if (acc >= tgt) { peakLum = l; break; }
-                    }
-                }
+        // Separate/reject dealer white shirt sleeves (e.g. tall or slanted white cuff/arm touching
+        // the borders of the DEALER box, either standalone or physically touching the rightmost card!).
+        let hadOversizedWhite = false;
+        const cleanWhiteShirtFromComp = (rawComp, lumMin, satMax) => {
+            const touchesTop = rawComp.y0 <= 1;
+            const touchesBot = rawComp.y1 >= h - 2;
+            const touchesSide = rawComp.x0 <= 1 || rawComp.x1 >= w - 2;
+            const spansFullH = touchesTop && touchesBot;
+            const tooTall = rawComp.h > maxCardH;
+            const tallBorderBlob = (touchesTop || touchesBot || touchesSide) && rawComp.h > Math.round(gH * 0.088);
+            const sideTouchingWide = touchesSide && rawComp.w > Math.round(maxCardH * 1.05);
+            if (!tooTall && !spansFullH && !tallBorderBlob && !sideTouchingWide) {
+                return rawComp;
             }
-            const colBrightCut = Math.max(132, Math.min(206, Math.round(peakLum * 0.86)));
-            const compDimScale = Math.min(1.0, Math.max(0.58, peakLum / 225));
-
-            // Trim face-down grey hole card on right
-            const colBrightFrac = new Float32Array(rawW);
-            for (let lx = 0; lx < rawW; lx++) {
+            hadOversizedWhite = true;
+            // Scan per-column white vertical span and isolate the dominant flat-topped horizontal
+            // rectangular card band (rejecting slanted or border-spanning white shirt sleeves cleanly!).
+            const rw = rawComp.w;
+            const cTop = new Int16Array(rw);
+            const cBot = new Int16Array(rw);
+            const isCardCol = new Uint8Array(rw);
+            const candCols = [];
+            for (let lx = 0; lx < rw; lx++) {
                 const x = rawComp.x0 + lx;
-                let bwCnt = 0, tot = 0;
-                for (let y = rawComp.y0 + 3; y <= rawComp.y1 - 3; y++) {
+                let t = -1, b = -1;
+                for (let y = rawComp.y0; y <= rawComp.y1; y++) {
                     const i = (y * w + x) * 4;
-                    const lum = pixelLum(rgba[i], rgba[i + 1], rgba[i + 2]);
-                    const sat = Math.max(rgba[i], rgba[i + 1], rgba[i + 2]) - Math.min(rgba[i], rgba[i + 1], rgba[i + 2]);
-                    tot++;
-                    if (lum >= colBrightCut && (sat <= 36 || isGoldCoinOrSparkle(rgba[i], rgba[i + 1], rgba[i + 2]))) bwCnt++;
+                    if (isWhitePaper(rgba[i], rgba[i + 1], rgba[i + 2], lumMin, satMax)) {
+                        if (t < 0) t = y;
+                        b = y;
+                    }
                 }
-                colBrightFrac[lx] = tot > 0 ? (bwCnt / tot) : 0;
+                cTop[lx] = t;
+                cBot[lx] = b;
+                if (t >= 0) {
+                    const colH = b - t + 1;
+                    const colSpansBorder = (t <= 1 && b >= h - 2);
+                    const colShirtTall = (t <= 1 && colH > Math.round(maxCardH * 0.85));
+                    if (colH >= minCardH && colH <= maxCardH && !colSpansBorder && !colShirtTall) {
+                        candCols.push(lx);
+                    }
+                }
             }
-
-            let trimW = rawW;
-            const approxHoleW = Math.max(14, Math.round(rawComp.h * 0.62));
-            if (rawW >= Math.round(rawComp.h * 1.15)) {
-                const hi = Math.max(1, rawW - 2);
-                const lo = Math.max(0, hi - approxHoleW + 2);
-                let sumF = 0;
-                for (let lx = lo; lx < hi; lx++) sumF += colBrightFrac[lx];
-                if ((sumF / Math.max(1, hi - lo)) < 0.34) {
-                    let cutLx = lo;
-                    for (let lx = Math.min(rawW - 3, lo + 6); lx >= Math.round(rawComp.h * 0.45); lx--) {
-                        if (colBrightFrac[lx - 1] >= 0.52 && colBrightFrac[lx + 1] < 0.36) {
-                            cutLx = lx;
-                            break;
+            const minCardW = Math.max(10, Math.round(minCardH * 0.42));
+            if (candCols.length < minCardW) {
+                return null; // Pure white shirt sleeve — no rectangular card body inside!
+            }
+            // Vote for the dominant flat horizontal (top, bot) band in 3px buckets:
+            // upright 2D overlay cards all share identical (top, bot), whereas slanted sleeves drift!
+            let bestBandCnt = 0, modeTop = -1, modeBot = -1;
+            const bandMap = new Map();
+            for (let i = 0; i < candCols.length; i++) {
+                const lx = candCols[i];
+                const kt = Math.round(cTop[lx] / 3);
+                const kb = Math.round(cBot[lx] / 3);
+                for (let dt = -1; dt <= 1; dt++) {
+                    for (let db = -1; db <= 1; db++) {
+                        const key = ((kt + dt) << 12) | ((kb + db) & 0xfff);
+                        const cnt = (bandMap.get(key) || 0) + 1;
+                        bandMap.set(key, cnt);
+                        if (cnt > bestBandCnt) {
+                            bestBandCnt = cnt;
+                            modeTop = (kt + dt) * 3;
+                            modeBot = (kb + db) * 3;
                         }
                     }
-                    trimW = cutLx;
                 }
             }
-
-            const cw = trimW, ch = rawComp.h;
-            if (cw < Math.round(ch * 0.42)) continue;
-            const expFullW = ch * (geo.dealerFullAspect || 0.68);
-            const expStripW = ch * (geo.dealerStripAspect || 0.385);
-
-            const evalBox = (box) => {
-                const feats = extractCardFeatures(rgba, w, h, box, Object.assign({}, opts, {
-                    config: cfg,
-                    zoneKey: 'dealer',
-                    minPipPx: 5
-                }));
-                if (!feats) return;
-                const cls = classifyCardFeatures(feats, model, cfg, opts);
-                if (cls && !cls.rejected) cards.push(Object.assign({ box, feats }, cls));
+            if (bestBandCnt < minCardW) return null;
+            for (let i = 0; i < candCols.length; i++) {
+                const lx = candCols[i];
+                if (Math.abs(cTop[lx] - modeTop) <= 4 && Math.abs(cBot[lx] - modeBot) <= 4) {
+                    isCardCol[lx] = 1;
+                }
+            }
+            // Find widest contiguous matching column run (allowing 2px gap for vertical rank/suit ink)
+            let bestX0 = -1, bestX1 = -1, bestRunW = 0;
+            let curX0 = -1, curX1 = -1, gap = 0;
+            const flushRun = () => {
+                if (curX0 >= 0) {
+                    const rwRun = curX1 - curX0 + 1;
+                    if (rwRun > bestRunW) { bestRunW = rwRun; bestX0 = curX0; bestX1 = curX1; }
+                }
+                curX0 = -1; curX1 = -1; gap = 0;
             };
-
-            if (cw <= expFullW * 1.28) {
-                evalBox({ x: rawComp.x0, y: rawComp.y0, w: cw, h: ch });
-                continue;
-            }
-
-            const colMidLum = new Float32Array(cw);
-            const colHasInk = new Uint8Array(cw);
-            const colInkLumCut = Math.min(150, Math.round(peakLum * 0.66));
-            const colRedCut = Math.max(20, Math.round(36 * compDimScale));
-            const colRedRMin = Math.max(80, Math.round(120 * compDimScale));
-            for (let lx = 0; lx < cw; lx++) {
-                const x = rawComp.x0 + lx;
-                let sumMid = 0, cntMid = 0, inkPx = 0;
-                for (let y = rawComp.y0 + 2; y <= rawComp.y1 - 2; y++) {
-                    const idx = (y * w + x) * 4;
-                    const r = rgba[idx], g = rgba[idx + 1], b = rgba[idx + 2];
-                    const lum = pixelLum(r, g, b);
-                    const relY = (y - rawComp.y0) / ch;
-                    if (relY >= 0.42 && relY <= 0.64) { sumMid += lum; cntMid++; }
-                    if (!isGoldCoinOrSparkle(r, g, b) &&
-                        (lum < colInkLumCut || (r > colRedRMin && (r - Math.max(g, b)) > colRedCut))) inkPx++;
+            for (let lx = 0; lx < rw; lx++) {
+                if (isCardCol[lx]) {
+                    if (curX0 < 0) curX0 = lx;
+                    curX1 = lx;
+                    gap = 0;
+                } else if (curX0 >= 0) {
+                    gap++;
+                    if (gap > 2) flushRun();
                 }
-                colMidLum[lx] = cntMid > 0 ? sumMid / cntMid : 255;
-                if (inkPx >= 2) colHasInk[lx] = 1;
             }
-
-            const minStep = Math.max(9, Math.round(expStripW * 0.74));
-            const maxStep = Math.round(expStripW * 1.34);
-            const cuts = [0];
-            let curX = 0;
-            while (cw - curX > expFullW * 1.18) {
-                const searchLo = curX + minStep;
-                const searchHi = Math.min(cw - Math.round(expFullW * 0.72), curX + maxStep);
-                if (searchLo > searchHi) break;
-                let bestX = Math.round(curX + expStripW);
-                let bestScore = -1e9;
-                for (let lx = searchLo; lx <= searchHi; lx++) {
-                    const dip = 0.5 * (colMidLum[Math.max(0, lx - 2)] + colMidLum[Math.min(cw - 1, lx + 2)]) - colMidLum[lx];
-                    const sc = dip * 2.5 + (colHasInk[lx] ? -10.0 : 6.0) - Math.abs((lx - curX) - expStripW) * 0.75;
-                    if (sc > bestScore) { bestScore = sc; bestX = lx; }
+            flushRun();
+            if (bestRunW < Math.max(12, Math.round(minCardH * 0.45))) {
+                return null;
+            }
+            const tops = [], bots = [];
+            for (let lx = bestX0; lx <= bestX1; lx++) {
+                if (isCardCol[lx]) { tops.push(cTop[lx]); bots.push(cBot[lx]); }
+            }
+            if (tops.length < 8) return null;
+            tops.sort((a, b) => a - b);
+            bots.sort((a, b) => a - b);
+            const medTop = tops[tops.length >> 1];
+            const medBot = bots[bots.length >> 1];
+            const medH = medBot - medTop + 1;
+            if (medH < minCardH || medH > maxCardH) return null;
+            let flatCols = 0;
+            for (let lx = bestX0; lx <= bestX1; lx++) {
+                if (isCardCol[lx] && Math.abs(cTop[lx] - medTop) <= 4 && Math.abs(cBot[lx] - medBot) <= 4) {
+                    flatCols++;
                 }
-                cuts.push(bestX);
-                curX = bestX;
             }
-            cuts.push(cw);
+            if (flatCols < tops.length * 0.65) return null;
+            return {
+                x0: rawComp.x0 + bestX0,
+                x1: rawComp.x0 + bestX1,
+                y0: medTop,
+                y1: medBot,
+                w: bestRunW,
+                h: medH,
+                area: bestRunW * medH
+            };
+        };
 
-            for (let i = 0; i < cuts.length - 1; i++) {
-                evalBox({ x: rawComp.x0 + cuts[i], y: rawComp.y0, w: cuts[i + 1] - cuts[i], h: ch });
+        const runDealerPass = (lumMin, satMax) => {
+            const comps = findWhiteComponents(rgba, w, h, lumMin, satMax, minCardH, minCardH * 6);
+            const passCards = [];
+
+            for (const origComp of comps) {
+                if (origComp.h <= maxBadgeH) continue;
+                // Reject small wide score oval (e.g. "16") whether standalone or sitting below real dealer cards
+                if (origComp.h < Math.round(gH * 0.032) && origComp.w > origComp.h * 1.40) continue;
+
+                const rawComp = cleanWhiteShirtFromComp(origComp, lumMin, satMax);
+                if (!rawComp || rawComp.h <= maxBadgeH) continue;
+
+                // Measure component's own peak paper brightness so dimmed cards aren't falsely trimmed
+                const rawW = rawComp.w;
+                let peakLum = 180;
+                {
+                    const hist = new Uint32Array(256);
+                    let nCnt = 0;
+                    for (let y = rawComp.y0 + 2; y <= rawComp.y1 - 2; y++) {
+                        for (let x = rawComp.x0; x <= rawComp.x1; x++) {
+                            const i = (y * w + x) * 4;
+                            const r = rgba[i], g = rgba[i + 1], b = rgba[i + 2];
+                            const sat = Math.max(r, g, b) - Math.min(r, g, b);
+                            if (sat <= 36) {
+                                const l = Math.max(0, Math.min(255, Math.round(pixelLum(r, g, b))));
+                                hist[l]++;
+                                nCnt++;
+                            }
+                        }
+                    }
+                    if (nCnt > 0) {
+                        const tgt = Math.max(1, Math.floor(nCnt * 0.85));
+                        let acc = 0;
+                        for (let l = 0; l < 256; l++) {
+                            acc += hist[l];
+                            if (acc >= tgt) { peakLum = l; break; }
+                        }
+                    }
+                }
+                const colBrightCut = Math.max(132, Math.min(206, Math.round(peakLum * 0.86)));
+                const compDimScale = Math.min(1.0, Math.max(0.58, peakLum / 225));
+
+                // Trim face-down grey hole card on right
+                const colBrightFrac = new Float32Array(rawW);
+                for (let lx = 0; lx < rawW; lx++) {
+                    const x = rawComp.x0 + lx;
+                    let bwCnt = 0, tot = 0;
+                    for (let y = rawComp.y0 + 3; y <= rawComp.y1 - 3; y++) {
+                        const i = (y * w + x) * 4;
+                        const lum = pixelLum(rgba[i], rgba[i + 1], rgba[i + 2]);
+                        const sat = Math.max(rgba[i], rgba[i + 1], rgba[i + 2]) - Math.min(rgba[i], rgba[i + 1], rgba[i + 2]);
+                        tot++;
+                        if (lum >= colBrightCut && (sat <= 36 || isGoldCoinOrSparkle(rgba[i], rgba[i + 1], rgba[i + 2]))) bwCnt++;
+                    }
+                    colBrightFrac[lx] = tot > 0 ? (bwCnt / tot) : 0;
+                }
+
+                let trimW = rawW;
+                const approxHoleW = Math.max(14, Math.round(rawComp.h * 0.62));
+                if (rawW >= Math.round(rawComp.h * 1.15)) {
+                    const hi = Math.max(1, rawW - 2);
+                    const lo = Math.max(0, hi - approxHoleW + 2);
+                    let sumF = 0;
+                    for (let lx = lo; lx < hi; lx++) sumF += colBrightFrac[lx];
+                    if ((sumF / Math.max(1, hi - lo)) < 0.34) {
+                        let cutLx = lo;
+                        for (let lx = Math.min(rawW - 3, lo + 6); lx >= Math.round(rawComp.h * 0.45); lx--) {
+                            if (colBrightFrac[lx - 1] >= 0.52 && colBrightFrac[lx + 1] < 0.36) {
+                                cutLx = lx;
+                                break;
+                            }
+                        }
+                        trimW = cutLx;
+                    }
+                }
+
+                const cw = trimW, ch = rawComp.h;
+                if (cw < Math.round(ch * 0.42)) continue;
+                const expFullW = ch * (geo.dealerFullAspect || 0.68);
+                const expStripW = ch * (geo.dealerStripAspect || 0.385);
+
+                const evalBox = (box) => {
+                    const feats = extractCardFeatures(rgba, w, h, box, Object.assign({}, opts, {
+                        config: cfg,
+                        zoneKey: 'dealer',
+                        minPipPx: 5
+                    }));
+                    if (!feats) return;
+                    const cls = classifyCardFeatures(feats, model, cfg, opts);
+                    if (cls && !cls.rejected) passCards.push(Object.assign({ box, feats }, cls));
+                };
+
+                if (cw <= expFullW * 1.28) {
+                    evalBox({ x: rawComp.x0, y: rawComp.y0, w: cw, h: ch });
+                    continue;
+                }
+
+                const colMidLum = new Float32Array(cw);
+                const colHasInk = new Uint8Array(cw);
+                const colInkLumCut = Math.min(150, Math.round(peakLum * 0.66));
+                const colRedCut = Math.max(20, Math.round(36 * compDimScale));
+                const colRedRMin = Math.max(80, Math.round(120 * compDimScale));
+                for (let lx = 0; lx < cw; lx++) {
+                    const x = rawComp.x0 + lx;
+                    let sumMid = 0, cntMid = 0, inkPx = 0;
+                    for (let y = rawComp.y0 + 2; y <= rawComp.y1 - 2; y++) {
+                        const idx = (y * w + x) * 4;
+                        const r = rgba[idx], g = rgba[idx + 1], b = rgba[idx + 2];
+                        const lum = pixelLum(r, g, b);
+                        const relY = (y - rawComp.y0) / ch;
+                        if (relY >= 0.42 && relY <= 0.64) { sumMid += lum; cntMid++; }
+                        if (!isGoldCoinOrSparkle(r, g, b) &&
+                            (lum < colInkLumCut || (r > colRedRMin && (r - Math.max(g, b)) > colRedCut))) inkPx++;
+                    }
+                    colMidLum[lx] = cntMid > 0 ? sumMid / cntMid : 255;
+                    if (inkPx >= 2) colHasInk[lx] = 1;
+                }
+
+                const minStep = Math.max(9, Math.round(expStripW * 0.74));
+                const maxStep = Math.round(expStripW * 1.34);
+                const cuts = [0];
+                let curX = 0;
+                while (cw - curX > expFullW * 1.18) {
+                    const searchLo = curX + minStep;
+                    const searchHi = Math.min(cw - Math.round(expFullW * 0.72), curX + maxStep);
+                    if (searchLo > searchHi) break;
+                    let bestX = Math.round(curX + expStripW);
+                    let bestScore = -1e9;
+                    for (let lx = searchLo; lx <= searchHi; lx++) {
+                        const dip = 0.5 * (colMidLum[Math.max(0, lx - 2)] + colMidLum[Math.min(cw - 1, lx + 2)]) - colMidLum[lx];
+                        const sc = dip * 2.5 + (colHasInk[lx] ? -10.0 : 6.0) - Math.abs((lx - curX) - expStripW) * 0.75;
+                        if (sc > bestScore) { bestScore = sc; bestX = lx; }
+                    }
+                    cuts.push(bestX);
+                    curX = bestX;
+                }
+                cuts.push(cw);
+
+                for (let i = 0; i < cuts.length - 1; i++) {
+                    evalBox({ x: rawComp.x0 + cuts[i], y: rawComp.y0, w: cuts[i + 1] - cuts[i], h: ch });
+                }
             }
+
+            // Reject tiny residual score ovals ONLY relative to actually validated cards (never relative to a tall white shirt!)
+            if (passCards.length > 1) {
+                const maxValidH = passCards.reduce((m, c) => (c.box.h > m ? c.box.h : m), 0);
+                if (maxValidH >= 20) {
+                    return passCards.filter(c => c.box.h >= maxValidH * 0.65);
+                }
+            }
+            return passCards;
+        };
+
+        let cards = runDealerPass(baseLum, baseSat);
+        // If Pass 1 saw an oversized white shirt blob and returned 0 cards (e.g. dealer's shaded white shirt
+        // sat directly behind/around the 2D overlay card and swallowed it), peel pure-white 2D overlay cards
+        // off the shaded studio shirt using tighter neutral-white paper thresholds!
+        if (cards.length === 0 && hadOversizedWhite) {
+            const hiLum = Math.min(232, Math.max(baseLum + 32, 222));
+            if (hiLum > baseLum + 8) {
+                cards = runDealerPass(hiLum, Math.min(22, baseSat));
+            }
+            if (cards.length === 0 && hiLum < 235) {
+                cards = runDealerPass(235, Math.min(16, baseSat));
+            }
+        }
+        // Automatic dimmed-card fallback when sitting out ("WAIT FOR NEXT GAME") — triggers even if
+        // bright white dealer clothes were present in the box during the bright pass!
+        if (cards.length === 0 && baseLum <= 195) {
+            const dimLum = Math.max(122, baseLum - 46);
+            cards = runDealerPass(dimLum, Math.min(34, baseSat));
         }
         return cards;
     }
@@ -4970,24 +5153,51 @@
                 }
             };
 
-            const mot = measureFastMotion(st.prevSubLums, rgba, w, h, { ignoreGold: true });
+            const prevSubLums = st.prevSubLums;
+            const mot = measureFastMotion(prevSubLums, rgba, w, h, { ignoreGold: true });
             st.prevSubLums = mot.curSubLums;
 
-            // Dealer overlay is crisp 2D upright UI (no perspective split/fanning), and BUST cards vanish quickly:
-            // allow slightly more tolerance for the BUST/score badge animation below the cards and only 1 settle tick!
-            const motMeanMax = (tr.motionMeanMax || 3.5) * (isDealerZone ? 1.6 : 1.0);
-            const motBlockMax = (tr.motionBlockMax || 12.0) * (isDealerZone ? 1.4 : 1.0);
-            if (mot.meanDiff > motMeanMax || mot.maxBlockDiff > motBlockMax) {
-                st.stableFrames = 0;
-                return { emitted, activeCards: [] };
+            if (!isDealerZone) {
+                const motMeanMax = tr.motionMeanMax || 3.5;
+                const motBlockMax = tr.motionBlockMax || 12.0;
+                if (mot.meanDiff > motMeanMax || mot.maxBlockDiff > motBlockMax) {
+                    st.stableFrames = 0;
+                    return { emitted, activeCards: [] };
+                }
+                st.stableFrames++;
+                if (st.stableFrames < 2) return { emitted, activeCards: [] };
+            } else {
+                // Dealer overlay is crisp 2D upright UI often overlapping the dealer's moving white shirt/arm
+                // on the right side of the DEALER box: gate each card on its own local stability instead of
+                // letting high-contrast white sleeve movement elsewhere in the box stall stationary cards!
+                if (!prevSubLums || prevSubLums.length !== mot.curSubLums.length) {
+                    st.stableFrames = 0;
+                    return { emitted, activeCards: [] };
+                }
+                if (mot.meanDiff > 55) {
+                    st.stableFrames = 0;
+                    return { emitted, activeCards: [] };
+                }
+                st.stableFrames++;
             }
-            st.stableFrames++;
-            if (st.stableFrames < (isDealerZone ? 1 : 2)) return { emitted, activeCards: [] };
 
             const detOpts = Object.assign({}, opts, { minInk: 24.0, minWhitePx: 60 });
-            const cards = isDealerZone
+            let cards = isDealerZone
                 ? detectInfiniteDealerZone(rgba, w, h, refGameW, refGameH, model, cfg, detOpts)
                 : detectInfinitePlayerZone(rgba, w, h, refGameW, refGameH, model, cfg, detOpts);
+
+            if (isDealerZone && cards.length > 0) {
+                const cardMotMax = Math.max(8.5, (tr.motionMeanMax || 3.5) * 2.6);
+                const stableCards = cards.filter(c =>
+                    measureBoxSubLumDiff(prevSubLums, mot.curSubLums, w, h, c.box) <= cardMotMax
+                );
+                if (stableCards.length === 0) {
+                    // Cards are physically present but transitioning/appearing on this tick — do not trigger emptyClear!
+                    st.emptySince = 0;
+                    return { emitted, activeCards: [] };
+                }
+                cards = stableCards;
+            }
 
             const peerKey = (zoneKey === 'player') ? 'dealer' : 'player';
             const peerStillActive = (!bettingActive && zoneState[peerKey].slots.some(s => s.confirmed));

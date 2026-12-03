@@ -4930,16 +4930,19 @@
                     rankConf: sl.rankConf
                 });
                 let alreadyEmittedByHole = false;
-                if (zoneKey === 'player' || zoneKey === 'dealer') {
+                if (zoneKey === 'player') {
+                    // FAST HOLE is exclusively the center Player barcode scanner (Dealer cards stay on the
+                    // dealer's own upper felt row and never go through FAST HOLE during dealing).
+                    // Scoping Hole dedup strictly to 'player' guarantees a Player 7♦ never suppresses a Dealer 7♦!
                     const holeMemWin = Math.max(4800, tr.holeDedupWindowMs || 3800);
                     recentHoleEmits = recentHoleEmits.filter(rh => (nowMs - rh.ts) <= holeMemWin);
                     let hIdx = pendingHoleEmits.findIndex(ph => doesCardMatchHole(finalCard, ph.card, false));
                     if (hIdx < 0) hIdx = pendingHoleEmits.findIndex(ph => doesCardMatchHole(finalCard, ph.card, true));
                     if (hIdx >= 0) {
-                        // Overlay confirmed before Hole timer expired -> absorb pending Hole emit
+                        // Overlay confirmed before Hole timer expired -> absorb pending Hole emit (1-to-1 paired!)
                         pendingHoleEmits.splice(hIdx, 1);
                     } else {
-                        // Hole already emitted this exact card a moment ago -> consume 1 entry & suppress duplicate!
+                        // Hole already emitted this exact Player card a moment ago -> consume 1 entry & suppress duplicate!
                         let rIdx = recentHoleEmits.findIndex(rh => doesCardMatchHole(finalCard, rh.card, false));
                         if (rIdx < 0) {
                             rIdx = recentHoleEmits.findIndex(rh =>
@@ -4949,10 +4952,11 @@
                         if (rIdx >= 0) {
                             recentHoleEmits.splice(rIdx, 1);
                             alreadyEmittedByHole = true;
+                        } else {
+                            // Only record in recentPlayerCommits if NOT already paired with a Hole scan,
+                            // so a real 2nd 7♦ arriving shortly after in Hole is never falsely dropped!
+                            recentPlayerCommits.push({ card: finalCard, ts: nowMs });
                         }
-                    }
-                    if (!alreadyEmittedByHole) {
-                        recentPlayerCommits.push({ card: finalCard, ts: nowMs });
                     }
                 }
                 st.recentCommitted.push({

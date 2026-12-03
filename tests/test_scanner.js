@@ -1567,6 +1567,83 @@ function testSplitHandShearAndDimmedPeer(ctx) {
         );
         console.log('  [PASS] Gold celebration coin & sparkle filter (0 motion freeze + 0 fake red ink on black bust card K♠)');
     }
+
+    // 15. Cross-Zone Same-Card Regression: Player receives 7♦ first (Hole + Overlay), then Dealer receives 7♦ -> BOTH MUST EMIT!
+    {
+        const cfg7D = M.mergeConfig('infinite', {
+            tracker: { confirmFrames: 4, dealerConfirmFrames: 2, minBoxConf: 0.50 }
+        });
+        const trk = M.createInfiniteSlotTracker(() => cfg7D, () => hydratedInf);
+        const hw = 90, hh = 90, pw = 220, ph = 160, dw = 200, dh = 120;
+        const emptyH = createRgba(hw, hh, [28, 26, 24]);
+        const hole7D = createRgba(hw, hh, [28, 26, 24]);
+        drawInfiniteCard(hole7D, hw, hh, 18, 16, 46, 54, '7', 'D', 240);
+        const player7D = createRgba(pw, ph, [28, 26, 24]);
+        drawInfiniteCard(player7D, pw, ph, 44, 68, 46, 54, '7', 'D', 240);
+        const dealer7D = createRgba(dw, dh, [24, 28, 34]);
+        drawInfiniteCard(dealer7D, dw, dh, 28, 28, 44, 62, '7', 'D', 240);
+
+        let now = 2000;
+        const allEmits = [];
+        // 1. Player's 7♦ slides through FAST HOLE and releases at 1.9s -> Chip #1 (7D from hole)
+        for (let f = 0; f < 6; f++) {
+            now += 55;
+            for (const c of trk.stepHole(hole7D, hw, hh, now, {})) allEmits.push({ zone: 'hole', card: `${c.rank}${c.suit}` });
+        }
+        for (let f = 0; f < 38; f++) {
+            now += 60;
+            for (const c of trk.stepHole(emptyH, hw, hh, now, {})) allEmits.push({ zone: 'hole', card: `${c.rank}${c.suit}` });
+        }
+        assert.deepStrictEqual(allEmits, [{ zone: 'hole', card: '7D' }], 'Player 7♦ emitted via Hole first');
+
+        // 2. 0.2s later, Dealer receives a SECOND 7♦ in DEALER OVERLAY -> MUST NOT be suppressed by Player's Hole 7♦!
+        for (let f = 0; f < 4; f++) {
+            now += 35;
+            for (const c of trk.stepOverlayZone('dealer', dealer7D, dw, dh, 960, 720, now, {}).emitted) {
+                allEmits.push({ zone: 'dealer', card: `${c.rank}${c.suit}` });
+            }
+        }
+        assert.deepStrictEqual(
+            allEmits,
+            [{ zone: 'hole', card: '7D' }, { zone: 'dealer', card: '7D' }],
+            `Dealer 7♦ MUST emit even right after Player 7♦ via Hole, got ${JSON.stringify(allEmits)}`
+        );
+
+        // 3. Player Overlay then confirms Player's 7♦ -> STILL deduplicated against Hole (total stays 2: 1 Player + 1 Dealer)!
+        for (let f = 0; f < 8; f++) {
+            now += 65;
+            for (const c of trk.stepOverlayZone('player', player7D, pw, ph, 800, 560, now, {}).emitted) {
+                allEmits.push({ zone: 'player', card: `${c.rank}${c.suit}` });
+            }
+        }
+        assert.strictEqual(allEmits.length, 2, `Player Overlay must still dedup against Hole (total 2: Player 7♦ + Dealer 7♦), got ${JSON.stringify(allEmits)}`);
+
+        // 4. Also test reverse timing: Player 7♦ pending in Hole -> Dealer 7♦ confirms at 0.3s -> Dealer does NOT steal Player's pending Hole 7♦!
+        const trk2 = M.createInfiniteSlotTracker(() => cfg7D, () => hydratedInf);
+        const emits2 = [];
+        let t2 = 5000;
+        for (let f = 0; f < 6; f++) {
+            t2 += 55;
+            for (const c of trk2.stepHole(hole7D, hw, hh, t2, {})) emits2.push({ zone: 'hole', card: `${c.rank}${c.suit}` });
+        }
+        for (let f = 0; f < 4; f++) {
+            t2 += 35;
+            for (const c of trk2.stepOverlayZone('dealer', dealer7D, dw, dh, 960, 720, t2, {}).emitted) {
+                emits2.push({ zone: 'dealer', card: `${c.rank}${c.suit}` });
+            }
+            for (const c of trk2.stepHole(emptyH, hw, hh, t2, {})) emits2.push({ zone: 'hole', card: `${c.rank}${c.suit}` });
+        }
+        for (let f = 0; f < 38; f++) {
+            t2 += 60;
+            for (const c of trk2.stepHole(emptyH, hw, hh, t2, {})) emits2.push({ zone: 'hole', card: `${c.rank}${c.suit}` });
+        }
+        assert.deepStrictEqual(
+            emits2,
+            [{ zone: 'dealer', card: '7D' }, { zone: 'hole', card: '7D' }],
+            `Dealer 7♦ confirming while Player 7♦ is pending in Hole must emit BOTH cards, got ${JSON.stringify(emits2)}`
+        );
+        console.log('  [PASS] Cross-zone identical card (Player 7♦ + Dealer 7♦): both emit cleanly with 0 false suppression');
+    }
 }
 
 async function main() {

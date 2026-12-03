@@ -129,6 +129,7 @@
     const btnGridPreDeal = $('btnGridPreDeal');
     const mainGrid = $('mainGrid');
     const bottomGrid = $('bottomGrid');
+    const panelGrid = $('panelGrid');
     const panelDeck = $('panelDeck');
     const panelSideKelly = $('panelSideKelly');
     const panelLogs = $('panelLogs');
@@ -814,7 +815,7 @@
             b.classList.toggle('active', b.dataset.wf === workflow);
         });
         if (workflow === 'stream') {
-            bottomGrid.insertBefore(panelDeck, panelLogs);
+            if (panelGrid && panelDeck) panelGrid.appendChild(panelDeck);
         } else {
             mainGrid.insertBefore(panelDeck, panelSideKelly);
         }

@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Blackjack CD Advantage Engine</title>
-    <link rel="stylesheet" href="style.css?v=32">
+    <link rel="stylesheet" href="style.css?v=33">
 </head>
 <body class="wf-stream preset-infinite">
     <div class="app">
@@ -260,6 +260,21 @@
                         </div>
                     </div>
                 </div>
+
+                <!-- Deck Composition (embedded inside Live CD Strategy Grid in Stream mode; moved to mainGrid in Hand mode) -->
+                <section class="panel" id="panelDeck">
+                    <div class="panel-hdr-row">
+                        <h2>Remaining Deck Composition</h2>
+                        <span class="sb-suit-mode live" id="deckSuitBadge" style="display:none;" title="Complete 52-card remaining composition broken down by suit (♠ ♣ ♥ ♦)">52-Card Suit View</span>
+                    </div>
+                    <div class="chart-wrapper">
+                        <canvas id="deckChart"></canvas>
+                    </div>
+                    <div class="deck-legend" id="deckLegend"></div>
+                    <div class="deck-suit-wrap" id="deckSuitWrap" style="display:none;">
+                        <table class="deck-suit-table" id="deckSuitTable" aria-label="Remaining deck composition by rank and suit"></table>
+                    </div>
+                </section>
             </section>
 
             <!-- Exact Hand Mode: Optimal Play & EVs -->
@@ -298,21 +313,6 @@
                     </tbody>
                 </table>
                 <div class="basic-ref" id="basicRef">Basic Strategy: —</div>
-            </section>
-
-            <!-- Deck Chart (placed in bottomGrid during Stream mode, mainGrid during Hand mode) -->
-            <section class="panel" id="panelDeck">
-                <div class="panel-hdr-row">
-                    <h2>Remaining Deck Composition</h2>
-                    <span class="sb-suit-mode live" id="deckSuitBadge" style="display:none;" title="Complete 52-card remaining composition broken down by suit (♠ ♣ ♥ ♦)">52-Card Suit View</span>
-                </div>
-                <div class="chart-wrapper">
-                    <canvas id="deckChart"></canvas>
-                </div>
-                <div class="deck-legend" id="deckLegend"></div>
-                <div class="deck-suit-wrap" id="deckSuitWrap" style="display:none;">
-                    <table class="deck-suit-table" id="deckSuitTable" aria-label="Remaining deck composition by rank and suit"></table>
-                </div>
             </section>
 
             <!-- Right: Side Bets & Betting / Micro-BR Ramp -->
@@ -504,7 +504,7 @@
             </section>
         </div>
 
-        <!-- Bottom Grid: Card Logs & Rules (+ Deck Chart in Stream mode) -->
+        <!-- Bottom Grid: Card Logs & Rules -->
         <div class="bottom-grid" id="bottomGrid">
             <section class="panel" id="panelLogs">
                 <h2>Recent Cards (last 20)</h2>
@@ -777,6 +777,6 @@
 
     <script src="scanner_model.js?v=70"></script>
     <script src="scanner.js?v=70"></script>
-    <script src="app.js?v=71"></script>
+    <script src="app.js?v=72"></script>
 </body>
 </html>

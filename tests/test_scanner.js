@@ -848,9 +848,20 @@ function testBettingPhaseHoleSuppression(ctx) {
                 }
             }
             for (const ln of lines) {
-                const startX = Math.round((rw - ln.strokes * ln.step) * 0.5);
-                for (let k = 0; k < ln.strokes; k++) {
-                    fillRect(buf, rw, rh, startX + k * ln.step, ln.y, ln.sw || 3, ln.sh || 12, ln.rgb);
+                const sw = ln.sw || 3, sh = ln.sh || 12, gap = ln.gap || 2, spGap = ln.wordGap || 9;
+                const wordSizes = ln.words || [ln.strokes];
+                let totalW = 0;
+                for (let wi = 0; wi < wordSizes.length; wi++) {
+                    totalW += wordSizes[wi] * (sw + gap) - gap;
+                    if (wi < wordSizes.length - 1) totalW += spGap;
+                }
+                let cx = Math.round((rw - totalW) * 0.5);
+                for (let wi = 0; wi < wordSizes.length; wi++) {
+                    for (let k = 0; k < wordSizes[wi]; k++) {
+                        fillRect(buf, rw, rh, cx, ln.y, sw, sh, ln.rgb);
+                        cx += sw + gap;
+                    }
+                    cx = cx - gap + spGap;
                 }
             }
         };
@@ -872,20 +883,40 @@ function testBettingPhaseHoleSuppression(ctx) {
         const moveHandRes = M.detectInfiniteBettingPhase(movingDealerHand, rw, rh, infCfg);
         assert.strictEqual(moveHandRes.active, false, `Moving dealer hand/finger across white shirt + dark chair/tie must NEVER false-trigger BETS, got ${JSON.stringify(moveHandRes)}`);
 
-        // Positive 1 (exact Screenshot #1 & #2): Single-line "DEALER WINS" (or any language) dark veil + centered white text
+        // Negative guards (exact DEALING screenshot + other 1-word status labels):
+        // "DEALING" (7 letters, 1 word), "SHUFFLING" (9 letters, 1 word), "WAIT" (4 letters, 1 word) MUST NOT pause Hole!
+        for (const [labelName, nLetters] of [['DEALING', 7], ['SHUFFLING', 9], ['INSURANCE', 9], ['WAIT', 4]]) {
+            const oneWord = makeWhiteShirtDealer();
+            applyResultBanner(oneWord, 66, 95, 0.58, [
+                { words: [nLetters], sw: 4, gap: 2, y: 74, sh: 13, rgb: [244, 244, 246] }
+            ]);
+            const owRes = M.detectInfiniteBettingPhase(oneWord, rw, rh, infCfg);
+            assert.strictEqual(owRes.active, false, `Single-word "${labelName}" banner must NOT pause Hole, got ${JSON.stringify(owRes)}`);
+        }
+
+        // Positive 1 (exact Screenshot #1 & #2): Multi-word "DEALER WINS" dark veil + centered white text
         const dealerWins = makeWhiteShirtDealer();
         applyResultBanner(dealerWins, 66, 95, 0.58, [
-            { strokes: 14, step: 7, y: 74, sw: 3, sh: 13, rgb: [242, 242, 245] }
+            { words: [6, 4], sw: 4, gap: 2, wordGap: 9, y: 74, sh: 13, rgb: [242, 242, 245] }
         ]);
         const dwRes = M.detectInfiniteBettingPhase(dealerWins, rw, rh, infCfg);
         assert.strictEqual(dwRes.active, true, `DEALER WINS banner over white shirt must trigger BETS pause: ${JSON.stringify(dwRes)}`);
         assert.strictEqual(dwRes.uiMode, 'result', `Expected uiMode=result for DEALER WINS, got ${dwRes.uiMode}`);
 
+        // Positive 1b (localized 3-word result banner e.g. "VINCE IL BANCO" / "GANA LA BANCA")
+        const localizedWins = makeWhiteShirtDealer();
+        applyResultBanner(localizedWins, 66, 95, 0.58, [
+            { words: [5, 2, 5], sw: 4, gap: 2, wordGap: 8, y: 74, sh: 13, rgb: [242, 242, 245] }
+        ]);
+        const locRes = M.detectInfiniteBettingPhase(localizedWins, rw, rh, infCfg);
+        assert.strictEqual(locRes.active, true, `Localized multi-word result banner ("VINCE IL BANCO") must trigger BETS pause: ${JSON.stringify(locRes)}`);
+        assert.strictEqual(locRes.uiMode, 'result', `Expected uiMode=result for localized result banner, got ${locRes.uiMode}`);
+
         // Positive 2 (exact Screenshot #5): Two-line "YOU WIN / $ 920" dark veil + pale-gold top line + white bottom line
         const youWinWhite = makeWhiteShirtDealer();
         applyResultBanner(youWinWhite, 42, 98, 0.60, [
-            { strokes: 11, step: 8, y: 51, sw: 3, sh: 13, rgb: [242, 224, 126] }, // pale-gold "YOU WIN"
-            { strokes: 7,  step: 9, y: 72, sw: 3, sh: 15, rgb: [244, 244, 246] }  // white "$ 920"
+            { words: [3, 3], sw: 4, gap: 2, wordGap: 9, y: 51, sh: 13, rgb: [242, 224, 126] }, // pale-gold "YOU WIN"
+            { words: [1, 3], sw: 4, gap: 2, wordGap: 8, y: 72, sh: 15, rgb: [244, 244, 246] }  // white "$ 920"
         ]);
         const ywWhiteRes = M.detectInfiniteBettingPhase(youWinWhite, rw, rh, infCfg);
         assert.strictEqual(ywWhiteRes.active, true, `YOU WIN / $920 banner over white shirt must trigger BETS pause: ${JSON.stringify(ywWhiteRes)}`);
@@ -897,8 +928,8 @@ function testBettingPhaseHoleSuppression(ctx) {
         fillRect(youWinDark, rw, rh, 128, 4, 64, 34, [196, 152, 134]); // pale chest/neck above banner
         fillRect(youWinDark, rw, rh, 106, 98, 108, 16, [186, 142, 122]); // arms/table below banner
         applyResultBanner(youWinDark, 38, 94, 0.62, [
-            { strokes: 11, step: 8, y: 47, sw: 3, sh: 13, rgb: [242, 224, 126] },
-            { strokes: 7,  step: 9, y: 68, sw: 3, sh: 15, rgb: [244, 244, 246] }
+            { words: [3, 3], sw: 4, gap: 2, wordGap: 9, y: 47, sh: 13, rgb: [242, 224, 126] },
+            { words: [1, 3], sw: 4, gap: 2, wordGap: 8, y: 68, sh: 15, rgb: [244, 244, 246] }
         ]);
         // Scatter bright golden celebration coins across top/bottom banner borders
         fillRect(youWinDark, rw, rh, 72, 34, 12, 12, [244, 204, 58]);
@@ -907,15 +938,7 @@ function testBettingPhaseHoleSuppression(ctx) {
         assert.strictEqual(ywDarkRes.active, true, `YOU WIN / $705 over dark dress + gold coins must trigger BETS pause: ${JSON.stringify(ywDarkRes)}`);
         assert.strictEqual(ywDarkRes.uiMode, 'result', `Expected uiMode=result for YOU WIN (dark dress), got ${ywDarkRes.uiMode}`);
 
-        // Positive 4 (short non-English/short label e.g. "PUSH" / "WIN" with only 7 thin strokes)
-        const shortPush = makeWhiteShirtDealer();
-        applyResultBanner(shortPush, 66, 94, 0.58, [
-            { strokes: 7, step: 7, y: 74, sw: 3, sh: 12, rgb: [242, 242, 245] }
-        ]);
-        const pushRes = M.detectInfiniteBettingPhase(shortPush, rw, rh, infCfg);
-        assert.strictEqual(pushRes.active, true, `Short round-result banner ("PUSH" / "WIN") must trigger BETS pause: ${JSON.stringify(pushRes)}`);
-
-        // Positive 5 (exact Screenshot #2: lighter alpha=0.30 soft-feathered DEALER WINS veil over bright white shirt!)
+        // Positive 4 (exact Screenshot #2: lighter alpha=0.30 soft-feathered multi-word DEALER WINS veil over bright white shirt!)
         const softDealerWins = makeWhiteShirtDealer();
         for (let y = 64; y <= 96; y++) {
             const vFade = Math.min(1.0, (y - 63) / 4, (97 - y) / 4);
@@ -930,24 +953,50 @@ function testBettingPhaseHoleSuppression(ctx) {
                 softDealerWins[i + 2] = Math.round(softDealerWins[i + 2] * (1 - a) + 14 * a);
             }
         }
-        for (let k = 0; k < 14; k++) {
-            fillRect(softDealerWins, rw, rh, 111 + k * 7, 74, 3, 13, [245, 245, 248]);
-        }
+        // Two words ("DEALER" 6 letters + 9px space + "WINS" 4 letters)
+        for (let k = 0; k < 6; k++) fillRect(softDealerWins, rw, rh, 126 + k * 6, 74, 4, 13, [245, 245, 248]);
+        for (let k = 0; k < 4; k++) fillRect(softDealerWins, rw, rh, 171 + k * 6, 74, 4, 13, [245, 245, 248]);
         const softDwRes = M.detectInfiniteBettingPhase(softDealerWins, rw, rh, infCfg);
         assert.strictEqual(softDwRes.active, true, `Soft-feathered alpha=0.30 DEALER WINS banner over white shirt must trigger BETS pause: ${JSON.stringify(softDwRes)}`);
         assert.strictEqual(softDwRes.uiMode, 'result', `Expected uiMode=result for soft DEALER WINS, got ${softDwRes.uiMode}`);
 
-        // Tracker integration: single-frame spike MUST NOT jitter-activate; 2-tick DEALER WINS pauses Hole BEFORE K♦ scoop!
+        // Tracker integration:
+        //   (a) Single-frame spike MUST NOT jitter-activate;
+        //   (b) "DEALING" banner MUST NOT pause Hole so dealt Card #1 (J♣) emits cleanly!
+        //   (c) Persistent "DEALER WINS" (2+ ticks) immediately pauses Hole so scooped K♦ emits 0 cards!
         const trkRes = M.createInfiniteSlotTracker(() => infCfg, () => hydratedInf);
         const hwR = 90, hhR = 90;
         const emptyHR = createRgba(hwR, hhR, [22, 32, 28]);
+        const dealJC = createRgba(hwR, hhR, [22, 32, 28]);
+        drawInfiniteCard(dealJC, hwR, hhR, 18, 16, 46, 54, 'J', 'C', 240);
         const scoopKD = createRgba(hwR, hhR, [22, 32, 28]);
         drawInfiniteCard(scoopKD, hwR, hhR, 18, 16, 46, 54, 'K', 'D', 240);
+        const dealingBanner = makeWhiteShirtDealer();
+        applyResultBanner(dealingBanner, 66, 95, 0.58, [
+            { words: [7], sw: 4, gap: 2, y: 74, sh: 13, rgb: [244, 244, 246] }
+        ]);
         let tR = 1000;
         // 1-frame transient spike followed by plain white-shirt dealer must NEVER activate bettingActive!
         trkRes.stepBettingPhase(dealerWins, rw, rh, tR += 65, {});
         const afterOneSpike = trkRes.stepBettingPhase(liveWhiteShirt, rw, rh, tR += 65, {});
         assert.strictEqual(afterOneSpike.active, false, 'Single-frame BETS spike must NOT jitter-activate pause');
+        // While DEALING is visible, J♣ sliding through Hole MUST emit cleanly (not paused!)
+        const dealHoleEmits = [];
+        for (let f = 0; f < 10; f++) {
+            tR += 65;
+            trkRes.stepBettingPhase(dealingBanner, rw, rh, tR, {});
+            dealHoleEmits.push(...trkRes.stepHole(f < 2 ? emptyHR : dealJC, hwR, hhR, tR, {}));
+        }
+        for (let f = 0; f < 40; f++) {
+            tR += 65;
+            trkRes.stepBettingPhase(dealingBanner, rw, rh, tR, {});
+            dealHoleEmits.push(...trkRes.stepHole(emptyHR, hwR, hhR, tR, {}));
+        }
+        assert.deepStrictEqual(
+            dealHoleEmits.map(c => `${c.rank}${c.suit}`),
+            ['JC'],
+            `Dealt J♣ during DEALING banner must emit cleanly via Hole, got ${JSON.stringify(dealHoleEmits.map(c => c.rank + c.suit))}`
+        );
         // Real persistent DEALER WINS (2+ ticks) immediately pauses Hole so scooped K♦ emits 0 cards!
         const resHoleEmits = [];
         for (let f = 0; f < 8; f++) {

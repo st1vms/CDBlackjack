@@ -4828,22 +4828,28 @@
                     let totalThinPx = 0, totalWidePx = 0;
                     let txtX0 = w, txtX1 = -1;
                     let topPadClean = false;
+                    const rowThinFlags = new Uint8Array(bandH);
+                    const rowGoldPxArr = new Uint16Array(bandH);
+                    const rowWhitePxArr = new Uint16Array(bandH);
 
                     for (let y = y0 + 1; y <= y1 - 1; y++) {
                         const ro = y * w;
                         let thinRuns = 0, rowThin = 0, rowWide = 0;
-                        let runLen = 0, runStart = -1;
+                        let rowGoldThin = 0, rowWhiteThin = 0;
+                        let runLen = 0, runStart = -1, runGold = 0, runWhite = 0;
                         const finishRun = (endX) => {
                             if (runLen <= 0) return;
                             if (runLen <= maxStrokeW) {
                                 thinRuns++;
                                 rowThin += runLen;
+                                rowGoldThin += runGold;
+                                rowWhiteThin += runWhite;
                                 if (runStart < txtX0) txtX0 = runStart;
                                 if (endX > txtX1) txtX1 = endX;
                             } else {
                                 rowWide += runLen;
                             }
-                            runLen = 0; runStart = -1;
+                            runLen = 0; runStart = -1; runGold = 0; runWhite = 0;
                         };
                         for (let x = txtScanX0; x <= txtScanX1; x++) {
                             const p = ro + x;
@@ -4860,6 +4866,7 @@
                             if (isWhiteTxt || isGoldTxt) {
                                 if (runLen === 0) runStart = x;
                                 runLen++;
+                                if (isGoldTxt) runGold++; else runWhite++;
                             } else {
                                 finishRun(x - 1);
                             }
@@ -4870,8 +4877,12 @@
                             topPadClean = true;
                         }
                         if (y >= y0 + 2 && y <= y1 - 2) {
+                            const ly = y - y0;
+                            rowGoldPxArr[ly] = rowGoldThin;
+                            rowWhitePxArr[ly] = rowWhiteThin;
                             totalThinPx += rowThin;
                             totalWidePx += rowWide;
+                            if (thinRuns >= 3) rowThinFlags[ly] = 1;
                             if (thinRuns >= 4) {
                                 textRows++;
                                 sumThinRuns += thinRuns;
@@ -4892,6 +4903,143 @@
                         totalWidePx <= totalThinPx * 0.65 &&
                         thinDensity >= 0.012 && thinDensity <= 0.38 &&
                         txtCxNorm >= 0.22 && txtCxNorm <= 0.78) {
+                        // Exclude 1-word status banners (e.g. "DEALING", "SHUFFLING", "INSURANCE", "WAIT"):
+                        // Accept ONLY:
+                        //   (A) 2-line pale-gold + white payout banners ("YOU WIN / $920", "HAI VINTO / €50"), OR
+                        //   (B) Multi-word (>=2 distinct words separated by a clear inter-word space gap) banners
+                        //       ("DEALER WINS", "DEALER BUST", "VINCE IL BANCO", "YOU WIN", etc.)!
+                        const txtLines = [];
+                        let curLy0 = -1, curLy1 = -1, lGap = 0;
+                        const pushLine = () => {
+                            if (curLy0 >= 0) {
+                                const lh = curLy1 - curLy0 + 1;
+                                if (lh >= 4) {
+                                    let gSum = 0, wSum = 0;
+                                    for (let k = curLy0; k <= curLy1; k++) { gSum += rowGoldPxArr[k]; wSum += rowWhitePxArr[k]; }
+                                    txtLines.push({ ly0: y0 + curLy0, ly1: y0 + curLy1, lh, goldPx: gSum, whitePx: wSum });
+                                }
+                            }
+                            curLy0 = -1; curLy1 = -1; lGap = 0;
+                        };
+                        for (let ly = 2; ly <= bandH - 3; ly++) {
+                            if (rowThinFlags[ly]) {
+                                if (curLy0 < 0) curLy0 = ly;
+                                curLy1 = ly;
+                                lGap = 0;
+                            } else if (curLy0 >= 0) {
+                                lGap++;
+                                if (lGap > 1) pushLine();
+                            }
+                        }
+                        pushLine();
+
+                        let isTwoLineWinBanner = false;
+                        if (txtLines.length >= 2) {
+                            const l0 = txtLines[0], l1 = txtLines[1];
+                            const lineGap = l1.ly0 - l0.ly1 - 1;
+                            const hasGoldTop = l0.goldPx >= 18 && l0.goldPx >= l0.whitePx * 0.45;
+                            const hasBrightBot = (l1.whitePx + l1.goldPx) >= 14;
+                            if (lineGap >= 2 && hasGoldTop && hasBrightBot) {
+                                isTwoLineWinBanner = true;
+                            }
+                        }
+
+                        let isMultiWordBanner = false;
+                        if (!isTwoLineWinBanner && txtLines.length >= 1) {
+                            // Inspect primary text line for >= 2 substantial words separated by a clear space gap
+                            let mainLine = txtLines[0];
+                            for (let k = 1; k < txtLines.length; k++) {
+                                if ((txtLines[k].goldPx + txtLines[k].whitePx) > (mainLine.goldPx + mainLine.whitePx)) {
+                                    mainLine = txtLines[k];
+                                }
+                            }
+                            const colTxt = sharedScratch.u8('bp_ctxt', w);
+                            colTxt.fill(0, txtScanX0, txtScanX1 + 1);
+                            for (let y = mainLine.ly0; y <= mainLine.ly1; y++) {
+                                const ro = y * w;
+                                let rLen = 0, rSt = -1;
+                                const markRun = (rEnd) => {
+                                    if (rLen > 0 && rLen <= maxStrokeW) {
+                                        for (let rx = rSt; rx <= rEnd; rx++) colTxt[rx] = 1;
+                                    }
+                                    rLen = 0; rSt = -1;
+                                };
+                                for (let x = txtScanX0; x <= txtScanX1; x++) {
+                                    const p = ro + x;
+                                    const i = p * 4;
+                                    const r = rgba[i], g = rgba[i + 1], b = rgba[i + 2];
+                                    const lum = lumBuf[p];
+                                    const sat = satBuf[p];
+                                    const localLift = lum - colBgLum[x];
+                                    const isW = (lum >= whiteTxtMin && sat <= 46 && localLift >= 38);
+                                    const isG = !isW && (
+                                        r >= goldRMin && g >= goldGMin && lum >= goldLMin && localLift >= 32 &&
+                                        (r - b) >= 24 && (g - b) >= 16 && (r - g) <= 52
+                                    );
+                                    if (isW || isG) {
+                                        if (rLen === 0) rSt = x;
+                                        rLen++;
+                                    } else {
+                                        markRun(x - 1);
+                                    }
+                                }
+                                markRun(txtScanX1);
+                            }
+
+                            const blocks = [];
+                            let bx0 = -1;
+                            for (let x = txtScanX0; x <= txtScanX1; x++) {
+                                if (colTxt[x]) {
+                                    if (bx0 < 0) bx0 = x;
+                                } else if (bx0 >= 0) {
+                                    blocks.push({ x0: bx0, x1: x - 1 });
+                                    bx0 = -1;
+                                }
+                            }
+                            if (bx0 >= 0) blocks.push({ x0: bx0, x1: txtScanX1 });
+
+                            if (blocks.length >= 2) {
+                                const gaps = [];
+                                for (let k = 1; k < blocks.length; k++) {
+                                    gaps.push(blocks[k].x0 - blocks[k - 1].x1 - 1);
+                                }
+                                const sortedGaps = gaps.slice().sort((a, b) => a - b);
+                                const lh = mainLine.lh;
+                                let wordGapMin = Math.max(5, Math.round(lh * 0.38));
+                                if (sortedGaps.length >= 3) {
+                                    const baseLetterGap = Math.min(Math.round(lh * 0.32), sortedGaps[Math.floor(sortedGaps.length * 0.35)]);
+                                    wordGapMin = Math.max(wordGapMin, Math.round(baseLetterGap * 1.9));
+                                }
+                                // Group blocks into words split at gaps >= wordGapMin
+                                const words = [];
+                                let wx0 = blocks[0].x0, wx1 = blocks[0].x1;
+                                let wInk = blocks[0].x1 - blocks[0].x0 + 1;
+                                for (let k = 1; k < blocks.length; k++) {
+                                    const g = gaps[k - 1];
+                                    if (g >= wordGapMin) {
+                                        words.push({ w: wx1 - wx0 + 1, ink: wInk });
+                                        wx0 = blocks[k].x0;
+                                        wx1 = blocks[k].x1;
+                                        wInk = blocks[k].x1 - blocks[k].x0 + 1;
+                                    } else {
+                                        wx1 = blocks[k].x1;
+                                        wInk += (blocks[k].x1 - blocks[k].x0 + 1);
+                                    }
+                                }
+                                words.push({ w: wx1 - wx0 + 1, ink: wInk });
+
+                                const minWordW = Math.max(10, Math.round(lh * 0.85));
+                                const minWordInk = Math.max(5, Math.round(lh * 0.45));
+                                const substWords = words.filter(wd => wd.w >= minWordW && wd.ink >= minWordInk);
+                                const lineSpanW = blocks[blocks.length - 1].x1 - blocks[0].x0 + 1;
+                                if (substWords.length >= 2 && lineSpanW >= Math.max(46, Math.round(lh * 4.5))) {
+                                    isMultiWordBanner = true;
+                                }
+                            }
+                        }
+
+                        if (!isTwoLineWinBanner && !isMultiWordBanner) continue;
+
                         const conf = Math.min(0.98,
                             0.60 +
                             Math.min(0.16, topFrac * 0.18) +

@@ -4121,8 +4121,8 @@
                     (g >= 118 && r >= 92 && (g - b) >= 38 && (r - b) >= 18 && (g - r) >= -10)
                 );
                 const isYellow = !isGreen && (
-                    r >= 122 && g >= 104 && b <= 116 &&
-                    (r - b) >= 34 && (g - b) >= 26 && Math.abs(r - g) <= 58
+                    r >= 152 && g >= 132 && b <= 104 &&
+                    (r - b) >= 56 && (g - b) >= 44 && Math.abs(r - g) <= 44
                 );
                 const isRed = !isGreen && !isYellow && (
                     r >= 138 && (r - g) >= 46 && (r - b) >= 54 && g <= 112 && b <= 108
@@ -4313,11 +4313,11 @@
                 prevW = isW;
 
                 let ch = 0;
-                if (r >= 134 && (r - g) >= 46 && (r - b) >= 54 && g <= 118 && b <= 114) ch = 1;      // Red (5 / REPEAT)
-                else if (g >= 90 && (g - r) >= 18 && (g - b) >= 16) ch = 2;                          // Green (25)
-                else if (b >= 115 && r >= 78 && (b - g) >= 22 && (r - g) >= 8 && g <= 130) ch = 3;   // Purple (500)
-                else if (r >= 148 && g >= 112 && b <= 96 && (r - b) >= 64 && (g - b) >= 36 && (r - g) <= 68) ch = 4; // Gold (1000)
-                else if (b >= 128 && (b - r) >= 32 && (b - g) >= 12 && r <= 118) ch = 5;             // Blue (0.5 / 10)
+                if (r >= 142 && (r - g) >= 54 && (r - b) >= 60 && g <= 108 && b <= 104) ch = 1;       // Vivid Red chip (5 / REPEAT)
+                else if (g >= 96 && (g - r) >= 24 && (g - b) >= 20) ch = 2;                           // Vivid Green chip (25)
+                else if (b >= 118 && r >= 88 && (b - g) >= 26 && (r - g) >= 14 && g <= 122) ch = 3;   // Vivid Purple chip (500)
+                else if (r >= 165 && g >= 125 && b <= 78 && (r - b) >= 88 && (g - b) >= 50 && (r - g) <= 56) ch = 4; // Vivid Gold chip (1000)
+                else if (b >= 150 && (b - r) >= 52 && (b - g) >= 22 && r <= 108) ch = 5;              // Vivid Bright Blue chip (0.5 / 10)
                 chipHue[ro + x] = ch;
             }
             rowWTrans[y] = trans;
@@ -4379,7 +4379,7 @@
                 let bandWhitePx = 0;
                 for (let ry = y0; ry <= y1; ry++) bandWhitePx += rowWhite[ry];
                 const bandWhiteFrac = bandWhitePx / (chipBandH * w);
-                if (bandWhiteFrac < 0.015) continue;
+                if (bandWhiteFrac < 0.010) continue;
 
                 const foundClusters = [];
                 for (let hueId = 1; hueId <= 5; hueId++) {
@@ -4390,15 +4390,67 @@
                             if (chipHue[ro + x] === hueId) colCnt[x]++;
                         }
                     }
-                    // Find best compact chip-sized horizontal cluster for this hue
+                    // Find best compact, vertically-bounded round chip cluster for this hue
+                    // (rejects tall vertical neckties, studio walls, wide table rails, bare skin hands, and white cards!)
                     let bestCl = null;
                     let sx = -1, ex = -1, gap = 0, pxTot = 0;
                     const flushCl = () => {
                         if (sx >= 0) {
                             const cw = ex - sx + 1;
-                            if (cw >= minChipW && cw <= maxChipW && pxTot >= minChipPx) {
-                                if (!bestCl || pxTot > bestCl.px) {
-                                    bestCl = { hueId, cx: (sx + ex) * 0.5, cw, px: pxTot };
+                            const boxArea = cw * chipBandH;
+                            const inHueFrac = pxTot / Math.max(1, boxArea);
+                            if (cw >= minChipW && cw <= maxChipW && pxTot >= minChipPx && inHueFrac >= 0.20) {
+                                // Trace the cluster's ACTUAL contiguous vertical span [clY0..clY1] across the full BETS box:
+                                // real casino chips are compact round discs (aspect ~1.0, height <= 56% of BETS),
+                                // whereas dealer neckties & studio walls span vertically across the whole box!
+                                let clY0 = y0, clY1 = y1;
+                                const minRowPx = Math.max(2, Math.round(cw * 0.14));
+                                // Trim inward to actual top/bottom inside [y0..y1], then expand outward while hue persists
+                                let topIn = y1, botIn = y0;
+                                for (let ry = y0; ry <= y1; ry++) {
+                                    const ro = ry * w;
+                                    let rc = 0;
+                                    for (let x = sx; x <= ex; x++) if (chipHue[ro + x] === hueId) rc++;
+                                    if (rc >= minRowPx) {
+                                        if (ry < topIn) topIn = ry;
+                                        if (ry > botIn) botIn = ry;
+                                    }
+                                }
+                                clY0 = topIn; clY1 = botIn;
+                                for (let ry = clY0 - 1; ry >= 0; ry--) {
+                                    const ro = ry * w;
+                                    let rc = 0;
+                                    for (let x = sx; x <= ex; x++) if (chipHue[ro + x] === hueId) rc++;
+                                    if (rc >= minRowPx) clY0 = ry;
+                                    else break;
+                                }
+                                for (let ry = clY1 + 1; ry < h; ry++) {
+                                    const ro = ry * w;
+                                    let rc = 0;
+                                    for (let x = sx; x <= ex; x++) if (chipHue[ro + x] === hueId) rc++;
+                                    if (rc >= minRowPx) clY1 = ry;
+                                    else break;
+                                }
+                                const clH = clY1 - clY0 + 1;
+                                const aspect = cw / Math.max(1, clH);
+                                const isRoundDisc = clH >= Math.max(7, Math.round(h * 0.09)) &&
+                                    clH <= Math.round(h * 0.56) &&
+                                    aspect >= 0.52 && aspect <= 1.78;
+                                if (isRoundDisc) {
+                                    // Check crisp internal white chip marking (denomination digit / white dashed rim)
+                                    // AND reject mostly-white objects (like red playing cards overlapping the left border!)
+                                    let cWhite = 0;
+                                    for (let ry = clY0; ry <= clY1; ry++) {
+                                        const ro = ry * w;
+                                        for (let x = sx; x <= ex; x++) {
+                                            if (whiteMask[ro + x]) cWhite++;
+                                        }
+                                    }
+                                    if (cWhite >= 3 && cWhite <= cw * clH * 0.55) {
+                                        if (!bestCl || pxTot > bestCl.px) {
+                                            bestCl = { hueId, cx: (sx + ex) * 0.5, cy: (clY0 + clY1) * 0.5, cw, clH, px: pxTot };
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -4428,9 +4480,12 @@
                     }
                 }
 
+                // Require at least one non-warm casino anchor hue (Green 25, Purple 500, or Bright Blue)
+                // so red card ink + warm dealer hands/gold rail can NEVER conspire to fake a chip tray!
+                const hasAnchorHue = distinct.some(d => d.hueId === 2 || d.hueId === 3 || d.hueId === 5);
                 const hasText = !!(textBand && textBand.found);
-                const strongTray = distinct.length >= 3;
-                const textPlusTray = distinct.length >= 2 && hasText;
+                const strongTray = hasAnchorHue && distinct.length >= 3;
+                const textPlusTray = hasAnchorHue && distinct.length >= 2 && hasText;
                 if (strongTray || textPlusTray) {
                     const conf = Math.min(0.99,
                         0.62 +
@@ -4521,6 +4576,275 @@
                     }
                 }
             }
+        }
+
+        // Variant 4: Language-Independent Round-Result Dark Translucent Banner
+        // Detects Evolution's end-of-round banners ("DEALER WINS", "YOU WIN / $920", "PUSH", "DEALER BUST",
+        // in ANY language!) so Hole detection pauses BEFORE the dealer scoops finished cards into the hole:
+        //   1. Razor-straight horizontal semi-transparent dark veil (uniform column-wise darkening step at y0
+        //      and brightening step at y1 across the central 64% of BETS, ignoring flying gold coins!)
+        //   2. Darkened veil interior (even over a bright white shirt)
+        //   3. Centered crisp thin-stroke white and/or pale-gold lettering strictly padded inside [y0..y1].
+        if (h >= 28 && w >= 72) {
+            const cx0 = Math.floor(w * 0.18);
+            const cx1 = Math.ceil(w * 0.82) - 1;
+            const cSpan = cx1 - cx0 + 1;
+            const minResH = Math.max(14, Math.round(h * 0.14));
+            const maxResH = Math.round(h * 0.78);
+
+            const isGoldIdx = (idx4) => isGoldCoinOrSparkle(rgba[idx4], rgba[idx4 + 1], rgba[idx4 + 2]);
+            const topStepFrac = new Float32Array(h);
+            const botStepFrac = new Float32Array(h);
+
+            for (let y = 5; y <= h - 6; y++) {
+                let tElig = 0, tDrop = 0;
+                let bElig = 0, bRise = 0;
+                const roU5 = (y - 5) * w, roU3 = (y - 3) * w, roU2 = (y - 2) * w, roU1 = (y - 1) * w;
+                const ro0 = y * w, roD1 = (y + 1) * w, roD2 = (y + 2) * w, roD3 = (y + 3) * w, roD5 = (y + 5) * w;
+                for (let x = cx0; x <= cx1; x++) {
+                    if (isGoldIdx((roU3 + x) * 4) || isGoldIdx((roD3 + x) * 4)) continue;
+                    // Top darkening edge (supports both crisp 1px edges and 4..6px soft-feathered veils!)
+                    const lU2 = lumBuf[roU2 + x], l0 = lumBuf[ro0 + x];
+                    const upT = 0.5 * (lumBuf[roU5 + x] + lumBuf[roU3 + x]);
+                    const dnT = 0.5 * (lumBuf[roD1 + x] + lumBuf[roD3 + x]);
+                    if (upT >= 36) {
+                        tElig++;
+                        if ((upT - dnT) >= 12 && dnT <= upT * 0.86 && (lU2 - l0) >= 4) tDrop++;
+                    }
+                    // Bottom brightening edge (supports both crisp 1px edges and soft-feathered veils!)
+                    const lD2 = lumBuf[roD2 + x];
+                    const upB = 0.5 * (lumBuf[roU3 + x] + lumBuf[roU1 + x]);
+                    const dnB = 0.5 * (lumBuf[roD3 + x] + lumBuf[roD5 + x]);
+                    if (dnB >= 36) {
+                        bElig++;
+                        if ((dnB - upB) >= 11 && upB <= dnB * 0.87 && (lD2 - l0) >= 4) bRise++;
+                    }
+                }
+                if (tElig >= cSpan * 0.30) topStepFrac[y] = tDrop / tElig;
+                if (bElig >= cSpan * 0.30) botStepFrac[y] = bRise / bElig;
+            }
+
+            // Collect local peak top-edge candidates (pick the innermost tied row so feathered edges stay inside full veil!)
+            const topPeaks = [];
+            for (let y = 5; y <= h - minResH - 3; y++) {
+                const v = topStepFrac[y];
+                if (v < 0.52) continue;
+                let isPeak = true;
+                for (let d = -4; d <= 4; d++) {
+                    if (d === 0) continue;
+                    const ny = y + d;
+                    if (ny >= 5 && ny <= h - 6 && (topStepFrac[ny] > v || (topStepFrac[ny] === v && d > 0))) {
+                        isPeak = false;
+                        break;
+                    }
+                }
+                if (isPeak) topPeaks.push(y);
+            }
+
+            let bestResBanner = null;
+            const txtScanX0 = Math.floor(w * 0.12);
+            const txtScanX1 = Math.ceil(w * 0.88) - 1;
+            const txtScanW = txtScanX1 - txtScanX0 + 1;
+            const wingW = Math.max(6, Math.round(cSpan * 0.18));
+
+            for (const y0 of topPeaks) {
+                const topFrac = topStepFrac[y0];
+                const y1Min = y0 + minResH;
+                const y1Max = Math.min(h - 3, y0 + maxResH);
+                // Collect best bottom edge(s) for this top edge (strict `>` picks innermost tied row inside full veil!)
+                const candY1s = [];
+                let bestBotY = -1, bestBotV = 0;
+                for (let y1 = y1Min; y1 <= Math.min(h - 6, y1Max); y1++) {
+                    const bv = botStepFrac[y1];
+                    if (bv >= 0.42 && bv > bestBotV) {
+                        bestBotV = bv;
+                        bestBotY = y1;
+                    }
+                }
+                if (bestBotY >= 0) candY1s.push({ y1: bestBotY, botFrac: bestBotV, clippedBot: false });
+                if (bestBotY < 0 && y1Max >= h - 5 && topFrac >= 0.66) {
+                    candY1s.push({ y1: h - 3, botFrac: 0.45, clippedBot: true });
+                }
+
+                for (const cand of candY1s) {
+                    const y1 = cand.y1;
+                    const bandH = y1 - y0 + 1;
+
+                    // 1. Interior dark veil luminance check (both absolute & relative to row directly above y0,
+                    //    so even a lighter alpha~0.30 feathered DEALER WINS band over a bright white shirt passes!)
+                    const bgHist = new Uint32Array(256);
+                    const abvHist = new Uint32Array(256);
+                    let bgCnt = 0, abvCnt = 0;
+                    const yAbvA = Math.max(0, y0 - 6), yAbvB = Math.max(0, y0 - 3);
+                    for (let y = yAbvA; y <= yAbvB; y++) {
+                        const ro = y * w;
+                        for (let x = cx0; x <= cx1; x++) {
+                            const p = ro + x;
+                            if (isGoldIdx(p * 4)) continue;
+                            abvHist[Math.max(0, Math.min(255, Math.round(lumBuf[p])))]++;
+                            abvCnt++;
+                        }
+                    }
+                    for (let y = y0 + 2; y <= y1 - 2; y++) {
+                        const ro = y * w;
+                        for (let x = cx0; x <= cx1; x++) {
+                            const p = ro + x;
+                            const lum = lumBuf[p];
+                            if (lum >= 198) continue; // skip bright white/gold lettering
+                            if (isGoldIdx(p * 4)) continue;
+                            bgHist[Math.max(0, Math.min(255, Math.round(lum)))]++;
+                            bgCnt++;
+                        }
+                    }
+                    if (bgCnt < cSpan * Math.max(4, bandH * 0.25)) continue;
+                    const bgTgt = bgCnt >> 1;
+                    let bgAcc = 0, medBgLum = 128;
+                    for (let l = 0; l < 256; l++) {
+                        bgAcc += bgHist[l];
+                        if (bgAcc >= bgTgt) { medBgLum = l; break; }
+                    }
+                    let medAbvLum = 180;
+                    if (abvCnt > 0) {
+                        const abvTgt = abvCnt >> 1;
+                        let abvAcc = 0;
+                        for (let l = 0; l < 256; l++) {
+                            abvAcc += abvHist[l];
+                            if (abvAcc >= abvTgt) { medAbvLum = l; break; }
+                        }
+                    }
+                    if (medBgLum > 168) continue;
+                    if (medBgLum > 125 && ((medAbvLum - medBgLum) < 16 || medBgLum > medAbvLum * 0.85)) continue;
+
+                    // 2. Left & right wing darkening consistency (must span horizontally, not one localized blob)
+                    let wingElig = 0, wingDark = 0, wingLumSum = 0, wingPx = 0;
+                    const yRefUp = Math.max(0, y0 - 5);
+                    const yMidIn = Math.min(h - 1, y0 + Math.max(3, bandH >> 1));
+                    for (let side = 0; side < 2; side++) {
+                        const wx0 = side === 0 ? cx0 : (cx1 - wingW + 1);
+                        const wx1 = side === 0 ? (cx0 + wingW - 1) : cx1;
+                        for (let x = wx0; x <= wx1; x++) {
+                            if (isGoldIdx((yMidIn * w + x) * 4)) continue;
+                            const lUp = lumBuf[yRefUp * w + x];
+                            const lIn = lumBuf[yMidIn * w + x];
+                            wingLumSum += lIn;
+                            wingPx++;
+                            if (lUp >= 36) {
+                                wingElig++;
+                                if ((lUp - lIn) >= 11 && lIn <= lUp * 0.87) wingDark++;
+                            }
+                        }
+                    }
+                    const wingMeanLum = wingPx > 0 ? (wingLumSum / wingPx) : 200;
+                    const wingDarkFrac = wingElig > 0 ? (wingDark / wingElig) : 0;
+                    if (wingDarkFrac < 0.40 && wingMeanLum > 112) continue;
+
+                    // 3. Centered crisp thin-stroke white and/or pale-gold lettering strictly inside [y0..y1],
+                    //    using per-column veil background luminance (from the dark top/bottom padding rows)
+                    //    so bright veiled white shirts behind DEALER WINS / YOU WIN are cleanly subtracted out!
+                    const colBgLum = sharedScratch.f32('bp_cbg', w);
+                    const yPadTop = Math.min(y1 - 1, y0 + 1);
+                    const yPadBot = Math.max(y0 + 1, y1 - 1);
+                    for (let x = txtScanX0; x <= txtScanX1; x++) {
+                        const lTop = lumBuf[yPadTop * w + x];
+                        const lBot = cand.clippedBot ? lTop : lumBuf[yPadBot * w + x];
+                        // Use max of top/bottom padding so any bright vertical shirt sleeve stays subtracted
+                        colBgLum[x] = Math.max(lTop, lBot);
+                    }
+                    const whiteTxtMin = Math.max(158, medBgLum + 48);
+                    const goldRMin = Math.max(162, medBgLum + 48);
+                    const goldGMin = Math.max(142, medBgLum + 38);
+                    const goldLMin = Math.max(148, medBgLum + 40);
+                    const maxStrokeW = Math.min(10, Math.max(6, Math.round(bandH * 0.24)));
+
+                    let textRows = 0, peakThinRuns = 0, sumThinRuns = 0;
+                    let totalThinPx = 0, totalWidePx = 0;
+                    let txtX0 = w, txtX1 = -1;
+                    let topPadClean = false;
+
+                    for (let y = y0 + 1; y <= y1 - 1; y++) {
+                        const ro = y * w;
+                        let thinRuns = 0, rowThin = 0, rowWide = 0;
+                        let runLen = 0, runStart = -1;
+                        const finishRun = (endX) => {
+                            if (runLen <= 0) return;
+                            if (runLen <= maxStrokeW) {
+                                thinRuns++;
+                                rowThin += runLen;
+                                if (runStart < txtX0) txtX0 = runStart;
+                                if (endX > txtX1) txtX1 = endX;
+                            } else {
+                                rowWide += runLen;
+                            }
+                            runLen = 0; runStart = -1;
+                        };
+                        for (let x = txtScanX0; x <= txtScanX1; x++) {
+                            const p = ro + x;
+                            const i = p * 4;
+                            const r = rgba[i], g = rgba[i + 1], b = rgba[i + 2];
+                            const lum = lumBuf[p];
+                            const sat = satBuf[p];
+                            const localLift = lum - colBgLum[x];
+                            const isWhiteTxt = (lum >= whiteTxtMin && sat <= 46 && localLift >= 38);
+                            const isGoldTxt = !isWhiteTxt && (
+                                r >= goldRMin && g >= goldGMin && lum >= goldLMin && localLift >= 32 &&
+                                (r - b) >= 24 && (g - b) >= 16 && (r - g) <= 52
+                            );
+                            if (isWhiteTxt || isGoldTxt) {
+                                if (runLen === 0) runStart = x;
+                                runLen++;
+                            } else {
+                                finishRun(x - 1);
+                            }
+                        }
+                        finishRun(txtScanX1);
+
+                        if (y <= y0 + 2 && thinRuns <= 3 && rowWide <= txtScanW * 0.12) {
+                            topPadClean = true;
+                        }
+                        if (y >= y0 + 2 && y <= y1 - 2) {
+                            totalThinPx += rowThin;
+                            totalWidePx += rowWide;
+                            if (thinRuns >= 4) {
+                                textRows++;
+                                sumThinRuns += thinRuns;
+                                if (thinRuns > peakThinRuns) peakThinRuns = thinRuns;
+                            }
+                        }
+                    }
+
+                    const minTxtRows = Math.max(4, Math.round(bandH * 0.16));
+                    const meanThinRuns = textRows > 0 ? (sumThinRuns / textRows) : 0;
+                    const thinDensity = totalThinPx / Math.max(1, bandH * txtScanW);
+                    const txtCxNorm = txtX1 > txtX0 ? (0.5 * (txtX0 + txtX1) / w) : 0;
+
+                    if (topPadClean &&
+                        textRows >= minTxtRows &&
+                        peakThinRuns >= 6 &&
+                        meanThinRuns >= 4.8 &&
+                        totalWidePx <= totalThinPx * 0.65 &&
+                        thinDensity >= 0.012 && thinDensity <= 0.38 &&
+                        txtCxNorm >= 0.22 && txtCxNorm <= 0.78) {
+                        const conf = Math.min(0.98,
+                            0.60 +
+                            Math.min(0.16, topFrac * 0.18) +
+                            Math.min(0.12, cand.botFrac * 0.14) +
+                            Math.min(0.10, (peakThinRuns - 5) * 0.012)
+                        );
+                        if (!bestResBanner || conf > bestResBanner.confidence) {
+                            bestResBanner = {
+                                active: true,
+                                barColor: 'result',
+                                barFrac: 1.0,
+                                confidence: Number(conf.toFixed(3)),
+                                barRowY: y0,
+                                barH: bandH,
+                                uiMode: 'result'
+                            };
+                        }
+                    }
+                }
+            }
+            if (bestResBanner) return bestResBanner;
         }
 
         return { active: false, barColor: 'none', barFrac: 0, confidence: 0, barRowY: -1, barH: 0 };
@@ -4965,7 +5289,7 @@
             if (info.active) {
                 bettingOnStreak++;
                 bettingOffStreak = 0;
-                if (bettingOnStreak >= 2 || info.confidence >= 0.80) {
+                if (bettingOnStreak >= 2) {
                     bettingActive = true;
                 }
             } else {

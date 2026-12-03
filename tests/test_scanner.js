@@ -810,6 +810,143 @@ function testBettingPhaseHoleSuppression(ctx) {
         assert.strictEqual(M.detectInfiniteBettingPhase(plainStudio, dw, dh, infCfg).active, false, 'Live dealer + warm wood + navy wall must NOT trigger betting phase');
     }
 
+    // 2c. White-shirt + blue-tie + warm-hands + gold-rail false-trigger guard AND
+    //     Language-Independent Round-Result Dark Banners ("DEALER WINS", "YOU WIN / $920", "PUSH")
+    {
+        const rw = 320, rh = 115;
+        const makeWhiteShirtDealer = () => {
+            const b = createRgba(rw, rh, [86, 62, 46]); // warm brown studio wood
+            fillRect(b, rw, rh, 0, 0, 42, rh, [34, 52, 106]); // left blue studio lattice
+            fillRect(b, rw, rh, 278, 0, 42, rh, [34, 52, 106]); // right blue studio lattice
+            // Bright white dealer dress shirt spanning vertically across center
+            fillRect(b, rw, rh, 84, 4, 152, 102, [224, 224, 228]);
+            // Vertical navy/indigo-purple necktie running full height
+            fillRect(b, rw, rh, 152, 4, 18, 102, [78, 82, 138]);
+            // Dealer warm skin hands hovering near lower portion of BETS
+            fillRect(b, rw, rh, 98, 84, 42, 24, [192, 134, 110]);
+            fillRect(b, rw, rh, 182, 84, 44, 24, [192, 134, 110]);
+            // Overlapping red card edge from DEALER zone on far left border (like J♥/K♦ in screenshot!)
+            fillRect(b, rw, rh, 2, 46, 36, 46, [242, 242, 244]);
+            fillRect(b, rw, rh, 8, 52, 12, 16, [212, 36, 42]);
+            // Dull gold wooden table rail along the very bottom of BETS
+            fillRect(b, rw, rh, 0, 106, rw, 9, [154, 124, 82]);
+            return b;
+        };
+
+        const applyResultBanner = (buf, y0, y1, alpha, lines) => {
+            // Horizontal semi-transparent dark veil (full opacity in center, soft fade at outer 12% wings)
+            for (let y = y0; y <= y1; y++) {
+                for (let x = 0; x < rw; x++) {
+                    let fade = 1.0;
+                    if (x < rw * 0.14) fade = Math.max(0, x / (rw * 0.14));
+                    else if (x > rw * 0.86) fade = Math.max(0, (rw - 1 - x) / (rw * 0.14));
+                    const a = alpha * fade;
+                    const i = (y * rw + x) * 4;
+                    buf[i]     = Math.round(buf[i]     * (1 - a) + 12 * a);
+                    buf[i + 1] = Math.round(buf[i + 1] * (1 - a) + 12 * a);
+                    buf[i + 2] = Math.round(buf[i + 2] * (1 - a) + 14 * a);
+                }
+            }
+            for (const ln of lines) {
+                const startX = Math.round((rw - ln.strokes * ln.step) * 0.5);
+                for (let k = 0; k < ln.strokes; k++) {
+                    fillRect(buf, rw, rh, startX + k * ln.step, ln.y, ln.sw || 3, ln.sh || 12, ln.rgb);
+                }
+            }
+        };
+
+        // Negative guard (exact Screenshot #3): White shirt + tie + hands + overlapping red card + gold rail -> MUST NOT trigger!
+        const liveWhiteShirt = makeWhiteShirtDealer();
+        const wsLiveRes = M.detectInfiniteBettingPhase(liveWhiteShirt, rw, rh, infCfg);
+        assert.strictEqual(wsLiveRes.active, false, `White shirt + tie + hands + gold rail must NEVER false-trigger BETS, got ${JSON.stringify(wsLiveRes)}`);
+
+        // Positive 1 (exact Screenshot #1 & #2): Single-line "DEALER WINS" (or any language) dark veil + centered white text
+        const dealerWins = makeWhiteShirtDealer();
+        applyResultBanner(dealerWins, 66, 95, 0.58, [
+            { strokes: 14, step: 7, y: 74, sw: 3, sh: 13, rgb: [242, 242, 245] }
+        ]);
+        const dwRes = M.detectInfiniteBettingPhase(dealerWins, rw, rh, infCfg);
+        assert.strictEqual(dwRes.active, true, `DEALER WINS banner over white shirt must trigger BETS pause: ${JSON.stringify(dwRes)}`);
+        assert.strictEqual(dwRes.uiMode, 'result', `Expected uiMode=result for DEALER WINS, got ${dwRes.uiMode}`);
+
+        // Positive 2 (exact Screenshot #5): Two-line "YOU WIN / $ 920" dark veil + pale-gold top line + white bottom line
+        const youWinWhite = makeWhiteShirtDealer();
+        applyResultBanner(youWinWhite, 42, 98, 0.60, [
+            { strokes: 11, step: 8, y: 51, sw: 3, sh: 13, rgb: [242, 224, 126] }, // pale-gold "YOU WIN"
+            { strokes: 7,  step: 9, y: 72, sw: 3, sh: 15, rgb: [244, 244, 246] }  // white "$ 920"
+        ]);
+        const ywWhiteRes = M.detectInfiniteBettingPhase(youWinWhite, rw, rh, infCfg);
+        assert.strictEqual(ywWhiteRes.active, true, `YOU WIN / $920 banner over white shirt must trigger BETS pause: ${JSON.stringify(ywWhiteRes)}`);
+        assert.strictEqual(ywWhiteRes.uiMode, 'result', `Expected uiMode=result for YOU WIN (white shirt), got ${ywWhiteRes.uiMode}`);
+
+        // Positive 3 (dark-dress dealer + flying gold coins over "YOU WIN / $ 705"!)
+        const youWinDark = createRgba(rw, rh, [82, 58, 44]);
+        fillRect(youWinDark, rw, rh, 108, 4, 104, 106, [44, 42, 46]); // dark dress
+        fillRect(youWinDark, rw, rh, 128, 4, 64, 34, [196, 152, 134]); // pale chest/neck above banner
+        fillRect(youWinDark, rw, rh, 106, 98, 108, 16, [186, 142, 122]); // arms/table below banner
+        applyResultBanner(youWinDark, 38, 94, 0.62, [
+            { strokes: 11, step: 8, y: 47, sw: 3, sh: 13, rgb: [242, 224, 126] },
+            { strokes: 7,  step: 9, y: 68, sw: 3, sh: 15, rgb: [244, 244, 246] }
+        ]);
+        // Scatter bright golden celebration coins across top/bottom banner borders
+        fillRect(youWinDark, rw, rh, 72, 34, 12, 12, [244, 204, 58]);
+        fillRect(youWinDark, rw, rh, 232, 88, 12, 12, [244, 196, 54]);
+        const ywDarkRes = M.detectInfiniteBettingPhase(youWinDark, rw, rh, infCfg);
+        assert.strictEqual(ywDarkRes.active, true, `YOU WIN / $705 over dark dress + gold coins must trigger BETS pause: ${JSON.stringify(ywDarkRes)}`);
+        assert.strictEqual(ywDarkRes.uiMode, 'result', `Expected uiMode=result for YOU WIN (dark dress), got ${ywDarkRes.uiMode}`);
+
+        // Positive 4 (short non-English/short label e.g. "PUSH" / "WIN" with only 7 thin strokes)
+        const shortPush = makeWhiteShirtDealer();
+        applyResultBanner(shortPush, 66, 94, 0.58, [
+            { strokes: 7, step: 7, y: 74, sw: 3, sh: 12, rgb: [242, 242, 245] }
+        ]);
+        const pushRes = M.detectInfiniteBettingPhase(shortPush, rw, rh, infCfg);
+        assert.strictEqual(pushRes.active, true, `Short round-result banner ("PUSH" / "WIN") must trigger BETS pause: ${JSON.stringify(pushRes)}`);
+
+        // Positive 5 (exact Screenshot #2: lighter alpha=0.30 soft-feathered DEALER WINS veil over bright white shirt!)
+        const softDealerWins = makeWhiteShirtDealer();
+        for (let y = 64; y <= 96; y++) {
+            const vFade = Math.min(1.0, (y - 63) / 4, (97 - y) / 4);
+            for (let x = 0; x < rw; x++) {
+                let hFade = 1.0;
+                if (x < rw * 0.14) hFade = Math.max(0, x / (rw * 0.14));
+                else if (x > rw * 0.86) hFade = Math.max(0, (rw - 1 - x) / (rw * 0.14));
+                const a = 0.30 * vFade * hFade;
+                const i = (y * rw + x) * 4;
+                softDealerWins[i]     = Math.round(softDealerWins[i]     * (1 - a) + 12 * a);
+                softDealerWins[i + 1] = Math.round(softDealerWins[i + 1] * (1 - a) + 12 * a);
+                softDealerWins[i + 2] = Math.round(softDealerWins[i + 2] * (1 - a) + 14 * a);
+            }
+        }
+        for (let k = 0; k < 14; k++) {
+            fillRect(softDealerWins, rw, rh, 111 + k * 7, 74, 3, 13, [245, 245, 248]);
+        }
+        const softDwRes = M.detectInfiniteBettingPhase(softDealerWins, rw, rh, infCfg);
+        assert.strictEqual(softDwRes.active, true, `Soft-feathered alpha=0.30 DEALER WINS banner over white shirt must trigger BETS pause: ${JSON.stringify(softDwRes)}`);
+        assert.strictEqual(softDwRes.uiMode, 'result', `Expected uiMode=result for soft DEALER WINS, got ${softDwRes.uiMode}`);
+
+        // Tracker integration: single-frame spike MUST NOT jitter-activate; 2-tick DEALER WINS pauses Hole BEFORE K♦ scoop!
+        const trkRes = M.createInfiniteSlotTracker(() => infCfg, () => hydratedInf);
+        const hwR = 90, hhR = 90;
+        const emptyHR = createRgba(hwR, hhR, [22, 32, 28]);
+        const scoopKD = createRgba(hwR, hhR, [22, 32, 28]);
+        drawInfiniteCard(scoopKD, hwR, hhR, 18, 16, 46, 54, 'K', 'D', 240);
+        let tR = 1000;
+        // 1-frame transient spike followed by plain white-shirt dealer must NEVER activate bettingActive!
+        trkRes.stepBettingPhase(dealerWins, rw, rh, tR += 65, {});
+        const afterOneSpike = trkRes.stepBettingPhase(liveWhiteShirt, rw, rh, tR += 65, {});
+        assert.strictEqual(afterOneSpike.active, false, 'Single-frame BETS spike must NOT jitter-activate pause');
+        // Real persistent DEALER WINS (2+ ticks) immediately pauses Hole so scooped K♦ emits 0 cards!
+        const resHoleEmits = [];
+        for (let f = 0; f < 8; f++) {
+            tR += 65;
+            trkRes.stepBettingPhase(dealerWins, rw, rh, tR, {});
+            resHoleEmits.push(...trkRes.stepHole(f < 2 ? emptyHR : scoopKD, hwR, hhR, tR, {}));
+        }
+        assert.strictEqual(trkRes.isBettingActive(), true, 'Persistent DEALER WINS must activate Hole pause');
+        assert.strictEqual(resHoleEmits.length, 0, `Scooped K♦ during DEALER WINS must emit 0 Hole cards, got ${resHoleEmits.length}`);
+    }
+
     // 3. Tracker integration: Hole MUST suppress scooped dealer cards throughout betting (even 8s later!) and resume after betting closes
     const tracker = M.createInfiniteSlotTracker(() => infCfg, () => hydratedInf);
     const hw = 90, hh = 90;

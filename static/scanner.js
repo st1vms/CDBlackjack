@@ -1613,12 +1613,14 @@
                     } else if (previewBettingInfo) {
                         const modeTag = previewBettingInfo.uiMode === 'chips'
                             ? 'CHIPS'
-                            : (previewBettingInfo.uiMode === 'ring'
-                                ? previewBettingInfo.barColor.toUpperCase()
-                                : `${previewBettingInfo.barColor.toUpperCase()} ${Math.round(previewBettingInfo.barFrac * 100)}%`);
+                            : (previewBettingInfo.uiMode === 'result'
+                                ? 'RESULT'
+                                : (previewBettingInfo.uiMode === 'ring'
+                                    ? previewBettingInfo.barColor.toUpperCase()
+                                    : `${previewBettingInfo.barColor.toUpperCase()} ${Math.round(previewBettingInfo.barFrac * 100)}%`));
                         lbl = previewBettingInfo.active
                             ? `BETS [ACTIVE · ${modeTag} — HOLE PAUSED]`
-                            : 'PLACE BETS ZONE [idle — bar / chips / timer]';
+                            : 'PLACE BETS ZONE [idle — bar / chips / timer / result]';
                     }
                 } else if (isHoleDisabled) {
                     lbl = 'FAST HOLE [OFF — enable Fast Hole]';

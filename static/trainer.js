@@ -75,6 +75,7 @@
     let labelDrag = null;
     let trainWorker = null;
     let tab1BetsHoldUntilMs = 0;
+    let tab1BetsOnStreak = 0;
     let tab1LastBetsInfo = null;
 
     const broadcastChan = (typeof BroadcastChannel !== 'undefined')
@@ -890,16 +891,25 @@
                 );
                 const nowT = performance.now();
                 if (rawBet.active) {
-                    tab1BetsHoldUntilMs = nowT + 1400;
-                    tab1LastBetsInfo = rawBet;
-                    bettingInfo = rawBet;
-                } else if (tab1LastBetsInfo && nowT < tab1BetsHoldUntilMs) {
-                    bettingInfo = Object.assign({}, tab1LastBetsInfo, { active: true, holding: true });
+                    tab1BetsOnStreak++;
+                    if (tab1BetsOnStreak >= 2 || (tab1LastBetsInfo && nowT < tab1BetsHoldUntilMs)) {
+                        tab1BetsHoldUntilMs = nowT + 1400;
+                        tab1LastBetsInfo = rawBet;
+                        bettingInfo = rawBet;
+                    } else {
+                        bettingInfo = Object.assign({}, rawBet, { active: false });
+                    }
                 } else {
-                    bettingInfo = rawBet;
+                    tab1BetsOnStreak = 0;
+                    if (tab1LastBetsInfo && nowT < tab1BetsHoldUntilMs) {
+                        bettingInfo = Object.assign({}, tab1LastBetsInfo, { active: true, holding: true });
+                    } else {
+                        bettingInfo = rawBet;
+                    }
                 }
             } else {
                 tab1BetsHoldUntilMs = 0;
+                tab1BetsOnStreak = 0;
                 tab1LastBetsInfo = null;
             }
             const holePausedByBets = !!(bettingInfo && bettingInfo.active);
@@ -947,14 +957,16 @@
                     } else {
                         const modeTag = bettingInfo && bettingInfo.uiMode === 'chips'
                             ? 'CHIPS'
-                            : (bettingInfo && bettingInfo.uiMode === 'ring'
-                                ? bettingInfo.barColor.toUpperCase()
-                                : `${bettingInfo ? bettingInfo.barColor.toUpperCase() : ''} ${bettingInfo ? Math.round(bettingInfo.barFrac * 100) : 0}%`);
+                            : (bettingInfo && bettingInfo.uiMode === 'result'
+                                ? 'RESULT'
+                                : (bettingInfo && bettingInfo.uiMode === 'ring'
+                                    ? bettingInfo.barColor.toUpperCase()
+                                    : `${bettingInfo ? bettingInfo.barColor.toUpperCase() : ''} ${bettingInfo ? Math.round(bettingInfo.barFrac * 100) : 0}%`));
                         zLabel = isBetsActive
                             ? (bettingInfo.holding
                                 ? 'BETS [GRACE HOLD — HOLE PAUSED]'
                                 : `BETS [ACTIVE · ${modeTag} — HOLE PAUSED]`)
-                            : 'BETS [idle — cover PLACE YOUR BETS bar / chips / timer]';
+                            : 'BETS [idle — cover PLACE YOUR BETS / DEALER WINS / YOU WIN]';
                     }
                 } else if (isHoleDisabled) {
                     zLabel = 'HOLE [OFF — enable Monitor Hole]';
@@ -2085,7 +2097,7 @@
         }
 
         if (trainWorker) { trainWorker.terminate(); trainWorker = null; }
-        trainWorker = new Worker('scanner_trainer_worker.js?v=66');
+        trainWorker = new Worker('scanner_trainer_worker.js?v=67');
         $('btnRunTraining').disabled = true;
         $('btnPublishModel').disabled = true;
         $('trainProgFill').style.width = '3%';

@@ -34,6 +34,8 @@
 
     const STORAGE_UI_SETTINGS_KEY = 'bj_scanner_ui_v2';
     const STORAGE_PROFILES_KEY = 'bj_scanner_profiles_v2';
+    const STORAGE_PROFILES_MIGRATED_PREFIX = 'bj_scanner_profiles_migrated_v3_';
+    const REPO_DEFAULT_SELECT_VAL = '__default__';
 
     let stream = null;
     let videoEl = null;
@@ -50,10 +52,26 @@
     let colorOnlyMode = false;
     let logCorrections = true;   // Send inline edits / Not-a-Card rejections to Trainer inbox
 
-    // Strictly separate per-preset configs & hydrated models loaded from /api/scanner/:model/...
+    // Strictly separate per-preset configs, Repo Defaults, gitignored Local Profiles & hydrated models
+    const repoDefaultConfigs = {
+        infinite: ModelCore.createDefaultConfig('infinite'),
+        classic: ModelCore.createDefaultConfig('classic')
+    };
     const configs = {
         infinite: ModelCore.createDefaultConfig('infinite'),
         classic: ModelCore.createDefaultConfig('classic')
+    };
+    const serverProfiles = {
+        infinite: [], // [{ id, name, modelType, updatedAt, config }]
+        classic: []
+    };
+    const activeProfileIds = {
+        infinite: null, // null => Repo Default (tracked config.json)
+        classic: null
+    };
+    const configDirty = {
+        infinite: false,
+        classic: false
     };
     const models = {
         infinite: null,
@@ -64,9 +82,9 @@
         classic:  { trained: false, rankSamples: 0, suitSamples: 0, rankValAcc: null, suitValAcc: null, trainedAt: null }
     };
 
-    let profiles = {};
-    let activeProfileName = 'Evo Default';
-    let profileNameDirty = false;
+    // Inline profile manager dialog state inside Calibration Modal
+    let pmInlineState = null; // { mode: 'saveAs'|'rename'|'delete'|'promote'|'switchGuard', pendingTargetId?: string|null }
+    let diskStatusOverride = null; // temporary feedback text e.g. 'Saving…' | 'Save Failed'
 
     // Offscreen scratch canvases (reused across frames — zero DOM churn)
     const holeCanvas = document.createElement('canvas');
@@ -130,6 +148,56 @@
         return models[presetMode];
     }
 
+    function deepClone(obj) {
+        return JSON.parse(JSON.stringify(obj));
+    }
+
+    function slugifyProfileId(name, existingIds, keepId) {
+        const used = new Set(existingIds || []);
+        if (keepId) used.delete(keepId);
+        let base = String(name || '')
+            .toLowerCase()
+            .trim()
+            .replace(/[^a-z0-9_-]+/g, '_')
+            .replace(/^[_.-]+|[_.-]+$/g, '')
+            .slice(0, 48);
+        if (!base || base === 'active') base = 'profile';
+        if (!used.has(base)) return base;
+        for (let n = 2; n < 999; n++) {
+            const cand = `${base.slice(0, 42)}_${n}`;
+            if (!used.has(cand)) return cand;
+        }
+        return `profile_${Date.now()}`;
+    }
+
+    function getActiveProfile(mType) {
+        const target = mType || presetMode;
+        const pid = activeProfileIds[target];
+        if (!pid) return null;
+        return serverProfiles[target].find(p => p && p.id === pid) || null;
+    }
+
+    function getActiveConfigDisplayName(mType) {
+        const prof = getActiveProfile(mType);
+        return prof ? (prof.name || prof.id) : 'Repo Default';
+    }
+
+    function sortProfilesList(list) {
+        list.sort((a, b) => String(a.name || a.id || '').localeCompare(String(b.name || b.id || ''), undefined, { sensitivity: 'base' }));
+    }
+
+    function applyActiveConfigFromSources(mType) {
+        const target = mType || presetMode;
+        const prof = getActiveProfile(target);
+        if (prof && prof.config) {
+            configs[target] = ModelCore.mergeConfig(target, deepClone(prof.config));
+        } else {
+            activeProfileIds[target] = null;
+            configs[target] = ModelCore.mergeConfig(target, deepClone(repoDefaultConfigs[target]));
+        }
+        configDirty[target] = false;
+    }
+
     function loadLocalUiSettings() {
         try {
             const s = JSON.parse(localStorage.getItem(STORAGE_UI_SETTINGS_KEY) || 'null');
@@ -137,14 +205,7 @@
                 if (['confirm', 'paired', 'auto'].includes(s.syncMode)) syncMode = s.syncMode;
                 if (typeof s.colorOnlyMode === 'boolean') colorOnlyMode = s.colorOnlyMode;
                 if (typeof s.logCorrections === 'boolean') logCorrections = s.logCorrections;
-                if (typeof s.activeProfileName === 'string' && s.activeProfileName.trim()) {
-                    activeProfileName = s.activeProfileName.trim().slice(0, 32);
-                }
             }
-        } catch (_) {}
-        try {
-            const p = JSON.parse(localStorage.getItem(STORAGE_PROFILES_KEY) || 'null');
-            if (p && typeof p === 'object') profiles = p;
         } catch (_) {}
     }
 
@@ -153,24 +214,144 @@
             localStorage.setItem(STORAGE_UI_SETTINGS_KEY, JSON.stringify({
                 syncMode,
                 colorOnlyMode,
-                logCorrections,
-                activeProfileName
+                logCorrections
             }));
         } catch (_) {}
     }
 
-    async function fetchServerModelAndConfig(mType) {
+    async function migrateLegacyLocalStorageProfiles(mType) {
+        const migKey = STORAGE_PROFILES_MIGRATED_PREFIX + mType;
         try {
-            const [cfgRes, modRes] = await Promise.all([
+            if (localStorage.getItem(migKey) === '1') return false;
+        } catch (_) {
+            return false;
+        }
+        let legacyMap = null;
+        let legacyActiveName = '';
+        try {
+            legacyMap = JSON.parse(localStorage.getItem(STORAGE_PROFILES_KEY) || 'null');
+            const ui = JSON.parse(localStorage.getItem(STORAGE_UI_SETTINGS_KEY) || 'null');
+            if (ui && typeof ui.activeProfileName === 'string') legacyActiveName = ui.activeProfileName.trim();
+        } catch (_) {}
+        if (!legacyMap || typeof legacyMap !== 'object' || Object.keys(legacyMap).length === 0) {
+            try { localStorage.setItem(migKey, '1'); } catch (_) {}
+            return false;
+        }
+
+        let migratedAny = false;
+        let matchedActiveId = null;
+        const existingIds = serverProfiles[mType].map(p => p.id);
+        const existingNamesLower = new Set(serverProfiles[mType].map(p => String(p.name || '').trim().toLowerCase()));
+
+        for (const rawName of Object.keys(legacyMap)) {
+            const lp = legacyMap[rawName];
+            if (!lp || typeof lp !== 'object') continue;
+            const lpMode = lp.presetMode === 'classic' ? 'classic' : 'infinite';
+            if (lpMode !== mType) continue;
+            const cleanName = String(rawName || '').trim().slice(0, 40);
+            if (!cleanName) continue;
+            if (existingNamesLower.has(cleanName.toLowerCase())) {
+                const ex = serverProfiles[mType].find(p => String(p.name || '').trim().toLowerCase() === cleanName.toLowerCase());
+                if (ex && legacyActiveName && cleanName.toLowerCase() === legacyActiveName.toLowerCase()) {
+                    matchedActiveId = ex.id;
+                }
+                continue;
+            }
+
+            const baseCfg = ModelCore.mergeConfig(mType, deepClone(repoDefaultConfigs[mType]));
+            if (Array.isArray(lp.gameCrop) && lp.gameCrop.length === 4) {
+                baseCfg.gameCrop = lp.gameCrop.slice();
+            }
+            if (lp.zones && typeof lp.zones === 'object') {
+                const clonedZ = deepClone(lp.zones);
+                for (const zk of Object.keys(clonedZ)) {
+                    if (Object.prototype.hasOwnProperty.call(baseCfg.zones, zk)) {
+                        baseCfg.zones[zk] = clonedZ[zk];
+                    }
+                }
+            }
+            const id = slugifyProfileId(cleanName, existingIds, null);
+            const payload = {
+                id,
+                name: cleanName,
+                modelType: mType,
+                updatedAt: new Date().toISOString(),
+                config: baseCfg
+            };
+            try {
+                const res = await fetch(`/api/scanner/${mType}/profiles/${encodeURIComponent(id)}`, {
+                    method: 'PUT',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload)
+                });
+                if (res.ok) {
+                    existingIds.push(id);
+                    existingNamesLower.add(cleanName.toLowerCase());
+                    serverProfiles[mType].push(payload);
+                    migratedAny = true;
+                    if (legacyActiveName && cleanName.toLowerCase() === legacyActiveName.toLowerCase()) {
+                        matchedActiveId = id;
+                    }
+                }
+            } catch (_) {}
+        }
+
+        sortProfilesList(serverProfiles[mType]);
+        if (matchedActiveId && !activeProfileIds[mType]) {
+            try {
+                const rAct = await fetch(`/api/scanner/${mType}/active-profile`, {
+                    method: 'PUT',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ activeProfileId: matchedActiveId })
+                });
+                if (rAct.ok) activeProfileIds[mType] = matchedActiveId;
+            } catch (_) {}
+        }
+        try { localStorage.setItem(migKey, '1'); } catch (_) {}
+        return migratedAny;
+    }
+
+    async function fetchServerModelAndConfig(mType, opts) {
+        const o = opts || {};
+        try {
+            const [cfgRes, profRes, modRes] = await Promise.all([
                 fetch(`/api/scanner/${mType}/config`, { cache: 'no-store' }),
+                fetch(`/api/scanner/${mType}/profiles`, { cache: 'no-store' }),
                 fetch(`/api/scanner/${mType}/model`, { cache: 'no-store' })
             ]);
             if (cfgRes.ok) {
                 const rawCfg = await cfgRes.json();
                 if (rawCfg && rawCfg.exists !== false) {
-                    configs[mType] = ModelCore.mergeConfig(mType, rawCfg);
+                    repoDefaultConfigs[mType] = ModelCore.mergeConfig(mType, rawCfg);
+                } else {
+                    repoDefaultConfigs[mType] = ModelCore.createDefaultConfig(mType);
                 }
             }
+            if (profRes.ok) {
+                const profData = await profRes.json();
+                const list = Array.isArray(profData && profData.profiles) ? profData.profiles : [];
+                serverProfiles[mType] = list
+                    .filter(p => p && typeof p.id === 'string' && p.id)
+                    .map(p => ({
+                        id: p.id,
+                        name: String(p.name || p.id).trim().slice(0, 40) || p.id,
+                        modelType: mType,
+                        updatedAt: p.updatedAt || null,
+                        config: ModelCore.mergeConfig(mType, p.config || {})
+                    }));
+                sortProfilesList(serverProfiles[mType]);
+                const srvAct = (profData && typeof profData.activeProfileId === 'string') ? profData.activeProfileId : null;
+                activeProfileIds[mType] = (srvAct && serverProfiles[mType].some(p => p.id === srvAct)) ? srvAct : null;
+            }
+
+            await migrateLegacyLocalStorageProfiles(mType);
+
+            if (!configDirty[mType] || o.forceConfigReload) {
+                applyActiveConfigFromSources(mType);
+                if (mType === 'infinite') infiniteTracker.reset();
+                else classicTracker.reset(true);
+            }
+
             if (modRes.ok) {
                 const rawMod = await modRes.json();
                 if (rawMod && rawMod.trained) {
@@ -191,54 +372,265 @@
             if (calibOpen) {
                 syncModalControls();
                 renderCalibrationPreview();
+            } else {
+                syncProfileControls();
             }
             notifyUi();
         } catch (_) {}
     }
 
-    let persistConfigTimer = null;
-
-    function setCalibDiskBadge(text, ok) {
+    function setCalibDiskBadge(text, stateCls) {
         const el = document.getElementById('calibDiskBadge');
         if (!el) return;
         el.textContent = text;
-        el.classList.toggle('live', !!ok);
+        el.classList.toggle('live', stateCls === 'live');
+        el.classList.toggle('warn', stateCls === 'warn');
     }
 
-    async function persistConfigToServer(mType) {
+    function markConfigDirty(mType) {
         const target = mType || presetMode;
-        if (persistConfigTimer) {
-            clearTimeout(persistConfigTimer);
-            persistConfigTimer = null;
-        }
-        setCalibDiskBadge('Saving…', false);
+        configDirty[target] = true;
+        diskStatusOverride = null;
+        if (target === presetMode) syncProfileControls();
+        notifyUi();
+    }
+
+    function broadcastConfigUpdate(mType, kind) {
+        if (!broadcastChan) return;
+        try { broadcastChan.postMessage({ modelType: mType, kind: kind || 'profiles' }); } catch (_) {}
+    }
+
+    async function saveRepoDefaultToServer(mType) {
+        const target = mType || presetMode;
+        diskStatusOverride = { text: 'Saving Repo Default…', cls: '' };
+        syncProfileControls();
         try {
+            const payload = ModelCore.mergeConfig(target, deepClone(configs[target]));
             const res = await fetch(`/api/scanner/${target}/config`, {
                 method: 'PUT',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(configs[target])
+                body: JSON.stringify(payload)
             });
             if (res.ok) {
-                setCalibDiskBadge('Saved ✓', true);
-                if (broadcastChan) {
-                    try { broadcastChan.postMessage({ modelType: target, kind: 'config' }); } catch (_) {}
-                }
-            } else {
-                setCalibDiskBadge('Save Failed', false);
+                repoDefaultConfigs[target] = deepClone(payload);
+                if (!activeProfileIds[target]) configDirty[target] = false;
+                diskStatusOverride = { text: 'Saved Repo Default ✓', cls: 'live' };
+                broadcastConfigUpdate(target, 'config');
+                syncProfileControls();
+                notifyUi();
+                return true;
             }
+            diskStatusOverride = { text: 'Save Failed', cls: 'warn' };
+            syncProfileControls();
+            return false;
         } catch (_) {
-            setCalibDiskBadge('Save Error', false);
+            diskStatusOverride = { text: 'Save Error', cls: 'warn' };
+            syncProfileControls();
+            return false;
         }
     }
 
-    function schedulePersistConfig(mType) {
+    async function saveProfileToServer(mType, profileId, displayName) {
         const target = mType || presetMode;
-        setCalibDiskBadge('Unsaved…', false);
-        if (persistConfigTimer) clearTimeout(persistConfigTimer);
-        persistConfigTimer = setTimeout(() => {
-            persistConfigTimer = null;
-            persistConfigToServer(target);
-        }, 220);
+        const cleanName = String(displayName || 'Custom Profile').trim().slice(0, 40) || 'Custom Profile';
+        const payload = {
+            id: profileId,
+            name: cleanName,
+            modelType: target,
+            updatedAt: new Date().toISOString(),
+            config: ModelCore.mergeConfig(target, deepClone(configs[target]))
+        };
+        diskStatusOverride = { text: `Saving "${cleanName}"…`, cls: '' };
+        syncProfileControls();
+        try {
+            const res = await fetch(`/api/scanner/${target}/profiles/${encodeURIComponent(profileId)}`, {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload)
+            });
+            if (!res.ok) {
+                diskStatusOverride = { text: 'Save Failed', cls: 'warn' };
+                syncProfileControls();
+                return false;
+            }
+            const idx = serverProfiles[target].findIndex(p => p.id === profileId);
+            if (idx >= 0) serverProfiles[target][idx] = payload;
+            else serverProfiles[target].push(payload);
+            sortProfilesList(serverProfiles[target]);
+            if (activeProfileIds[target] !== profileId) {
+                await fetch(`/api/scanner/${target}/active-profile`, {
+                    method: 'PUT',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ activeProfileId: profileId })
+                }).catch(() => {});
+                activeProfileIds[target] = profileId;
+            }
+            configDirty[target] = false;
+            diskStatusOverride = { text: `Saved "${cleanName}" ✓`, cls: 'live' };
+            broadcastConfigUpdate(target, 'profiles');
+            syncModalControls();
+            notifyUi();
+            return true;
+        } catch (_) {
+            diskStatusOverride = { text: 'Save Error', cls: 'warn' };
+            syncProfileControls();
+            return false;
+        }
+    }
+
+    async function saveActiveConfig(mType) {
+        const target = mType || presetMode;
+        const prof = getActiveProfile(target);
+        if (prof) {
+            return saveProfileToServer(target, prof.id, prof.name);
+        }
+        return saveRepoDefaultToServer(target);
+    }
+
+    async function saveAsNewProfile(name, mType) {
+        const target = mType || presetMode;
+        const cleanName = String(name || '').trim().slice(0, 40);
+        if (!cleanName) return false;
+        const existingIds = serverProfiles[target].map(p => p.id);
+        const existingByName = serverProfiles[target].find(
+            p => String(p.name || '').trim().toLowerCase() === cleanName.toLowerCase()
+        );
+        const id = existingByName ? existingByName.id : slugifyProfileId(cleanName, existingIds, null);
+        return saveProfileToServer(target, id, cleanName);
+    }
+
+    async function renameActiveProfile(newName, mType) {
+        const target = mType || presetMode;
+        const prof = getActiveProfile(target);
+        if (!prof) return false;
+        const cleanName = String(newName || '').trim().slice(0, 40);
+        if (!cleanName) return false;
+        const oldId = prof.id;
+        const existingIds = serverProfiles[target].map(p => p.id);
+        const newId = slugifyProfileId(cleanName, existingIds, oldId);
+        const payload = {
+            id: newId,
+            name: cleanName,
+            modelType: target,
+            updatedAt: new Date().toISOString(),
+            config: deepClone(prof.config)
+        };
+        diskStatusOverride = { text: 'Renaming…', cls: '' };
+        syncProfileControls();
+        try {
+            const putRes = await fetch(`/api/scanner/${target}/profiles/${encodeURIComponent(newId)}`, {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload)
+            });
+            if (!putRes.ok) {
+                diskStatusOverride = { text: 'Rename Failed', cls: 'warn' };
+                syncProfileControls();
+                return false;
+            }
+            if (newId !== oldId) {
+                await fetch(`/api/scanner/${target}/profiles/${encodeURIComponent(oldId)}`, {
+                    method: 'DELETE'
+                }).catch(() => {});
+            }
+            await fetch(`/api/scanner/${target}/active-profile`, {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ activeProfileId: newId })
+            }).catch(() => {});
+            const idx = serverProfiles[target].findIndex(p => p.id === oldId);
+            if (idx >= 0) serverProfiles[target][idx] = payload;
+            else serverProfiles[target].push(payload);
+            sortProfilesList(serverProfiles[target]);
+            activeProfileIds[target] = newId;
+            diskStatusOverride = { text: `Renamed to "${cleanName}" ✓`, cls: 'live' };
+            broadcastConfigUpdate(target, 'profiles');
+            syncModalControls();
+            notifyUi();
+            return true;
+        } catch (_) {
+            diskStatusOverride = { text: 'Rename Error', cls: 'warn' };
+            syncProfileControls();
+            return false;
+        }
+    }
+
+    async function deleteActiveProfile(mType) {
+        const target = mType || presetMode;
+        const prof = getActiveProfile(target);
+        if (!prof) return false;
+        const delName = prof.name || prof.id;
+        diskStatusOverride = { text: `Deleting "${delName}"…`, cls: '' };
+        syncProfileControls();
+        try {
+            const res = await fetch(`/api/scanner/${target}/profiles/${encodeURIComponent(prof.id)}`, {
+                method: 'DELETE'
+            });
+            if (!res.ok) {
+                diskStatusOverride = { text: 'Delete Failed', cls: 'warn' };
+                syncProfileControls();
+                return false;
+            }
+            serverProfiles[target] = serverProfiles[target].filter(p => p.id !== prof.id);
+            activeProfileIds[target] = null;
+            applyActiveConfigFromSources(target);
+            infiniteTracker.reset();
+            classicTracker.reset(true);
+            diskStatusOverride = { text: `Deleted "${delName}" · Repo Default active`, cls: 'live' };
+            broadcastConfigUpdate(target, 'profiles');
+            syncModalControls();
+            renderCalibrationPreview();
+            notifyUi();
+            return true;
+        } catch (_) {
+            diskStatusOverride = { text: 'Delete Error', cls: 'warn' };
+            syncProfileControls();
+            return false;
+        }
+    }
+
+    async function selectConfigSource(profileIdOrNull, mType) {
+        const target = mType || presetMode;
+        const nextId = (profileIdOrNull && profileIdOrNull !== REPO_DEFAULT_SELECT_VAL) ? profileIdOrNull : null;
+        if (nextId && !serverProfiles[target].some(p => p.id === nextId)) return false;
+        activeProfileIds[target] = nextId;
+        applyActiveConfigFromSources(target);
+        diskStatusOverride = null;
+        try {
+            await fetch(`/api/scanner/${target}/active-profile`, {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ activeProfileId: nextId })
+            });
+        } catch (_) {}
+        infiniteTracker.reset();
+        classicTracker.reset(true);
+        broadcastConfigUpdate(target, 'profiles');
+        syncModalControls();
+        renderCalibrationPreview();
+        notifyUi();
+        return true;
+    }
+
+    async function promoteActiveToRepoDefault(mType) {
+        const target = mType || presetMode;
+        const ok = await saveRepoDefaultToServer(target);
+        if (ok) {
+            diskStatusOverride = { text: `Updated Repo Default (config.json) ✓`, cls: 'live' };
+            syncProfileControls();
+        }
+        return ok;
+    }
+
+    function revertUnsavedChanges(mType) {
+        const target = mType || presetMode;
+        applyActiveConfigFromSources(target);
+        diskStatusOverride = { text: 'Reverted changes', cls: 'live' };
+        infiniteTracker.reset();
+        classicTracker.reset(true);
+        syncModalControls();
+        renderCalibrationPreview();
+        notifyUi();
     }
 
     async function postInboxFeedback(mType, payload) {
@@ -1448,7 +1840,7 @@
                 Math.min(1, (x1 - x0 + 1) / sw),
                 Math.min(1, (y1 - y0 + 1) / sh)
             ];
-            persistConfigToServer(presetMode);
+            markConfigDirty(presetMode);
             infiniteTracker.reset();
             classicTracker.reset(true);
             renderCalibrationPreview();
@@ -1468,7 +1860,7 @@
         px = Math.max(0, Math.min(vw - targetW, cx - targetW * 0.5));
         py = Math.max(0, Math.min(vh - targetH, cy - targetH * 0.5));
         activeConfig().gameCrop = [px / vw, py / vh, targetW / vw, targetH / vh];
-        persistConfigToServer(presetMode);
+        markConfigDirty(presetMode);
         infiniteTracker.reset();
         classicTracker.reset(true);
         renderCalibrationPreview();
@@ -1573,9 +1965,8 @@
                         if (calibStep === 'crop') { calibStep = 'zones'; syncModalControls(); }
                         classicTracker.reset(true);
                         renderCalibrationPreview();
-                        schedulePersistConfig('classic');
+                        markConfigDirty('classic');
                     });
-                    inp.addEventListener('change', () => persistConfigToServer('classic'));
                 });
             }
         }
@@ -1589,7 +1980,8 @@
         const modal = document.getElementById('scannerModal');
         if (!modal) return;
         calibOpen = true;
-        profileNameDirty = false;
+        pmInlineState = null;
+        diskStatusOverride = null;
         modal.style.display = 'flex';
         dockLiveVideoElement();
         updateLiveMonitorDiagnostics();
@@ -1603,30 +1995,164 @@
         if (modal) modal.style.display = 'none';
         calibOpen = false;
         calibDrag = null;
+        pmInlineState = null;
         dockLiveVideoElement();
     }
 
-    function syncProfileControls(forceInputSync) {
+    function openPmInline(state) {
+        pmInlineState = state;
+        syncProfileControls();
+        const inp = document.getElementById('calibPmInlineInput');
+        if (inp && (state.mode === 'saveAs' || state.mode === 'rename')) {
+            inp.value = state.initialValue || '';
+            setTimeout(() => { inp.focus(); inp.select(); }, 0);
+        }
+    }
+
+    function closePmInline() {
+        pmInlineState = null;
+        syncProfileControls();
+    }
+
+    function syncProfileControls() {
+        const m = presetMode;
+        const prof = getActiveProfile(m);
+        const isDefault = !prof;
+        const dirty = !!configDirty[m];
+        const profList = serverProfiles[m] || [];
+        const dispName = isDefault ? 'Repo Default' : (prof.name || prof.id);
+        const shortName = dispName.length > 22 ? (dispName.slice(0, 21) + '…') : dispName;
+
         const profSel = document.getElementById('calibProfileSelect');
-        const profInp = document.getElementById('calibProfileName');
-        const names = Object.keys(profiles);
         if (profSel) {
             profSel.innerHTML = '';
-            const placeholder = document.createElement('option');
-            placeholder.value = '';
-            placeholder.textContent = `-- Saved Profiles (${names.length}) --`;
-            profSel.appendChild(placeholder);
-            for (const n of names) {
-                const opt = document.createElement('option');
-                opt.value = n;
-                opt.textContent = n;
-                profSel.appendChild(opt);
+            const optDef = document.createElement('option');
+            optDef.value = REPO_DEFAULT_SELECT_VAL;
+            optDef.textContent = '★ Repo Default (config.json)';
+            profSel.appendChild(optDef);
+            if (profList.length > 0) {
+                const grp = document.createElement('optgroup');
+                grp.label = `Local Profiles — gitignored (${profList.length})`;
+                for (const p of profList) {
+                    const opt = document.createElement('option');
+                    opt.value = p.id;
+                    opt.textContent = p.name || p.id;
+                    grp.appendChild(opt);
+                }
+                profSel.appendChild(grp);
             }
-            profSel.value = Object.prototype.hasOwnProperty.call(profiles, activeProfileName) ? activeProfileName : '';
+            profSel.value = isDefault ? REPO_DEFAULT_SELECT_VAL : prof.id;
         }
-        if (profInp && (forceInputSync || (!profileNameDirty && document.activeElement !== profInp))) {
-            profInp.value = activeProfileName;
-            if (forceInputSync) profileNameDirty = false;
+
+        const srcPill = document.getElementById('calibSourcePill');
+        if (srcPill) {
+            srcPill.classList.toggle('is-default', isDefault);
+            srcPill.classList.toggle('is-profile', !isDefault);
+            if (isDefault) {
+                srcPill.textContent = 'REPO DEFAULT · tracked';
+                srcPill.title = `Tracked in git: data/scanner/${m}/config.json`;
+            } else {
+                srcPill.textContent = 'LOCAL PROFILE · gitignored';
+                srcPill.title = `Local profile (gitignored): data/scanner/${m}/profiles/${prof.id}.json`;
+            }
+        }
+
+        if (diskStatusOverride) {
+            setCalibDiskBadge(diskStatusOverride.text, diskStatusOverride.cls);
+        } else if (dirty) {
+            setCalibDiskBadge(isDefault ? 'Unsaved · Repo Default' : `Unsaved · "${shortName}"`, 'warn');
+        } else {
+            setCalibDiskBadge(isDefault ? 'Saved (Repo Default) ✓' : `Saved ("${shortName}") ✓`, 'live');
+        }
+
+        const saveLabel = isDefault
+            ? (dirty ? 'Save Repo Default •' : 'Save Repo Default')
+            : (dirty ? `Save "${shortName}" •` : `Save "${shortName}"`);
+        const saveTitle = isDefault
+            ? `Overwrite tracked Repo Default at data/scanner/${m}/config.json`
+            : `Save crop, zones & thresholds to local gitignored profile "${dispName}" (data/scanner/${m}/profiles/${prof.id}.json)`;
+
+        for (const btnId of ['btnCalibSaveActive', 'btnCalibSaveConfig']) {
+            const b = document.getElementById(btnId);
+            if (!b) continue;
+            b.textContent = saveLabel;
+            b.title = saveTitle;
+            b.classList.toggle('is-dirty', dirty);
+        }
+
+        const btnRename = document.getElementById('btnCalibRenameProfile');
+        if (btnRename) btnRename.style.display = isDefault ? 'none' : 'inline-block';
+        const btnDelete = document.getElementById('btnCalibDeleteProfile');
+        if (btnDelete) btnDelete.style.display = isDefault ? 'none' : 'inline-block';
+        const btnPromote = document.getElementById('btnCalibPromoteDefault');
+        if (btnPromote) {
+            btnPromote.style.display = isDefault ? 'none' : 'inline-block';
+            btnPromote.title = `Copy "${dispName}" into tracked data/scanner/${m}/config.json (Repo Default)`;
+        }
+        const btnRevert = document.getElementById('btnCalibRevertConfig');
+        if (btnRevert) btnRevert.style.display = dirty ? 'inline-block' : 'none';
+
+        const btnResetThresh = document.getElementById('btnCalibResetThresholds');
+        if (btnResetThresh) {
+            btnResetThresh.textContent = isDefault ? 'Reset to Factory Defaults' : 'Reset to Repo Default';
+            btnResetThresh.title = isDefault
+                ? 'Reset color & tracker thresholds to built-in factory defaults (unsaved until you click Save Repo Default)'
+                : `Reset color & tracker thresholds to tracked Repo Default (data/scanner/${m}/config.json)`;
+        }
+        const btnResetZones = document.getElementById('btnCalibResetZones');
+        if (btnResetZones) {
+            btnResetZones.title = isDefault
+                ? 'Reset scan zones to built-in factory preset (unsaved until saved)'
+                : `Reset scan zones to tracked Repo Default (data/scanner/${m}/config.json)`;
+        }
+
+        const targetNote = document.getElementById('calibCfgTargetNote');
+        if (targetNote) {
+            const esc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+            if (isDefault) {
+                targetNote.innerHTML = `Editing <strong>Repo Default</strong> (tracked): <code>data/scanner/${esc(m)}/config.json</code>. Edits are not written until you save.`;
+            } else {
+                targetNote.innerHTML = `Editing local profile <strong>${esc(dispName)}</strong> (gitignored): <code>data/scanner/${esc(m)}/profiles/${esc(prof.id)}.json</code>. Tracked <code>config.json</code> stays untouched.`;
+            }
+        }
+
+        const inlineBar = document.getElementById('calibPmInline');
+        const inlineLbl = document.getElementById('calibPmInlineLabel');
+        const inlineInp = document.getElementById('calibPmInlineInput');
+        const btnConfirm = document.getElementById('btnCalibPmConfirm');
+        const btnAlt = document.getElementById('btnCalibPmAlt');
+        if (inlineBar) {
+            if (!pmInlineState) {
+                inlineBar.style.display = 'none';
+            } else {
+                inlineBar.style.display = 'flex';
+                const mode = pmInlineState.mode;
+                const needInput = (mode === 'saveAs' || mode === 'rename');
+                if (inlineInp) inlineInp.style.display = needInput ? 'inline-block' : 'none';
+                if (btnAlt) btnAlt.style.display = (mode === 'switchGuard') ? 'inline-block' : 'none';
+                if (btnConfirm) {
+                    btnConfirm.classList.toggle('act-danger', mode === 'delete');
+                    btnConfirm.classList.toggle('act-primary', mode !== 'delete');
+                }
+                if (mode === 'saveAs') {
+                    if (inlineLbl) inlineLbl.textContent = 'New local profile (gitignored):';
+                    if (btnConfirm) btnConfirm.textContent = 'Create Profile';
+                } else if (mode === 'rename') {
+                    if (inlineLbl) inlineLbl.textContent = `Rename "${shortName}":`;
+                    if (btnConfirm) btnConfirm.textContent = 'Save Name';
+                } else if (mode === 'delete') {
+                    if (inlineLbl) inlineLbl.textContent = `Delete local profile "${dispName}"? (Tracked config.json is unaffected)`;
+                    if (btnConfirm) btnConfirm.textContent = 'Confirm Delete';
+                } else if (mode === 'promote') {
+                    if (inlineLbl) inlineLbl.textContent = `Overwrite tracked Repo Default (data/scanner/${m}/config.json) with "${dispName}"?`;
+                    if (btnConfirm) btnConfirm.textContent = 'Overwrite Repo Default';
+                } else if (mode === 'switchGuard') {
+                    const destName = pmInlineState.pendingTargetLabel || 'selected config';
+                    if (inlineLbl) inlineLbl.textContent = `Unsaved changes in "${shortName}". Before switching to "${destName}":`;
+                    if (btnConfirm) btnConfirm.textContent = `Save & Switch`;
+                    if (btnAlt) btnAlt.textContent = 'Discard & Switch';
+                }
+            }
         }
     }
 
@@ -1643,10 +2169,10 @@
         const hint = document.getElementById('calibHintText');
         if (hint) {
             hint.textContent = calibStep === 'crop'
-                ? 'Step 1: Drag over the 16:9 player or game iframe (or click "Auto-Detect Player" / "Snap 16:9"). Saved persistently per preset.'
+                ? 'Step 1: Drag over the 16:9 player or game iframe (or click "Auto-Detect Player" / "Snap 16:9"). Click Save or Save As Profile when ready.'
                 : 'Step 2: Adjust scan zones. Live Rank + Suit detections from your trained model highlight automatically.';
         }
-        syncProfileControls(false);
+        syncProfileControls();
         updateFileTransportUi();
     }
 
@@ -1972,60 +2498,18 @@
         window.addEventListener('mouseup', () => {
             if (calibDrag) {
                 calibDrag = null;
-                persistConfigToServer(presetMode);
+                markConfigDirty(presetMode);
                 infiniteTracker.reset();
                 classicTracker.reset(true);
             }
         });
     }
 
-    function saveProfile(name) {
-        const clean = String(name || activeProfileName || 'Evo Default').trim().slice(0, 32) || 'Evo Default';
-        activeProfileName = clean;
-        profileNameDirty = false;
-        const cfg = activeConfig();
-        profiles[clean] = {
-            presetMode,
-            gameCrop: cfg.gameCrop.slice(),
-            zones: JSON.parse(JSON.stringify(cfg.zones))
-        };
-        try { localStorage.setItem(STORAGE_PROFILES_KEY, JSON.stringify(profiles)); } catch (_) {}
-        saveLocalUiSettings();
-        syncProfileControls(true);
-        persistConfigToServer(presetMode);
-        notifyUi();
-    }
-
-    function loadProfile(name) {
-        const p = profiles[name];
-        if (!p) return false;
-        activeProfileName = name;
-        profileNameDirty = false;
-        const cfg = activeConfig();
-        if (Array.isArray(p.gameCrop) && p.gameCrop.length === 4) {
-            cfg.gameCrop = p.gameCrop.slice();
-        }
-        if (p.zones && typeof p.zones === 'object') {
-            const cloned = JSON.parse(JSON.stringify(p.zones));
-            for (const k of Object.keys(cloned)) {
-                if (Object.prototype.hasOwnProperty.call(cfg.zones, k)) {
-                    cfg.zones[k] = cloned[k];
-                }
-            }
-        }
-        saveLocalUiSettings();
-        syncProfileControls(true);
-        persistConfigToServer(presetMode);
-        infiniteTracker.reset();
-        classicTracker.reset(true);
-        notifyUi();
-        return true;
-    }
-
     function resetZonesToDefault() {
-        const def = ModelCore.createDefaultConfig(presetMode);
-        activeConfig().zones = def.zones;
-        persistConfigToServer(presetMode);
+        const isDefault = !getActiveProfile(presetMode);
+        const src = isDefault ? ModelCore.createDefaultConfig(presetMode) : repoDefaultConfigs[presetMode];
+        activeConfig().zones = deepClone(src.zones);
+        markConfigDirty(presetMode);
         infiniteTracker.reset();
         classicTracker.reset(true);
         notifyUi();
@@ -2057,7 +2541,16 @@
         const btnCalibSaveCfg = document.getElementById('btnCalibSaveConfig');
         const btnCalibResetThresh = document.getElementById('btnCalibResetThresholds');
         const btnEmptyFelt = document.getElementById('btnCalibEmptyFelt');
-        const btnSaveProf = document.getElementById('btnCalibSaveProfile');
+        const btnSaveActive = document.getElementById('btnCalibSaveActive');
+        const btnSaveAsProf = document.getElementById('btnCalibSaveAsProfile');
+        const btnRenameProf = document.getElementById('btnCalibRenameProfile');
+        const btnDeleteProf = document.getElementById('btnCalibDeleteProfile');
+        const btnPromoteDef = document.getElementById('btnCalibPromoteDefault');
+        const btnRevertCfg = document.getElementById('btnCalibRevertConfig');
+        const btnPmConfirm = document.getElementById('btnCalibPmConfirm');
+        const btnPmAlt = document.getElementById('btnCalibPmAlt');
+        const btnPmCancel = document.getElementById('btnCalibPmCancel');
+        const inpPmInline = document.getElementById('calibPmInlineInput');
         const selProf = document.getElementById('calibProfileSelect');
         const btnDone = document.getElementById('btnCalibDone');
         const btnClose = document.getElementById('btnCalibClose');
@@ -2084,7 +2577,7 @@
         if (btnFullWin) btnFullWin.addEventListener('click', () => {
             activeConfig().gameCrop = [0, 0, 1, 1];
             calibStep = 'zones';
-            persistConfigToServer(presetMode);
+            markConfigDirty(presetMode);
             syncModalControls();
             renderCalibrationPreview();
         });
@@ -2109,18 +2602,23 @@
             setPauseHoleOnBets(chkCalibBets.checked);
         });
         if (btnCalibSaveCfg) btnCalibSaveCfg.addEventListener('click', () => {
-            persistConfigToServer(presetMode);
+            saveActiveConfig(presetMode);
         });
         if (btnCalibResetThresh) btnCalibResetThresh.addEventListener('click', () => {
-            const def = ModelCore.createDefaultConfig(presetMode);
+            const isDefault = !getActiveProfile(presetMode);
+            const src = isDefault ? ModelCore.createDefaultConfig(presetMode) : repoDefaultConfigs[presetMode];
             const cfg = activeConfig();
-            cfg.colorCalib = def.colorCalib;
-            cfg.tracker = def.tracker;
+            cfg.colorCalib = deepClone(src.colorCalib);
+            cfg.tracker = deepClone(src.tracker);
+            if (presetMode === 'infinite') {
+                cfg.monitorHole = src.monitorHole !== false;
+                cfg.pauseHoleOnBets = src.pauseHoleOnBets !== false;
+            }
             infiniteTracker.reset();
             classicTracker.reset(true);
+            markConfigDirty(presetMode);
             syncModalControls();
             renderCalibrationPreview();
-            persistConfigToServer(presetMode);
             notifyUi();
         });
         document.querySelectorAll('#calibDebugViewGroup .seg-btn').forEach(btn => {
@@ -2152,10 +2650,7 @@
                 infiniteTracker.reset();
                 classicTracker.reset(true);
                 renderCalibrationPreview();
-                schedulePersistConfig(presetMode);
-            });
-            el.addEventListener('change', () => {
-                persistConfigToServer(presetMode);
+                markConfigDirty(presetMode);
             });
         };
         bindCalibSlider('calibSldPaperLum', 'calibValPaperLum', 'colorCalib', 'paperLumMin', false, 0);
@@ -2174,29 +2669,103 @@
             captureEmptyClassicFeltNow();
             renderCalibrationPreview();
         });
-        const inpProf = document.getElementById('calibProfileName');
-        if (inpProf) {
-            inpProf.addEventListener('input', () => {
-                profileNameDirty = true;
+        if (btnSaveActive) btnSaveActive.addEventListener('click', () => {
+            closePmInline();
+            saveActiveConfig(presetMode);
+        });
+        if (btnSaveAsProf) btnSaveAsProf.addEventListener('click', () => {
+            const cur = getActiveProfile(presetMode);
+            openPmInline({
+                mode: 'saveAs',
+                initialValue: cur ? `${cur.name} Copy` : ''
             });
-            inpProf.addEventListener('keydown', (e) => {
+        });
+        if (btnRenameProf) btnRenameProf.addEventListener('click', () => {
+            const cur = getActiveProfile(presetMode);
+            if (!cur) return;
+            openPmInline({ mode: 'rename', initialValue: cur.name || cur.id });
+        });
+        if (btnDeleteProf) btnDeleteProf.addEventListener('click', () => {
+            if (!getActiveProfile(presetMode)) return;
+            openPmInline({ mode: 'delete' });
+        });
+        if (btnPromoteDef) btnPromoteDef.addEventListener('click', () => {
+            if (!getActiveProfile(presetMode)) return;
+            openPmInline({ mode: 'promote' });
+        });
+        if (btnRevertCfg) btnRevertCfg.addEventListener('click', () => {
+            closePmInline();
+            revertUnsavedChanges(presetMode);
+        });
+        const handlePmConfirm = async () => {
+            if (!pmInlineState) return;
+            const st = pmInlineState;
+            if (st.mode === 'saveAs') {
+                const name = inpPmInline ? inpPmInline.value.trim() : '';
+                if (!name) return;
+                pmInlineState = null;
+                await saveAsNewProfile(name, presetMode);
+            } else if (st.mode === 'rename') {
+                const name = inpPmInline ? inpPmInline.value.trim() : '';
+                if (!name) return;
+                pmInlineState = null;
+                await renameActiveProfile(name, presetMode);
+            } else if (st.mode === 'delete') {
+                pmInlineState = null;
+                await deleteActiveProfile(presetMode);
+            } else if (st.mode === 'promote') {
+                pmInlineState = null;
+                await promoteActiveToRepoDefault(presetMode);
+            } else if (st.mode === 'switchGuard') {
+                const targetId = st.pendingTargetId;
+                pmInlineState = null;
+                await saveActiveConfig(presetMode);
+                await selectConfigSource(targetId, presetMode);
+            }
+        };
+        if (btnPmConfirm) btnPmConfirm.addEventListener('click', handlePmConfirm);
+        if (btnPmAlt) btnPmAlt.addEventListener('click', async () => {
+            if (!pmInlineState || pmInlineState.mode !== 'switchGuard') return;
+            const targetId = pmInlineState.pendingTargetId;
+            pmInlineState = null;
+            await selectConfigSource(targetId, presetMode);
+        });
+        if (btnPmCancel) btnPmCancel.addEventListener('click', () => {
+            closePmInline();
+        });
+        if (inpPmInline) {
+            inpPmInline.addEventListener('keydown', (e) => {
                 if (e.key === 'Enter' || e.code === 'NumpadEnter') {
                     e.preventDefault();
-                    saveProfile(inpProf.value.trim() || activeProfileName);
+                    handlePmConfirm();
+                } else if (e.key === 'Escape') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    closePmInline();
                 }
             });
         }
-        if (btnSaveProf) btnSaveProf.addEventListener('click', () => {
-            const inp = document.getElementById('calibProfileName');
-            saveProfile(inp && inp.value.trim() ? inp.value.trim() : activeProfileName);
-        });
         if (selProf) selProf.addEventListener('change', () => {
-            if (selProf.value) {
-                loadProfile(selProf.value);
-                renderCalibrationPreview();
+            const val = selProf.value;
+            const targetId = (val && val !== REPO_DEFAULT_SELECT_VAL) ? val : null;
+            const curId = activeProfileIds[presetMode] || null;
+            if (targetId === curId) return;
+            if (configDirty[presetMode]) {
+                const destProf = targetId ? serverProfiles[presetMode].find(p => p.id === targetId) : null;
+                const destLabel = destProf ? destProf.name : 'Repo Default';
+                // Restore selector visually until user picks Save & Switch / Discard & Switch / Cancel
+                selProf.value = curId || REPO_DEFAULT_SELECT_VAL;
+                openPmInline({
+                    mode: 'switchGuard',
+                    pendingTargetId: targetId,
+                    pendingTargetLabel: destLabel
+                });
+                return;
             }
+            closePmInline();
+            selectConfigSource(targetId, presetMode);
         });
-        syncProfileControls(true);
+        syncProfileControls();
         if (btnVidPP) btnVidPP.addEventListener('click', () => {
             if (sourceType !== 'file' || !videoEl) return;
             if (videoEl.paused || paused) { paused = false; videoEl.play().catch(() => {}); }
@@ -2224,6 +2793,8 @@
         const next = preset === 'classic' ? 'classic' : 'infinite';
         if (next !== presetMode) {
             presetMode = next;
+            pmInlineState = null;
+            diskStatusOverride = null;
             resetTrackingBuffers(true);
             syncModalControls();
             if (calibOpen) renderCalibrationPreview();
@@ -2251,7 +2822,7 @@
     function setMonitorHole(flag) {
         configs.infinite.monitorHole = !!flag;
         if (!flag) infiniteTracker.reset();
-        persistConfigToServer('infinite');
+        markConfigDirty('infinite');
         syncModalControls();
         if (calibOpen) renderCalibrationPreview();
         notifyUi();
@@ -2264,7 +2835,7 @@
             bettingPhaseColor = 'none';
             infiniteTracker.setBettingPhase(false, performance.now());
         }
-        persistConfigToServer('infinite');
+        markConfigDirty('infinite');
         syncModalControls();
         if (calibOpen) renderCalibrationPreview();
         notifyUi();
@@ -2300,6 +2871,7 @@
 
     function getState() {
         const cfg = activeConfig();
+        const actProf = getActiveProfile(presetMode);
         return {
             streaming: hasSource(),
             sourceType,
@@ -2315,7 +2887,11 @@
             bettingPhaseActive,
             bettingPhaseColor,
             logCorrections,
-            activeProfileName,
+            activeProfileId: actProf ? actProf.id : null,
+            activeProfileName: getActiveConfigDisplayName(presetMode),
+            isRepoDefault: !actProf,
+            configDirty: !!configDirty[presetMode],
+            profileCount: (serverProfiles[presetMode] || []).length,
             modelInfo: Object.assign({}, modelMeta[presetMode]),
             confirmQueue: confirmQueue.slice(),
             pairedQueue: pairedQueue.slice(),
@@ -2357,6 +2933,13 @@
         registerUnpairedManualAction,
         captureEmptyClassicFeltNow,
         reloadModels,
+        saveActiveConfig,
+        saveAsNewProfile,
+        renameActiveProfile,
+        deleteActiveProfile,
+        selectConfigSource,
+        promoteActiveToRepoDefault,
+        revertUnsavedChanges,
         onRoundBoundary,
         onShoeReset,
         getState

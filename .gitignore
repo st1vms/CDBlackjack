@@ -1,5 +1,5 @@
 # App specific
-
+data/scanner/*/profiles/
 /*.json
 
 # Visual Studio Code

@@ -1,0 +1,55 @@
+{
+  "version": 2,
+  "modelType": "classic",
+  "gameCrop": [0, 0, 1, 1],
+  "zones": {
+    "dealerFelt": [0.44, 0.575, 0.155, 0.075],
+    "playerArc": [0.235, 0.635, 0.535, 0.23]
+  },
+  "seats": [
+    { "seat": 7, "rect": [0.225, 0.635, 0.074, 0.145], "angleDeg": 26 },
+    { "seat": 6, "rect": [0.303, 0.665, 0.074, 0.145], "angleDeg": 17 },
+    { "seat": 5, "rect": [0.381, 0.69, 0.074, 0.145], "angleDeg": 9 },
+    { "seat": 4, "rect": [0.459, 0.7, 0.074, 0.145], "angleDeg": 0 },
+    { "seat": 3, "rect": [0.537, 0.69, 0.074, 0.145], "angleDeg": -9 },
+    { "seat": 2, "rect": [0.615, 0.665, 0.074, 0.145], "angleDeg": -17 },
+    { "seat": 1, "rect": [0.693, 0.635, 0.074, 0.145], "angleDeg": -26 }
+  ],
+  "useExplicitSeats": false,
+  "colorCalib": {
+    "paperLumMin": 186,
+    "paperSatMax": 38,
+    "feltGreenDelta": 10,
+    "skinWarmDelta": 14,
+    "redMinR": 100,
+    "rednessMin": 28,
+    "redSatMin": 0.22,
+    "blackLumOffset": 46,
+    "redRatioRed": 0.38,
+    "redRatioBlack": 0.24
+  },
+  "geometry": {
+    "dealerCardRelH": 0.056,
+    "seatCardRelH": 0.068,
+    "cardAspect": 0.7,
+    "minCardAreaFrac": 0.0018
+  },
+  "anchors": {
+    "dealerFelt": null,
+    "seat": null
+  },
+  "tracker": {
+    "confirmFrames": 3,
+    "motionMeanMax": 2.8,
+    "motionBlockMax": 10.5,
+    "emptyQuietTicks": 4,
+    "sameSlotNccMin": 0.58,
+    "sameSlotIoUMin": 0.32,
+    "sameCardCooldownMs": 1100,
+    "conservationRatio": 0.4,
+    "cardConfMin": 0.5,
+    "suitConfMin": 0.66,
+    "rankConfMin": 0.5,
+    "minBoxConf": 0.5
+  }
+}

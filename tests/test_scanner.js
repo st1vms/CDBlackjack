@@ -595,41 +595,93 @@ async function testServerPersistence(serverUrl) {
     const badPatch = await httpReq(serverUrl, 'PUT', '/api/scanner/infinite/patches/..%2Fhack.png', Buffer.from('x'), 'image/png');
     assert(badPatch.status === 400 || badPatch.status === 404, 'Path traversal rejected');
 
-    // 3. Isolated Infinite vs Classic persistence round-trip
-    const infCfg = M.createDefaultConfig('infinite');
-    infCfg.colorCalib.paperLumMin = 191;
-    const clsCfg = M.createDefaultConfig('classic');
-    clsCfg.colorCalib.paperLumMin = 183;
+    const badProfActive = await httpReq(serverUrl, 'PUT', '/api/scanner/infinite/profiles/_active', JSON.stringify({ id: '_active' }));
+    assert.strictEqual(badProfActive.status, 400, 'Reserved _active profile ID rejected with 400');
 
-    await httpReq(serverUrl, 'PUT', '/api/scanner/infinite/config', JSON.stringify(infCfg));
-    await httpReq(serverUrl, 'PUT', '/api/scanner/classic/config', JSON.stringify(clsCfg));
+    const badProfTrav = await httpReq(serverUrl, 'PUT', '/api/scanner/infinite/profiles/..%2Fhack', JSON.stringify({ id: 'x' }));
+    assert(badProfTrav.status === 400 || badProfTrav.status === 404, 'Profile path traversal rejected');
 
-    const gotInfCfg = JSON.parse((await httpReq(serverUrl, 'GET', '/api/scanner/infinite/config')).body.toString());
-    const gotClsCfg = JSON.parse((await httpReq(serverUrl, 'GET', '/api/scanner/classic/config')).body.toString());
-    assert.strictEqual(gotInfCfg.colorCalib.paperLumMin, 191, 'Infinite config persisted independently');
-    assert.strictEqual(gotClsCfg.colorCalib.paperLumMin, 183, 'Classic config persisted independently');
+    // Snapshot existing repo default configs & active profile before round-trip tests
+    const origInfRaw = (await httpReq(serverUrl, 'GET', '/api/scanner/infinite/config')).body.toString();
+    const origClsRaw = (await httpReq(serverUrl, 'GET', '/api/scanner/classic/config')).body.toString();
+    const origInfProfs = JSON.parse((await httpReq(serverUrl, 'GET', '/api/scanner/infinite/profiles')).body.toString());
 
-    // 4. Patch upload, Inbox append/read/clear, Dataset & Model round-trip
-    const fakePng = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
-    const pUp = await httpReq(serverUrl, 'PUT', '/api/scanner/infinite/patches/test_patch_1.png', fakePng, 'image/png');
-    assert.strictEqual(pUp.status, 200);
-    const pGet = await httpReq(serverUrl, 'GET', '/api/scanner/infinite/patches/test_patch_1.png');
-    assert.strictEqual(pGet.status, 200);
-    assert(pGet.body.equals(fakePng), 'Binary PNG patch round-tripped identically');
+    try {
+        // 3. Isolated Infinite vs Classic Repo Default config persistence round-trip
+        const infCfg = M.createDefaultConfig('infinite');
+        infCfg.colorCalib.paperLumMin = 191;
+        const clsCfg = M.createDefaultConfig('classic');
+        clsCfg.colorCalib.paperLumMin = 183;
 
-    await httpReq(serverUrl, 'POST', '/api/scanner/infinite/inbox', JSON.stringify({ id: 'inb_1', rank: 'K', suit: 'S' }));
-    await httpReq(serverUrl, 'POST', '/api/scanner/infinite/inbox', JSON.stringify({ id: 'inb_2', isNegative: true }));
-    const inbList = JSON.parse((await httpReq(serverUrl, 'GET', '/api/scanner/infinite/inbox')).body.toString());
-    assert.strictEqual(inbList.length, 2, '2 NDJSON inbox items retrieved');
+        await httpReq(serverUrl, 'PUT', '/api/scanner/infinite/config', JSON.stringify(infCfg));
+        await httpReq(serverUrl, 'PUT', '/api/scanner/classic/config', JSON.stringify(clsCfg));
 
-    const summary = JSON.parse((await httpReq(serverUrl, 'GET', '/api/scanner/models')).body.toString());
-    assert.strictEqual(summary.infinite.inboxCount, 2);
-    assert.strictEqual(summary.classic.inboxCount, 0, 'Classic inbox strictly isolated from Infinite');
+        const gotInfCfg = JSON.parse((await httpReq(serverUrl, 'GET', '/api/scanner/infinite/config')).body.toString());
+        const gotClsCfg = JSON.parse((await httpReq(serverUrl, 'GET', '/api/scanner/classic/config')).body.toString());
+        assert.strictEqual(gotInfCfg.colorCalib.paperLumMin, 191, 'Infinite config persisted independently');
+        assert.strictEqual(gotClsCfg.colorCalib.paperLumMin, 183, 'Classic config persisted independently');
 
-    // Clean up test files so workspace starts spotless
-    await httpReq(serverUrl, 'DELETE', '/api/scanner/infinite/patches/test_patch_1.png');
-    await httpReq(serverUrl, 'DELETE', '/api/scanner/infinite/inbox');
-    console.log('  [PASS] Live HTTP persistence API, binary patch storage, inbox NDJSON, and model isolation verified');
+        // 3b. Local Profile CRUD, active-profile persistence & Repo Default isolation
+        const profCfg = M.createDefaultConfig('infinite');
+        profCfg.gameCrop = [0.1, 0.1, 0.8, 0.8];
+        profCfg.colorCalib.paperLumMin = 166;
+        const profPayload = { id: 'test_prof_1', name: 'Test YouTube Profile', modelType: 'infinite', config: profCfg };
+        const pPut = await httpReq(serverUrl, 'PUT', '/api/scanner/infinite/profiles/test_prof_1', JSON.stringify(profPayload));
+        assert.strictEqual(pPut.status, 200, 'Profile PUT succeeds');
+
+        const actPut = await httpReq(serverUrl, 'PUT', '/api/scanner/infinite/active-profile', JSON.stringify({ activeProfileId: 'test_prof_1' }));
+        assert.strictEqual(actPut.status, 200, 'Active profile PUT succeeds');
+
+        const profListInf = JSON.parse((await httpReq(serverUrl, 'GET', '/api/scanner/infinite/profiles')).body.toString());
+        assert.strictEqual(profListInf.activeProfileId, 'test_prof_1', 'Active profile persisted');
+        const foundProf = profListInf.profiles.find(p => p.id === 'test_prof_1');
+        assert(foundProf && foundProf.name === 'Test YouTube Profile' && foundProf.config.colorCalib.paperLumMin === 166, 'Profile payload round-tripped');
+
+        const profListCls = JSON.parse((await httpReq(serverUrl, 'GET', '/api/scanner/classic/profiles')).body.toString());
+        assert(!profListCls.profiles.some(p => p.id === 'test_prof_1'), 'Classic profiles strictly isolated from Infinite');
+
+        // Verify Repo Default config.json was NEVER mutated by profile save/activation!
+        const checkInfDef = JSON.parse((await httpReq(serverUrl, 'GET', '/api/scanner/infinite/config')).body.toString());
+        assert.strictEqual(checkInfDef.colorCalib.paperLumMin, 191, 'Saving/activating a local profile must NOT modify Repo Default config.json');
+
+        // Deleting active profile must clean up and reset activeProfileId to null
+        const pDel = await httpReq(serverUrl, 'DELETE', '/api/scanner/infinite/profiles/test_prof_1');
+        assert.strictEqual(pDel.status, 200, 'Profile DELETE succeeds');
+        const pDelJson = JSON.parse(pDel.body.toString());
+        assert.strictEqual(pDelJson.activeProfileId, null, 'Deleting active profile resets activeProfileId to null');
+
+        // 4. Patch upload, Inbox append/read/clear, Dataset & Model round-trip
+        const fakePng = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+        const pUp = await httpReq(serverUrl, 'PUT', '/api/scanner/infinite/patches/test_patch_1.png', fakePng, 'image/png');
+        assert.strictEqual(pUp.status, 200);
+        const pGet = await httpReq(serverUrl, 'GET', '/api/scanner/infinite/patches/test_patch_1.png');
+        assert.strictEqual(pGet.status, 200);
+        assert(pGet.body.equals(fakePng), 'Binary PNG patch round-tripped identically');
+
+        await httpReq(serverUrl, 'POST', '/api/scanner/infinite/inbox', JSON.stringify({ id: 'inb_1', rank: 'K', suit: 'S' }));
+        await httpReq(serverUrl, 'POST', '/api/scanner/infinite/inbox', JSON.stringify({ id: 'inb_2', isNegative: true }));
+        const inbList = JSON.parse((await httpReq(serverUrl, 'GET', '/api/scanner/infinite/inbox')).body.toString());
+        assert.strictEqual(inbList.length, 2, '2 NDJSON inbox items retrieved');
+
+        const summary = JSON.parse((await httpReq(serverUrl, 'GET', '/api/scanner/models')).body.toString());
+        assert.strictEqual(summary.infinite.inboxCount, 2);
+        assert.strictEqual(summary.classic.inboxCount, 0, 'Classic inbox strictly isolated from Infinite');
+    } finally {
+        // Restore original configs & active profile and remove temporary test files
+        await httpReq(serverUrl, 'DELETE', '/api/scanner/infinite/profiles/test_prof_1').catch(() => {});
+        await httpReq(serverUrl, 'DELETE', '/api/scanner/infinite/patches/test_patch_1.png').catch(() => {});
+        await httpReq(serverUrl, 'DELETE', '/api/scanner/infinite/inbox').catch(() => {});
+        if (origInfRaw && !origInfRaw.includes('"exists":false')) {
+            await httpReq(serverUrl, 'PUT', '/api/scanner/infinite/config', origInfRaw).catch(() => {});
+        }
+        if (origClsRaw && !origClsRaw.includes('"exists":false')) {
+            await httpReq(serverUrl, 'PUT', '/api/scanner/classic/config', origClsRaw).catch(() => {});
+        }
+        if (origInfProfs && origInfProfs.activeProfileId) {
+            await httpReq(serverUrl, 'PUT', '/api/scanner/infinite/active-profile', JSON.stringify({ activeProfileId: origInfProfs.activeProfileId })).catch(() => {});
+        }
+    }
+    console.log('  [PASS] Live HTTP persistence API, Repo Default vs Local Profile CRUD/isolation, binary patch storage & inbox NDJSON verified');
 }
 
 function testBettingPhaseHoleSuppression(ctx) {

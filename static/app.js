@@ -1832,6 +1832,24 @@
             }
         }
 
+        const cfgBadge = $('scannerConfigBadge');
+        if (cfgBadge) {
+            const isDef = st.isRepoDefault !== false;
+            const dirty = !!st.configDirty;
+            const rawName = st.activeProfileName || 'Repo Default';
+            const shortName = rawName.length > 20 ? (rawName.slice(0, 19) + '…') : rawName;
+            cfgBadge.textContent = isDef
+                ? (dirty ? 'Repo Default •' : 'Repo Default')
+                : (dirty ? `Profile: ${shortName} •` : `Profile: ${shortName}`);
+            cfgBadge.className = 'sb-suit-mode scanner-cfg-pill ' +
+                (isDef ? 'is-default' : 'is-profile') +
+                (dirty ? ' is-dirty' : '');
+            const mDir = st.presetMode === 'classic' ? 'classic' : 'infinite';
+            cfgBadge.title = isDef
+                ? `Active config: Repo Default (tracked data/scanner/${mDir}/config.json)${dirty ? ' — unsaved changes' : ''}. Click to manage.`
+                : `Active config: Local Profile "${rawName}" (gitignored data/scanner/${mDir}/profiles/${st.activeProfileId || ''}.json)${dirty ? ' — unsaved changes' : ''}. Click to manage.`;
+        }
+
         if ($('btnScanPause')) {
             $('btnScanPause').disabled = !st.streaming;
             $('btnScanPause').textContent = st.paused ? 'Resume' : 'Pause';
@@ -2234,6 +2252,11 @@
     }
     if ($('btnScanCalib')) {
         $('btnScanCalib').addEventListener('click', () => {
+            if (window.BJScanner) window.BJScanner.openCalibrationModal();
+        });
+    }
+    if ($('scannerConfigBadge')) {
+        $('scannerConfigBadge').addEventListener('click', () => {
             if (window.BJScanner) window.BJScanner.openCalibrationModal();
         });
     }

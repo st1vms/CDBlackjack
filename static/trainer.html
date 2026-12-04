@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Scanner Trainer Studio — Blackjack CD Engine</title>
-    <link rel="stylesheet" href="style.css?v=29">
+    <link rel="stylesheet" href="style.css?v=36">
     <link rel="stylesheet" href="trainer.css?v=36">
 </head>
 <body>
@@ -30,6 +30,7 @@
         <section class="trainer-status-strip">
             <div class="ts-badges">
                 <span class="ts-pill" id="stActiveModel">Model: INFINITE</span>
+                <span class="calib-source-pill is-default" id="stActiveConfig" title="Active calibration config for this model">Repo Default</span>
                 <span class="ts-pill" id="stSampleCounts">Samples: 0 pos · 0 neg</span>
                 <span class="ts-pill" id="stCoverage">Coverage: 0/13 Ranks · 0/4 Suits</span>
                 <span class="ts-pill warn" id="stModelAcc">Untrained (Canonical Fallback)</span>
@@ -78,6 +79,33 @@
         <!-- TAB 1: CAPTURE & CALIBRATE                                      -->
         <!-- =============================================================== -->
         <div class="tr-pane active" id="pane-capture">
+            <div class="calib-profile-manager" id="trProfileManager" style="margin-bottom:12px;">
+                <div class="calib-pm-row">
+                    <div class="calib-pm-select-wrap">
+                        <span class="calib-pm-label">Active Config:</span>
+                        <select id="trProfileSelect" class="pen-select calib-pm-select" title="Switch between tracked Repo Default (config.json) and local gitignored Profiles">
+                            <option value="__default__">★ Repo Default (config.json)</option>
+                        </select>
+                        <span class="calib-source-pill is-default" id="trSourcePill" title="Tracked in git: data/scanner/infinite/config.json">REPO DEFAULT · tracked</span>
+                        <span class="sb-suit-mode live" id="trCfgDiskBadge">Saved (Repo Default) ✓</span>
+                    </div>
+                    <div class="calib-pm-actions">
+                        <button type="button" class="act-btn act-primary" id="btnTrSaveActive">Save Repo Default</button>
+                        <button type="button" class="act-btn" id="btnTrSaveAsProfile" title="Save current crop, zones &amp; thresholds as a new local gitignored profile">Save As Profile…</button>
+                        <button type="button" class="act-btn" id="btnTrRenameProfile" style="display:none;" title="Rename the active local profile">Rename</button>
+                        <button type="button" class="act-btn act-danger" id="btnTrDeleteProfile" style="display:none;" title="Delete the active local profile">Delete</button>
+                        <button type="button" class="act-btn" id="btnTrPromoteDefault" style="display:none;" title="Overwrite tracked Repo Default config.json with this profile">Set as Repo Default</button>
+                        <button type="button" class="act-btn" id="btnTrRevertConfig" style="display:none;" title="Discard unsaved calibration edits">Revert</button>
+                    </div>
+                </div>
+                <div class="calib-pm-inline" id="trPmInline" style="display:none;">
+                    <span class="calib-pm-inline-lbl" id="trPmInlineLabel">New local profile:</span>
+                    <input type="text" id="trPmInlineInput" class="bankroll-input calib-pm-inline-input" maxlength="40" placeholder="e.g. YouTube Half-Screen">
+                    <button type="button" class="act-btn act-primary" id="btnTrPmConfirm">Create Profile</button>
+                    <button type="button" class="act-btn" id="btnTrPmAlt" style="display:none;">Discard &amp; Switch</button>
+                    <button type="button" class="act-btn" id="btnTrPmCancel">Cancel</button>
+                </div>
+            </div>
             <div class="tr-split-layout">
                 <section class="panel">
                     <div class="tr-toolbar">
@@ -118,8 +146,8 @@
 
                 <section class="panel">
                     <h2>Color, Geometry &amp; Seat Calibration</h2>
-                    <p class="docs-lead" style="font-size:0.80rem;">
-                        Saved persistently to <code>data/scanner/<span id="lblCfgModel">infinite</span>/config.json</code>. Tune so card paper is crisp white and red/black glyphs separate cleanly.
+                    <p class="docs-lead" id="trCfgTargetNote" style="font-size:0.80rem;">
+                        Editing <strong>Repo Default</strong> (tracked): <code>data/scanner/<span id="lblCfgModel">infinite</span>/config.json</code>. Tune so card paper is crisp white and red/black glyphs separate cleanly.
                     </p>
                     <div class="tr-slider-grid">
                         <label class="tr-slider-item">
@@ -191,8 +219,8 @@
                     </div>
 
                     <div class="tr-toolbar" style="margin-top:14px;">
-                        <button type="button" class="act-btn act-primary" id="btnSaveConfigDisk">Save Calibration to Disk</button>
-                        <button type="button" class="act-btn" id="btnResetColorDefaults">Reset Thresholds</button>
+                        <button type="button" class="act-btn act-primary" id="btnSaveConfigDisk">Save Repo Default</button>
+                        <button type="button" class="act-btn" id="btnResetColorDefaults">Reset to Factory Defaults</button>
                     </div>
                 </section>
             </div>
@@ -568,7 +596,7 @@
                     </div>
 
                     <div class="tr-toolbar" style="margin-top:10px;">
-                        <button type="button" class="act-btn act-primary" id="btnSaveTrackerDisk">Save Dedup Settings to Disk</button>
+                        <button type="button" class="act-btn act-primary" id="btnSaveTrackerDisk">Save Repo Default</button>
                     </div>
 
                     <hr style="border:none; border-top:1px solid var(--panel-border); margin:14px 0;">
@@ -599,6 +627,6 @@
     </div>
 
     <script src="scanner_model.js?v=76"></script>
-    <script src="trainer.js?v=70"></script>
+    <script src="trainer.js?v=71"></script>
 </body>
 </html>

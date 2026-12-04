@@ -30,7 +30,14 @@
     let calibStep = 'crop'; // 'crop' | 'zones'
     let debugMode = 'normal'; // 'normal' | 'white' | 'ink'
 
+    const REPO_DEFAULT_SELECT_VAL = '__default__';
+    let repoDefaultConfig = M.createDefaultConfig(activeModelType);
     let config = M.createDefaultConfig(activeModelType);
+    let savedProfiles = [];
+    let activeProfileId = null; // null => Repo Default (config.json)
+    let configDirty = false;
+    let trPmInlineState = null;
+    let trDiskStatusOverride = null;
     let dataset = { version: 1, samples: [] };
     let trainedModelRaw = null;
     let trainedModelHydrated = null;
@@ -78,25 +85,97 @@
     let tab1BetsOnStreak = 0;
     let tab1LastBetsInfo = null;
 
+    function deepClone(obj) {
+        return JSON.parse(JSON.stringify(obj));
+    }
+
+    function slugifyProfileId(name, existingIds, keepId) {
+        const used = new Set(existingIds || []);
+        if (keepId) used.delete(keepId);
+        let base = String(name || '')
+            .toLowerCase()
+            .trim()
+            .replace(/[^a-z0-9_-]+/g, '_')
+            .replace(/^[_.-]+|[_.-]+$/g, '')
+            .slice(0, 48);
+        if (!base || base === 'active') base = 'profile';
+        if (!used.has(base)) return base;
+        for (let n = 2; n < 999; n++) {
+            const cand = `${base.slice(0, 42)}_${n}`;
+            if (!used.has(cand)) return cand;
+        }
+        return `profile_${Date.now()}`;
+    }
+
+    function getActiveProfile() {
+        if (!activeProfileId) return null;
+        return savedProfiles.find(p => p && p.id === activeProfileId) || null;
+    }
+
+    function sortProfilesList(list) {
+        list.sort((a, b) => String(a.name || a.id || '').localeCompare(String(b.name || b.id || ''), undefined, { sensitivity: 'base' }));
+    }
+
+    function applyActiveConfigFromSources() {
+        const prof = getActiveProfile();
+        if (prof && prof.config) {
+            config = M.mergeConfig(activeModelType, deepClone(prof.config));
+        } else {
+            activeProfileId = null;
+            config = M.mergeConfig(activeModelType, deepClone(repoDefaultConfig));
+        }
+        configDirty = false;
+    }
+
+    function markConfigDirty() {
+        configDirty = true;
+        trDiskStatusOverride = null;
+        syncTrainerProfileControls();
+    }
+
     const broadcastChan = (typeof BroadcastChannel !== 'undefined')
         ? new BroadcastChannel('bj_scanner_model_updates')
         : null;
     if (broadcastChan) {
         broadcastChan.onmessage = async (ev) => {
             const data = ev.data || {};
-            if (data.kind === 'config' && (!data.modelType || data.modelType === activeModelType)) {
+            if ((data.kind === 'config' || data.kind === 'profiles') && (!data.modelType || data.modelType === activeModelType)) {
                 try {
-                    const r = await fetch(`/api/scanner/${activeModelType}/config`, { cache: 'no-store' });
-                    if (r.ok) {
-                        const rawCfg = await r.json();
-                        if (rawCfg && rawCfg.exists !== false) {
-                            config = M.mergeConfig(activeModelType, rawCfg);
-                            syncSlidersFromConfig();
-                            if (activeTab === 'capture') renderCaptureCanvas();
-                            else if (activeTab === 'label' && isFrozen) detectCandidatesOnFrozenFrame();
-                            setDiskBadge('Synced from Dashboard ✓', true);
-                        }
+                    const [cfgR, profR] = await Promise.all([
+                        fetch(`/api/scanner/${activeModelType}/config`, { cache: 'no-store' }),
+                        fetch(`/api/scanner/${activeModelType}/profiles`, { cache: 'no-store' })
+                    ]);
+                    if (cfgR.ok) {
+                        const rawCfg = await cfgR.json();
+                        repoDefaultConfig = (rawCfg && rawCfg.exists !== false)
+                            ? M.mergeConfig(activeModelType, rawCfg)
+                            : M.createDefaultConfig(activeModelType);
                     }
+                    if (profR.ok) {
+                        const profData = await profR.json();
+                        const list = Array.isArray(profData && profData.profiles) ? profData.profiles : [];
+                        savedProfiles = list
+                            .filter(p => p && typeof p.id === 'string' && p.id)
+                            .map(p => ({
+                                id: p.id,
+                                name: String(p.name || p.id).trim().slice(0, 40) || p.id,
+                                modelType: activeModelType,
+                                updatedAt: p.updatedAt || null,
+                                config: M.mergeConfig(activeModelType, p.config || {})
+                            }));
+                        sortProfilesList(savedProfiles);
+                        const srvAct = (profData && typeof profData.activeProfileId === 'string') ? profData.activeProfileId : null;
+                        activeProfileId = (srvAct && savedProfiles.some(p => p.id === srvAct)) ? srvAct : null;
+                    }
+                    if (!configDirty) {
+                        applyActiveConfigFromSources();
+                        syncSlidersFromConfig();
+                        if (activeTab === 'capture') renderCaptureCanvas();
+                        else if (activeTab === 'label' && isFrozen) detectCandidatesOnFrozenFrame();
+                    }
+                    trDiskStatusOverride = { text: 'Synced from Dashboard ✓', cls: 'live' };
+                    syncTrainerProfileControls();
+                    setDiskBadge('Synced from Dashboard ✓', true);
                 } catch (_) {}
             }
         };
@@ -124,8 +203,9 @@
     async function loadModelStateFromDisk(mType) {
         setDiskBadge('Loading from disk…', false);
         try {
-            const [cfgR, dsR, modR, inbR, clpR] = await Promise.all([
+            const [cfgR, profR, dsR, modR, inbR, clpR] = await Promise.all([
                 fetch(`/api/scanner/${mType}/config`, { cache: 'no-store' }),
+                fetch(`/api/scanner/${mType}/profiles`, { cache: 'no-store' }),
                 fetch(`/api/scanner/${mType}/dataset`, { cache: 'no-store' }),
                 fetch(`/api/scanner/${mType}/model`, { cache: 'no-store' }),
                 fetch(`/api/scanner/${mType}/inbox`, { cache: 'no-store' }),
@@ -133,9 +213,27 @@
             ]);
 
             const rawCfg = cfgR.ok ? await cfgR.json() : null;
-            config = (rawCfg && rawCfg.exists !== false)
+            repoDefaultConfig = (rawCfg && rawCfg.exists !== false)
                 ? M.mergeConfig(mType, rawCfg)
                 : M.createDefaultConfig(mType);
+
+            const profData = profR.ok ? await profR.json() : null;
+            const pList = Array.isArray(profData && profData.profiles) ? profData.profiles : [];
+            savedProfiles = pList
+                .filter(p => p && typeof p.id === 'string' && p.id)
+                .map(p => ({
+                    id: p.id,
+                    name: String(p.name || p.id).trim().slice(0, 40) || p.id,
+                    modelType: mType,
+                    updatedAt: p.updatedAt || null,
+                    config: M.mergeConfig(mType, p.config || {})
+                }));
+            sortProfilesList(savedProfiles);
+            const srvAct = (profData && typeof profData.activeProfileId === 'string') ? profData.activeProfileId : null;
+            activeProfileId = (srvAct && savedProfiles.some(p => p.id === srvAct)) ? srvAct : null;
+            trPmInlineState = null;
+            trDiskStatusOverride = null;
+            applyActiveConfigFromSources();
 
             const rawDs = dsR.ok ? await dsR.json() : null;
             dataset = (rawDs && Array.isArray(rawDs.samples))
@@ -166,6 +264,7 @@
 
             closeSampleEditor();
             syncSlidersFromConfig();
+            syncTrainerProfileControls();
             updateStatusStrip();
             renderInboxBanner();
             renderCoverageAndGallery();
@@ -179,19 +278,325 @@
         }
     }
 
-    async function saveConfigToDisk() {
-        setDiskBadge('Saving config…', false);
+    function openTrPmInline(state) {
+        trPmInlineState = state;
+        syncTrainerProfileControls();
+        const inp = $('trPmInlineInput');
+        if (inp && (state.mode === 'saveAs' || state.mode === 'rename')) {
+            inp.value = state.initialValue || '';
+            setTimeout(() => { inp.focus(); inp.select(); }, 0);
+        }
+    }
+
+    function closeTrPmInline() {
+        trPmInlineState = null;
+        syncTrainerProfileControls();
+    }
+
+    function syncTrainerProfileControls() {
+        const prof = getActiveProfile();
+        const isDefault = !prof;
+        const dispName = isDefault ? 'Repo Default' : (prof.name || prof.id);
+        const shortName = dispName.length > 22 ? (dispName.slice(0, 21) + '…') : dispName;
+        const esc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+        const sel = $('trProfileSelect');
+        if (sel) {
+            sel.innerHTML = '';
+            const optDef = document.createElement('option');
+            optDef.value = REPO_DEFAULT_SELECT_VAL;
+            optDef.textContent = '★ Repo Default (config.json)';
+            sel.appendChild(optDef);
+            if (savedProfiles.length > 0) {
+                const grp = document.createElement('optgroup');
+                grp.label = `Local Profiles — gitignored (${savedProfiles.length})`;
+                for (const p of savedProfiles) {
+                    const opt = document.createElement('option');
+                    opt.value = p.id;
+                    opt.textContent = p.name || p.id;
+                    grp.appendChild(opt);
+                }
+                sel.appendChild(grp);
+            }
+            sel.value = isDefault ? REPO_DEFAULT_SELECT_VAL : prof.id;
+        }
+
+        const pill = $('trSourcePill');
+        if (pill) {
+            pill.classList.toggle('is-default', isDefault);
+            pill.classList.toggle('is-profile', !isDefault);
+            pill.textContent = isDefault ? 'REPO DEFAULT · tracked' : 'LOCAL PROFILE · gitignored';
+            pill.title = isDefault
+                ? `Tracked in git: data/scanner/${activeModelType}/config.json`
+                : `Local profile (gitignored): data/scanner/${activeModelType}/profiles/${prof.id}.json`;
+        }
+
+        const topPill = $('stActiveConfig');
+        if (topPill) {
+            topPill.classList.toggle('is-default', isDefault);
+            topPill.classList.toggle('is-profile', !isDefault);
+            topPill.textContent = isDefault
+                ? (configDirty ? 'Repo Default •' : 'Repo Default')
+                : (configDirty ? `Profile: ${shortName} •` : `Profile: ${shortName}`);
+            topPill.title = isDefault
+                ? `Active config: Repo Default (data/scanner/${activeModelType}/config.json)`
+                : `Active config: Local Profile "${dispName}" (gitignored data/scanner/${activeModelType}/profiles/${prof.id}.json)`;
+        }
+
+        const badge = $('trCfgDiskBadge');
+        if (badge) {
+            if (trDiskStatusOverride) {
+                badge.textContent = trDiskStatusOverride.text;
+                badge.classList.toggle('live', trDiskStatusOverride.cls === 'live');
+                badge.classList.toggle('warn', trDiskStatusOverride.cls === 'warn');
+            } else if (configDirty) {
+                badge.textContent = isDefault ? 'Unsaved · Repo Default' : `Unsaved · "${shortName}"`;
+                badge.classList.remove('live');
+                badge.classList.add('warn');
+            } else {
+                badge.textContent = isDefault ? 'Saved (Repo Default) ✓' : `Saved ("${shortName}") ✓`;
+                badge.classList.add('live');
+                badge.classList.remove('warn');
+            }
+        }
+
+        const saveLbl = isDefault
+            ? (configDirty ? 'Save Repo Default •' : 'Save Repo Default')
+            : (configDirty ? `Save "${shortName}" •` : `Save "${shortName}"`);
+        const saveTip = isDefault
+            ? `Overwrite tracked Repo Default at data/scanner/${activeModelType}/config.json`
+            : `Save calibration to local gitignored profile "${dispName}" (data/scanner/${activeModelType}/profiles/${prof.id}.json)`;
+        for (const id of ['btnTrSaveActive', 'btnSaveConfigDisk', 'btnSaveTrackerDisk']) {
+            const b = $(id);
+            if (!b) continue;
+            b.textContent = saveLbl;
+            b.title = saveTip;
+            b.classList.toggle('is-dirty', configDirty);
+        }
+
+        if ($('btnTrRenameProfile')) $('btnTrRenameProfile').style.display = isDefault ? 'none' : 'inline-block';
+        if ($('btnTrDeleteProfile')) $('btnTrDeleteProfile').style.display = isDefault ? 'none' : 'inline-block';
+        if ($('btnTrPromoteDefault')) $('btnTrPromoteDefault').style.display = isDefault ? 'none' : 'inline-block';
+        if ($('btnTrRevertConfig')) $('btnTrRevertConfig').style.display = configDirty ? 'inline-block' : 'none';
+
+        const resetBtn = $('btnResetColorDefaults');
+        if (resetBtn) {
+            resetBtn.textContent = isDefault ? 'Reset to Factory Defaults' : 'Reset to Repo Default';
+            resetBtn.title = isDefault
+                ? 'Reset thresholds to built-in factory defaults (unsaved until saved)'
+                : `Reset thresholds to tracked Repo Default (data/scanner/${activeModelType}/config.json)`;
+        }
+
+        const note = $('trCfgTargetNote');
+        if (note) {
+            if (isDefault) {
+                note.innerHTML = `Editing <strong>Repo Default</strong> (tracked): <code>data/scanner/${esc(activeModelType)}/config.json</code>. Tune so card paper is crisp white and red/black glyphs separate cleanly.`;
+            } else {
+                note.innerHTML = `Editing local profile <strong>${esc(dispName)}</strong> (gitignored): <code>data/scanner/${esc(activeModelType)}/profiles/${esc(prof.id)}.json</code>. Tracked <code>config.json</code> stays untouched.`;
+            }
+        }
+
+        const inlineBar = $('trPmInline');
+        const inlineLbl = $('trPmInlineLabel');
+        const inlineInp = $('trPmInlineInput');
+        const btnConfirm = $('btnTrPmConfirm');
+        const btnAlt = $('btnTrPmAlt');
+        if (inlineBar) {
+            if (!trPmInlineState) {
+                inlineBar.style.display = 'none';
+            } else {
+                inlineBar.style.display = 'flex';
+                const mode = trPmInlineState.mode;
+                const needInput = (mode === 'saveAs' || mode === 'rename');
+                if (inlineInp) inlineInp.style.display = needInput ? 'inline-block' : 'none';
+                if (btnAlt) btnAlt.style.display = (mode === 'switchGuard') ? 'inline-block' : 'none';
+                if (btnConfirm) {
+                    btnConfirm.classList.toggle('act-danger', mode === 'delete');
+                    btnConfirm.classList.toggle('act-primary', mode !== 'delete');
+                }
+                if (mode === 'saveAs') {
+                    if (inlineLbl) inlineLbl.textContent = 'New local profile (gitignored):';
+                    if (btnConfirm) btnConfirm.textContent = 'Create Profile';
+                } else if (mode === 'rename') {
+                    if (inlineLbl) inlineLbl.textContent = `Rename "${shortName}":`;
+                    if (btnConfirm) btnConfirm.textContent = 'Save Name';
+                } else if (mode === 'delete') {
+                    if (inlineLbl) inlineLbl.textContent = `Delete local profile "${dispName}"? (Tracked config.json is unaffected)`;
+                    if (btnConfirm) btnConfirm.textContent = 'Confirm Delete';
+                } else if (mode === 'promote') {
+                    if (inlineLbl) inlineLbl.textContent = `Overwrite tracked Repo Default (data/scanner/${activeModelType}/config.json) with "${dispName}"?`;
+                    if (btnConfirm) btnConfirm.textContent = 'Overwrite Repo Default';
+                } else if (mode === 'switchGuard') {
+                    const dest = trPmInlineState.pendingTargetLabel || 'selected config';
+                    if (inlineLbl) inlineLbl.textContent = `Unsaved changes in "${shortName}". Before switching to "${dest}":`;
+                    if (btnConfirm) btnConfirm.textContent = 'Save & Switch';
+                    if (btnAlt) btnAlt.textContent = 'Discard & Switch';
+                }
+            }
+        }
+    }
+
+    async function saveRepoDefaultToDisk() {
+        setDiskBadge('Saving Repo Default…', false);
+        trDiskStatusOverride = { text: 'Saving Repo Default…', cls: '' };
+        syncTrainerProfileControls();
+        const payload = M.mergeConfig(activeModelType, deepClone(config));
         const r = await fetch(`/api/scanner/${activeModelType}/config`, {
             method: 'PUT',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(config)
+            body: JSON.stringify(payload)
         });
         if (r.ok) {
-            setDiskBadge('Config Saved ✓', true);
+            repoDefaultConfig = deepClone(payload);
+            if (!activeProfileId) configDirty = false;
+            trDiskStatusOverride = { text: 'Saved Repo Default ✓', cls: 'live' };
+            setDiskBadge('Repo Default Saved ✓', true);
             if (broadcastChan) broadcastChan.postMessage({ modelType: activeModelType, kind: 'config' });
-        } else {
-            setDiskBadge('Save Failed', false);
+            syncTrainerProfileControls();
+            return true;
         }
+        trDiskStatusOverride = { text: 'Save Failed', cls: 'warn' };
+        setDiskBadge('Save Failed', false);
+        syncTrainerProfileControls();
+        return false;
+    }
+
+    async function saveProfileToDisk(profileId, displayName) {
+        const cleanName = String(displayName || 'Custom Profile').trim().slice(0, 40) || 'Custom Profile';
+        const payload = {
+            id: profileId,
+            name: cleanName,
+            modelType: activeModelType,
+            updatedAt: new Date().toISOString(),
+            config: M.mergeConfig(activeModelType, deepClone(config))
+        };
+        setDiskBadge(`Saving "${cleanName}"…`, false);
+        trDiskStatusOverride = { text: `Saving "${cleanName}"…`, cls: '' };
+        syncTrainerProfileControls();
+        const r = await fetch(`/api/scanner/${activeModelType}/profiles/${encodeURIComponent(profileId)}`, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload)
+        });
+        if (!r.ok) {
+            trDiskStatusOverride = { text: 'Save Failed', cls: 'warn' };
+            setDiskBadge('Save Failed', false);
+            syncTrainerProfileControls();
+            return false;
+        }
+        const idx = savedProfiles.findIndex(p => p.id === profileId);
+        if (idx >= 0) savedProfiles[idx] = payload;
+        else savedProfiles.push(payload);
+        sortProfilesList(savedProfiles);
+        if (activeProfileId !== profileId) {
+            await fetch(`/api/scanner/${activeModelType}/active-profile`, {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ activeProfileId: profileId })
+            }).catch(() => {});
+            activeProfileId = profileId;
+        }
+        configDirty = false;
+        trDiskStatusOverride = { text: `Saved "${cleanName}" ✓`, cls: 'live' };
+        setDiskBadge(`Profile "${cleanName}" Saved ✓`, true);
+        if (broadcastChan) broadcastChan.postMessage({ modelType: activeModelType, kind: 'profiles' });
+        syncTrainerProfileControls();
+        return true;
+    }
+
+    async function saveConfigToDisk() {
+        const prof = getActiveProfile();
+        if (prof) {
+            return saveProfileToDisk(prof.id, prof.name);
+        }
+        return saveRepoDefaultToDisk();
+    }
+
+    async function saveAsNewProfileTrainer(name) {
+        const cleanName = String(name || '').trim().slice(0, 40);
+        if (!cleanName) return false;
+        const existingIds = savedProfiles.map(p => p.id);
+        const existingByName = savedProfiles.find(
+            p => String(p.name || '').trim().toLowerCase() === cleanName.toLowerCase()
+        );
+        const id = existingByName ? existingByName.id : slugifyProfileId(cleanName, existingIds, null);
+        return saveProfileToDisk(id, cleanName);
+    }
+
+    async function renameActiveProfileTrainer(newName) {
+        const prof = getActiveProfile();
+        if (!prof) return false;
+        const cleanName = String(newName || '').trim().slice(0, 40);
+        if (!cleanName) return false;
+        const oldId = prof.id;
+        const newId = slugifyProfileId(cleanName, savedProfiles.map(p => p.id), oldId);
+        const payload = {
+            id: newId,
+            name: cleanName,
+            modelType: activeModelType,
+            updatedAt: new Date().toISOString(),
+            config: deepClone(prof.config)
+        };
+        const r = await fetch(`/api/scanner/${activeModelType}/profiles/${encodeURIComponent(newId)}`, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload)
+        });
+        if (!r.ok) return false;
+        if (newId !== oldId) {
+            await fetch(`/api/scanner/${activeModelType}/profiles/${encodeURIComponent(oldId)}`, { method: 'DELETE' }).catch(() => {});
+        }
+        await fetch(`/api/scanner/${activeModelType}/active-profile`, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ activeProfileId: newId })
+        }).catch(() => {});
+        const idx = savedProfiles.findIndex(p => p.id === oldId);
+        if (idx >= 0) savedProfiles[idx] = payload;
+        else savedProfiles.push(payload);
+        sortProfilesList(savedProfiles);
+        activeProfileId = newId;
+        trDiskStatusOverride = { text: `Renamed to "${cleanName}" ✓`, cls: 'live' };
+        if (broadcastChan) broadcastChan.postMessage({ modelType: activeModelType, kind: 'profiles' });
+        syncTrainerProfileControls();
+        return true;
+    }
+
+    async function deleteActiveProfileTrainer() {
+        const prof = getActiveProfile();
+        if (!prof) return false;
+        const delName = prof.name || prof.id;
+        const r = await fetch(`/api/scanner/${activeModelType}/profiles/${encodeURIComponent(prof.id)}`, { method: 'DELETE' });
+        if (!r.ok) return false;
+        savedProfiles = savedProfiles.filter(p => p.id !== prof.id);
+        activeProfileId = null;
+        applyActiveConfigFromSources();
+        syncSlidersFromConfig();
+        if (activeTab === 'capture') renderCaptureCanvas();
+        else if (activeTab === 'label' && isFrozen) detectCandidatesOnFrozenFrame();
+        trDiskStatusOverride = { text: `Deleted "${delName}" · Repo Default active`, cls: 'live' };
+        if (broadcastChan) broadcastChan.postMessage({ modelType: activeModelType, kind: 'profiles' });
+        syncTrainerProfileControls();
+        return true;
+    }
+
+    async function selectTrainerConfigSource(profileIdOrNull) {
+        const nextId = (profileIdOrNull && profileIdOrNull !== REPO_DEFAULT_SELECT_VAL) ? profileIdOrNull : null;
+        if (nextId && !savedProfiles.some(p => p.id === nextId)) return false;
+        activeProfileId = nextId;
+        applyActiveConfigFromSources();
+        trDiskStatusOverride = null;
+        await fetch(`/api/scanner/${activeModelType}/active-profile`, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ activeProfileId: nextId })
+        }).catch(() => {});
+        syncSlidersFromConfig();
+        syncTrainerProfileControls();
+        if (activeTab === 'capture') renderCaptureCanvas();
+        else if (activeTab === 'label' && isFrozen) detectCandidatesOnFrozenFrame();
+        if (broadcastChan) broadcastChan.postMessage({ modelType: activeModelType, kind: 'profiles' });
+        return true;
     }
 
     async function saveDatasetToDisk() {
@@ -241,7 +646,7 @@
 
     function updateStatusStrip() {
         $('stActiveModel').textContent = `Model: ${activeModelType.toUpperCase()}`;
-        $('lblCfgModel').textContent = activeModelType;
+        if ($('lblCfgModel')) $('lblCfgModel').textContent = activeModelType;
         const samples = dataset.samples || [];
         const pos = samples.filter(s => !s.isNegative);
         const neg = samples.filter(s => s.isNegative);
@@ -670,6 +1075,7 @@
                     const deg = parseInt(inp.value, 10) || 0;
                     config.seats[idx].angleDeg = deg;
                     $('valSeatAng_' + idx).textContent = `${deg}°`;
+                    markConfigDirty();
                 });
             });
         }
@@ -2572,6 +2978,7 @@
             calibStep = 'zones';
             $('btnTrStepZones').classList.add('active');
             $('btnTrStepCrop').classList.remove('active');
+            markConfigDirty();
             renderCaptureCanvas();
         });
         $('btnTrSnap169').addEventListener('click', () => {
@@ -2588,6 +2995,7 @@
                 Math.max(0, Math.min(dim.h - th, cy - th * 0.5)) / dim.h,
                 tw / dim.w, th / dim.h
             ];
+            markConfigDirty();
             renderCaptureCanvas();
         });
         $('btnTrAutoCrop').addEventListener('click', () => {
@@ -2622,11 +3030,14 @@
                 calibStep = 'zones';
                 $('btnTrStepZones').classList.add('active');
                 $('btnTrStepCrop').classList.remove('active');
+                markConfigDirty();
                 renderCaptureCanvas();
             }
         });
         $('btnTrResetZones').addEventListener('click', () => {
-            config.zones = M.createDefaultConfig(activeModelType).zones;
+            const src = getActiveProfile() ? repoDefaultConfig : M.createDefaultConfig(activeModelType);
+            config.zones = deepClone(src.zones);
+            markConfigDirty();
             renderCaptureCanvas();
         });
         $('btnTrEmptyFelt').addEventListener('click', () => {
@@ -2673,6 +3084,7 @@
                     config.colorCalib.redRatioBlack = Math.max(0.10, Math.round((v - 0.14) * 100) / 100);
                 }
                 $(lblId).textContent = dec ? v.toFixed(dec) : String(v);
+                markConfigDirty();
                 if (isTab1Calib && activeTab === 'capture' && hasMediaSource()) {
                     if (calibStep === 'crop') {
                         calibStep = 'zones';
@@ -2707,11 +3119,13 @@
 
         $('chkTrMonitorHole').addEventListener('change', () => {
             config.monitorHole = $('chkTrMonitorHole').checked;
+            markConfigDirty();
             if (activeTab === 'capture') renderCaptureCanvas();
         });
         if ($('chkTrPauseHoleOnBets')) {
             $('chkTrPauseHoleOnBets').addEventListener('change', () => {
                 config.pauseHoleOnBets = $('chkTrPauseHoleOnBets').checked;
+                markConfigDirty();
                 if (activeTab === 'capture') renderCaptureCanvas();
             });
         }
@@ -2719,12 +3133,118 @@
         $('btnSaveConfigDisk').addEventListener('click', saveConfigToDisk);
         $('btnSaveTrackerDisk').addEventListener('click', saveConfigToDisk);
         $('btnResetColorDefaults').addEventListener('click', () => {
-            const def = M.createDefaultConfig(activeModelType);
-            config.colorCalib = def.colorCalib;
-            config.tracker = def.tracker;
+            const src = getActiveProfile() ? repoDefaultConfig : M.createDefaultConfig(activeModelType);
+            config.colorCalib = deepClone(src.colorCalib);
+            config.tracker = deepClone(src.tracker);
+            if (activeModelType === 'infinite') {
+                config.monitorHole = src.monitorHole !== false;
+                config.pauseHoleOnBets = src.pauseHoleOnBets !== false;
+            }
+            markConfigDirty();
             syncSlidersFromConfig();
             if (activeTab === 'capture') renderCaptureCanvas();
         });
+
+        // Trainer Config & Profile Manager actions
+        if ($('btnTrSaveActive')) $('btnTrSaveActive').addEventListener('click', () => {
+            closeTrPmInline();
+            saveConfigToDisk();
+        });
+        if ($('btnTrSaveAsProfile')) $('btnTrSaveAsProfile').addEventListener('click', () => {
+            const cur = getActiveProfile();
+            openTrPmInline({ mode: 'saveAs', initialValue: cur ? `${cur.name} Copy` : '' });
+        });
+        if ($('btnTrRenameProfile')) $('btnTrRenameProfile').addEventListener('click', () => {
+            const cur = getActiveProfile();
+            if (!cur) return;
+            openTrPmInline({ mode: 'rename', initialValue: cur.name || cur.id });
+        });
+        if ($('btnTrDeleteProfile')) $('btnTrDeleteProfile').addEventListener('click', () => {
+            if (!getActiveProfile()) return;
+            openTrPmInline({ mode: 'delete' });
+        });
+        if ($('btnTrPromoteDefault')) $('btnTrPromoteDefault').addEventListener('click', () => {
+            if (!getActiveProfile()) return;
+            openTrPmInline({ mode: 'promote' });
+        });
+        if ($('btnTrRevertConfig')) $('btnTrRevertConfig').addEventListener('click', () => {
+            closeTrPmInline();
+            applyActiveConfigFromSources();
+            trDiskStatusOverride = { text: 'Reverted changes', cls: 'live' };
+            syncSlidersFromConfig();
+            syncTrainerProfileControls();
+            if (activeTab === 'capture') renderCaptureCanvas();
+            else if (activeTab === 'label' && isFrozen) detectCandidatesOnFrozenFrame();
+        });
+        const handleTrPmConfirm = async () => {
+            if (!trPmInlineState) return;
+            const st = trPmInlineState;
+            const inp = $('trPmInlineInput');
+            if (st.mode === 'saveAs') {
+                const name = inp ? inp.value.trim() : '';
+                if (!name) return;
+                trPmInlineState = null;
+                await saveAsNewProfileTrainer(name);
+            } else if (st.mode === 'rename') {
+                const name = inp ? inp.value.trim() : '';
+                if (!name) return;
+                trPmInlineState = null;
+                await renameActiveProfileTrainer(name);
+            } else if (st.mode === 'delete') {
+                trPmInlineState = null;
+                await deleteActiveProfileTrainer();
+            } else if (st.mode === 'promote') {
+                trPmInlineState = null;
+                await saveRepoDefaultToDisk();
+            } else if (st.mode === 'switchGuard') {
+                const targetId = st.pendingTargetId;
+                trPmInlineState = null;
+                await saveConfigToDisk();
+                await selectTrainerConfigSource(targetId);
+            }
+        };
+        if ($('btnTrPmConfirm')) $('btnTrPmConfirm').addEventListener('click', handleTrPmConfirm);
+        if ($('btnTrPmAlt')) $('btnTrPmAlt').addEventListener('click', async () => {
+            if (!trPmInlineState || trPmInlineState.mode !== 'switchGuard') return;
+            const targetId = trPmInlineState.pendingTargetId;
+            trPmInlineState = null;
+            await selectTrainerConfigSource(targetId);
+        });
+        if ($('btnTrPmCancel')) $('btnTrPmCancel').addEventListener('click', closeTrPmInline);
+        if ($('trPmInlineInput')) {
+            $('trPmInlineInput').addEventListener('keydown', (e) => {
+                if (e.key === 'Enter' || e.code === 'NumpadEnter') {
+                    e.preventDefault();
+                    handleTrPmConfirm();
+                } else if (e.key === 'Escape') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    closeTrPmInline();
+                }
+            });
+        }
+        if ($('trProfileSelect')) {
+            $('trProfileSelect').addEventListener('change', () => {
+                const sel = $('trProfileSelect');
+                const val = sel.value;
+                const targetId = (val && val !== REPO_DEFAULT_SELECT_VAL) ? val : null;
+                const curId = activeProfileId || null;
+                if (targetId === curId) return;
+                if (configDirty) {
+                    const destProf = targetId ? savedProfiles.find(p => p.id === targetId) : null;
+                    const destLabel = destProf ? destProf.name : 'Repo Default';
+                    sel.value = curId || REPO_DEFAULT_SELECT_VAL;
+                    openTrPmInline({
+                        mode: 'switchGuard',
+                        pendingTargetId: targetId,
+                        pendingTargetLabel: destLabel
+                    });
+                    return;
+                }
+                closeTrPmInline();
+                selectTrainerConfigSource(targetId);
+            });
+        }
 
         // Tab 1 Calibration Canvas Drag
         const calCv = $('trCalibCanvas');
@@ -2817,7 +3337,10 @@
             }
         });
         window.addEventListener('mouseup', () => {
-            calibDrag = null;
+            if (calibDrag) {
+                calibDrag = null;
+                markConfigDirty();
+            }
             if (labelDrag) {
                 const d = labelDrag;
                 labelDrag = null;

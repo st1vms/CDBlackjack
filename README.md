@@ -116,6 +116,7 @@ vanilla-JS frontend — no external runtime dependencies.
 Open [`/trainer.html`](static/trainer.html) (or click **Trainer Studio** in the dashboard header) to train and persist two independent card recognition models (**Evolution Infinite** and **Classic 7-Seat**) stored on disk under `data/scanner/{infinite,classic}/`:
 - Live `getDisplayMedia` capture with instant `Space` freeze-frame, 8-second burst clip scrubbing, and fast keyboard labeling (`A, 2–9, 0/T, J, Q, K` + `S/C/H/D` + `N` for `NOT A CARD`).
 - Background Web Worker training of a 3-head neural + multi-prototype ensemble (`Card Validator`, `4-Suit`, `13-Rank`) with confusion matrices and deterministic clip replay benchmarking to eliminate duplicates.
+- **Repo Default vs. Local Calibration Profiles:** Optimal tracked defaults live in `data/scanner/{infinite,classic}/config.json`, while machine-specific window crops/zones/threshold overrides save to gitignored local profiles under `data/scanner/{infinite,classic}/profiles/` (with explicit Save, Save As Profile, Rename, Delete, Revert, and Set as Repo Default controls synced across Dashboard and Trainer Studio).
 
 ---
 

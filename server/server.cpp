@@ -730,6 +730,19 @@ bool isValidSafeFilename(const std::string& s) {
     return true;
 }
 
+bool isValidProfileId(const std::string& s) {
+    if (s.empty() || s.size() > 64) return false;
+    if (s[0] == '.' || s[0] == '_') return false;
+    for (char c : s) {
+        bool ok = (c >= 'a' && c <= 'z') ||
+                  (c >= 'A' && c <= 'Z') ||
+                  (c >= '0' && c <= '9') ||
+                  c == '_' || c == '-';
+        if (!ok) return false;
+    }
+    return true;
+}
+
 fs::path scannerModelDir(const std::string& model) {
     return fs::path("./data/scanner") / model;
 }
@@ -761,6 +774,29 @@ bool writeFileBytes(const fs::path& p, const std::string& data) {
     ofs.write(data.data(), static_cast<std::streamsize>(data.size()));
     ofs.flush();
     return ofs.good();
+}
+
+std::string readActiveProfileId(const std::string& model) {
+    std::string content;
+    if (!readFileBytes(scannerModelDir(model) / "profiles" / "_active.json", content)) {
+        return "";
+    }
+    std::string activeId;
+    if (!jsonGetString(content, "activeProfileId", activeId) || !isValidProfileId(activeId)) {
+        return "";
+    }
+    std::error_code ec;
+    if (!fs::is_regular_file(scannerModelDir(model) / "profiles" / (activeId + ".json"), ec)) {
+        return "";
+    }
+    return activeId;
+}
+
+bool writeActiveProfileId(const std::string& model, const std::string& activeId) {
+    std::string body = activeId.empty()
+        ? R"({"activeProfileId":null})"
+        : ("{\"activeProfileId\":\"" + jsonEscape(activeId) + "\"}");
+    return writeFileBytes(scannerModelDir(model) / "profiles" / "_active.json", body);
 }
 
 std::string buildScannerModelSummaryJson(const std::string& model) {
@@ -806,6 +842,16 @@ std::string buildScannerModelSummaryJson(const std::string& model) {
         }
     }
 
+    size_t profileCount = 0;
+    if (fs::is_directory(base / "profiles", ec)) {
+        for (const auto& entry : fs::directory_iterator(base / "profiles", ec)) {
+            if (!entry.is_regular_file(ec)) continue;
+            if (entry.path().extension() != ".json") continue;
+            std::string stem = entry.path().stem().string();
+            if (isValidProfileId(stem)) ++profileCount;
+        }
+    }
+
     std::string out = "{";
     out += "\"model\":\"" + jsonEscape(model) + "\"";
     out += ",\"hasConfig\":" + std::string(hasConfig ? "true" : "false");
@@ -816,6 +862,7 @@ std::string buildScannerModelSummaryJson(const std::string& model) {
     out += ",\"patchCount\":" + std::to_string(patchCount);
     out += ",\"clipCount\":" + std::to_string(clipCount);
     out += ",\"inboxCount\":" + std::to_string(inboxCount);
+    out += ",\"profileCount\":" + std::to_string(profileCount);
     out += "}";
     return out;
 }
@@ -1301,6 +1348,146 @@ int main(int argc, char** argv) {
             return;
         }
         res.set_content(R"({"ok":true})", "application/json");
+    });
+
+    server.Get("/api/scanner/:model/profiles", [&scannerMutex](const httplib::Request& req, httplib::Response& res) {
+        auto it = req.path_params.find("model");
+        const std::string model = (it != req.path_params.end()) ? it->second : "";
+        if (!isValidScannerModel(model)) {
+            res.status = 400;
+            res.set_content(R"({"error":"invalid model"})", "application/json");
+            return;
+        }
+        std::lock_guard<std::mutex> lock(scannerMutex);
+        res.set_header("Cache-Control", "no-store");
+        fs::path profDir = scannerModelDir(model) / "profiles";
+        std::vector<std::pair<std::string, fs::path>> files;
+        std::error_code ec;
+        if (fs::is_directory(profDir, ec)) {
+            for (const auto& entry : fs::directory_iterator(profDir, ec)) {
+                if (!entry.is_regular_file(ec)) continue;
+                if (entry.path().extension() != ".json") continue;
+                std::string stem = entry.path().stem().string();
+                if (!isValidProfileId(stem)) continue;
+                files.emplace_back(stem, entry.path());
+            }
+        }
+        std::sort(files.begin(), files.end(),
+                  [](const auto& a, const auto& b) { return a.first < b.first; });
+
+        std::string activeId = readActiveProfileId(model);
+        std::string out = "{\"activeProfileId\":";
+        out += activeId.empty() ? "null" : ("\"" + jsonEscape(activeId) + "\"");
+        out += ",\"profiles\":[";
+        bool first = true;
+        for (const auto& kv : files) {
+            std::string raw;
+            if (!readFileBytes(kv.second, raw)) continue;
+            size_t pos = raw.find_first_not_of(" \t\r\n");
+            if (pos == std::string::npos || raw[pos] != '{') continue;
+            if (!first) out += ",";
+            out += raw;
+            first = false;
+        }
+        out += "]}";
+        res.set_content(out, "application/json");
+    });
+
+    server.Put("/api/scanner/:model/profiles/:profileId", [&scannerMutex](const httplib::Request& req, httplib::Response& res) {
+        auto itM = req.path_params.find("model");
+        auto itP = req.path_params.find("profileId");
+        const std::string model = (itM != req.path_params.end()) ? itM->second : "";
+        const std::string profileId = (itP != req.path_params.end()) ? itP->second : "";
+        if (!isValidScannerModel(model) || !isValidProfileId(profileId)) {
+            res.status = 400;
+            res.set_content(R"({"error":"invalid model or profile id"})", "application/json");
+            return;
+        }
+        size_t pos = req.body.find_first_not_of(" \t\r\n");
+        if (pos == std::string::npos || req.body[pos] != '{') {
+            res.status = 400;
+            res.set_content(R"({"error":"invalid profile payload"})", "application/json");
+            return;
+        }
+        std::lock_guard<std::mutex> lock(scannerMutex);
+        ensureScannerDirs(model);
+        if (!writeFileBytes(scannerModelDir(model) / "profiles" / (profileId + ".json"), req.body)) {
+            res.status = 500;
+            res.set_content(R"({"error":"write failed"})", "application/json");
+            return;
+        }
+        res.set_content("{\"ok\":true,\"id\":\"" + jsonEscape(profileId) + "\"}", "application/json");
+    });
+
+    server.Delete("/api/scanner/:model/profiles/:profileId", [&scannerMutex](const httplib::Request& req, httplib::Response& res) {
+        auto itM = req.path_params.find("model");
+        auto itP = req.path_params.find("profileId");
+        const std::string model = (itM != req.path_params.end()) ? itM->second : "";
+        const std::string profileId = (itP != req.path_params.end()) ? itP->second : "";
+        if (!isValidScannerModel(model) || !isValidProfileId(profileId)) {
+            res.status = 400;
+            res.set_content(R"({"error":"invalid model or profile id"})", "application/json");
+            return;
+        }
+        std::lock_guard<std::mutex> lock(scannerMutex);
+        std::error_code ec;
+        fs::remove(scannerModelDir(model) / "profiles" / (profileId + ".json"), ec);
+        std::string curActive = readActiveProfileId(model);
+        if (curActive.empty()) {
+            std::string rawAct;
+            if (readFileBytes(scannerModelDir(model) / "profiles" / "_active.json", rawAct)) {
+                writeActiveProfileId(model, "");
+            }
+        }
+        std::string out = "{\"ok\":true,\"activeProfileId\":";
+        out += curActive.empty() ? "null" : ("\"" + jsonEscape(curActive) + "\"");
+        out += "}";
+        res.set_content(out, "application/json");
+    });
+
+    server.Put("/api/scanner/:model/active-profile", [&scannerMutex](const httplib::Request& req, httplib::Response& res) {
+        auto it = req.path_params.find("model");
+        const std::string model = (it != req.path_params.end()) ? it->second : "";
+        if (!isValidScannerModel(model)) {
+            res.status = 400;
+            res.set_content(R"({"error":"invalid model"})", "application/json");
+            return;
+        }
+        std::string activeId;
+        std::string rawVal;
+        bool isStr = false;
+        bool hasKey = jsonGetValueRaw(req.body, "activeProfileId", rawVal, isStr);
+        if (hasKey && rawVal != "null") {
+            if (!isStr || !jsonGetString(req.body, "activeProfileId", activeId)) {
+                res.status = 400;
+                res.set_content(R"({"error":"invalid activeProfileId"})", "application/json");
+                return;
+            }
+        }
+        std::lock_guard<std::mutex> lock(scannerMutex);
+        if (!activeId.empty()) {
+            if (!isValidProfileId(activeId)) {
+                res.status = 400;
+                res.set_content(R"({"error":"invalid profile id"})", "application/json");
+                return;
+            }
+            std::error_code ec;
+            if (!fs::is_regular_file(scannerModelDir(model) / "profiles" / (activeId + ".json"), ec)) {
+                res.status = 404;
+                res.set_content(R"({"error":"profile not found"})", "application/json");
+                return;
+            }
+        }
+        ensureScannerDirs(model);
+        if (!writeActiveProfileId(model, activeId)) {
+            res.status = 500;
+            res.set_content(R"({"error":"write failed"})", "application/json");
+            return;
+        }
+        std::string out = "{\"ok\":true,\"activeProfileId\":";
+        out += activeId.empty() ? "null" : ("\"" + jsonEscape(activeId) + "\"");
+        out += "}";
+        res.set_content(out, "application/json");
     });
 
     server.Get("/api/scanner/:model/dataset", [&scannerMutex](const httplib::Request& req, httplib::Response& res) {

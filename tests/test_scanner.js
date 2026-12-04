@@ -2614,6 +2614,213 @@ function testSplitHandShearAndDimmedPeer(ctx) {
 
         console.log('  [PASS] Rapid 2-cards-in-2s Hole+Player anti-duplicate verified (covered Card #1 lock, no pair steal, FIFO Hole dedup, 1->3 far shift)');
     }
+
+    // 23. Hole Fragmented Bottom-Right Rank + Foreshortened Suit Pip + Progressive In-Hole Refinement + Dealer Mid-Slide Anti-Duplicate
+    {
+        // 23a. Fragmented bottom-right 5♣ (middle stroke faded by video compression) + wide foreshortened ♣ pip (aspect ~1.85) + dealer finger over top-left
+        const hw = 96, hh = 96;
+        const buf5C = createRgba(hw, hh, [76, 66, 58]);
+        const cx = 24, cy = 22, cw = 48, ch = 54;
+        fillRect(buf5C, hw, hh, cx, cy, cw, ch, [236, 235, 233]);
+        const blk = [28, 30, 34];
+        // Dealer rosy finger covering top-left corner
+        fillRect(buf5C, hw, hh, cx + 2, 0, 18, cy + 17, [206, 145, 142]);
+        fillRect(buf5C, hw, hh, cx + 4, cy + 15, 15, 6, [214, 160, 158]);
+        // Perspective-foreshortened wide ♣ pip (width ~14, height ~8 -> aspect ~1.75 > 1.65!)
+        const drawWideClub = (ox, oy, invert) => {
+            const tmpS = 18;
+            const tmp = createRgba(tmpS, tmpS, [0, 0, 0]);
+            stampSuitPip(tmp, tmpS, tmpS, 9, 9, 6.2, 'C', [255, 255, 255]);
+            for (let y = 0; y < 9; y++) {
+                for (let x = 0; x < 16; x++) {
+                    const sx = Math.min(tmpS - 1, Math.floor((x / 16) * tmpS));
+                    const sy = Math.min(tmpS - 1, Math.floor(((invert ? (8 - y) : y) / 9) * tmpS));
+                    if (tmp[(sy * tmpS + sx) * 4] > 128) {
+                        fillRect(buf5C, hw, hh, ox + x, oy + y, 1, 1, blk);
+                    }
+                }
+            }
+        };
+        drawWideClub(cx + cw - 19, cy + 6, false);
+        drawWideClub(cx + 4, cy + ch - 14, true);
+        // Bottom-right 180°-rotated '5', with thin middle horizontal bar washed out to light grey (splitting '5' into 2 ink blobs!)
+        const bmp5 = GLYPH_5X7['5'];
+        const bx = cx + cw - 14, by = cy + ch - 18;
+        for (let r = 0; r < bmp5.length; r++) {
+            for (let c = 0; c < bmp5[0].length; c++) {
+                if (bmp5[bmp5.length - 1 - r][bmp5[0].length - 1 - c] === '1') {
+                    // Break row 3 (middle horizontal bar) into faint compression grey [194,194,194] (> binBlkCut=192, <= inkLumCutoff=196) so bin[p] splits the '5'!
+                    const col = (r === 3) ? [194, 194, 194] : blk;
+                    fillRect(buf5C, hw, hh, bx + c * 2, by + r * 2, 2, 2, col);
+                }
+            }
+        }
+        const cfgHoleFix = M.mergeConfig('infinite', {
+            tracker: { holeConfirmFrames: 2, holeSettleMs: 55, holeEmptyClearMs: 180, holeEmitDelayMs: 900, minBoxConf: 0.50, rankConfMin: 0.55, suitConfMin: 0.60 }
+        });
+        const det5C = M.detectInfiniteHoleZone(buf5C, hw, hh, hydratedInf, cfgHoleFix, {});
+        assert(det5C && det5C.card, 'Fragmented finger-occluded 5♣ in Hole must detect cleanly');
+        assert.strictEqual(det5C.card.feats.rankInverted, true, 'Fragmented 5♣ must extract bottom-right inverted rank');
+        assert(det5C.card.feats.rankBox.w >= 0.16 && det5C.card.feats.rankBox.h >= 0.22,
+            `Fragmented 5♣ must merge both halves into full rankBox, got ${JSON.stringify(det5C.card.feats.rankBox)}`);
+        assert(det5C.card.feats.suitBox, 'Perspective-foreshortened wide ♣ pip (aspect ~1.75) must be located');
+        assert.strictEqual(`${det5C.card.rank}${det5C.card.suit}`, '5C',
+            `Fragmented 5♣ with wide ♣ pip must classify as exact 5C, got ${det5C.card.rank}${det5C.card.suit}`);
+
+        // 23b. Progressive in-Hole refinement + rawSuitGuess voting (no 'B'/'R' vote poisoning!):
+        //      Entry frames 1-2 show finger-occluded K♣ -> locks fast -> frames 3-5 finger lifts & card settles crisp ->
+        //      pendingHoleEmits upgrades in-place and emits exact ['KC'] (0 dup, exact 4-suit!)
+        const trkRef = M.createInfiniteSlotTracker(() => cfgHoleFix, () => hydratedInf);
+        const emptyH = createRgba(hw, hh, [76, 66, 58]);
+        const makeHoleKC = (withFinger) => {
+            const b = createRgba(hw, hh, [76, 66, 58]);
+            fillRect(b, hw, hh, cx, cy, cw, ch, [238, 238, 238]);
+            if (!withFinger) stampRank(b, hw, hh, cx + 4, cy + 4, 'K', 2, blk);
+            stampSuitPip(b, hw, hh, cx + cw - 11, cy + 11, 5.8, 'C', blk);
+            // Inverted bottom-right K + bottom-left ♣
+            const bmpK = GLYPH_5X7['K'];
+            for (let r = 0; r < bmpK.length; r++) {
+                for (let c = 0; c < bmpK[0].length; c++) {
+                    if (bmpK[bmpK.length - 1 - r][bmpK[0].length - 1 - c] === '1') {
+                        fillRect(b, hw, hh, cx + cw - 14 + c * 2, cy + ch - 18 + r * 2, 2, 2, blk);
+                    }
+                }
+            }
+            if (withFinger) {
+                fillRect(b, hw, hh, cx + 2, 0, 18, cy + 18, [206, 145, 142]);
+                // Slightly blur bottom-right K on entry frames so settled frames are sharper
+                fillRect(b, hw, hh, cx + cw - 10, cy + ch - 12, 2, 2, [195, 195, 195]);
+            }
+            return b;
+        };
+        const hKCEntry = makeHoleKC(true);
+        const hKCCrisp = makeHoleKC(false);
+        let tRef = 1000;
+        const refEmits = [];
+        const tickRef = (buf, dt) => {
+            tRef += dt;
+            const e = trkRef.stepHole(buf, hw, hh, tRef, {});
+            if (e.length) refEmits.push(...e.map(c => `${c.rank}${c.suit}`));
+        };
+        tickRef(emptyH, 30);
+        tickRef(hKCEntry, 30);
+        tickRef(hKCEntry, 30);
+        tickRef(hKCEntry, 30); // locks fast (~60ms)
+        tickRef(hKCCrisp, 30); // finger lifts -> progressive in-Hole refinement upgrades pending card!
+        tickRef(hKCCrisp, 30);
+        tickRef(hKCCrisp, 30);
+        for (let i = 0; i < 40; i++) tickRef(emptyH, 30);
+        assert.deepStrictEqual(refEmits, ['KC'], `Progressive in-Hole refinement must emit exact ['KC'] once, got ${JSON.stringify(refEmits)}`);
+
+        // 23c. Dealer half-animated mid-slide card (Q♣ sliding in with changing x & distorted mid-slide rank) ->
+        //      MUST NOT emit false positive mid-slide (e.g. 5♠) or duplicate when Q♣ settles!
+        const cfgDealSlide = M.mergeConfig('infinite', {
+            tracker: { dealerConfirmFrames: 2, motionMeanMax: 2.5, minBoxConf: 0.72, rankConfMin: 0.72, suitConfMin: 0.74 }
+        });
+        const trkD = M.createInfiniteSlotTracker(() => cfgDealSlide, () => hydratedInf);
+        const dw = 200, dh = 120;
+        const emptyD = createRgba(dw, dh, [24, 28, 34]);
+        const slideFrames = [
+            // Sliding/growing mid-animation frames that briefly look like a distorted 5♠ shifting right
+            (() => { const b = createRgba(dw, dh, [24, 28, 34]); drawInfiniteCard(b, dw, dh, 20, 28, 32, 62, '5', 'S', 236); return b; })(),
+            (() => { const b = createRgba(dw, dh, [24, 28, 34]); drawInfiniteCard(b, dw, dh, 28, 28, 38, 62, '5', 'S', 238); return b; })(),
+            (() => { const b = createRgba(dw, dh, [24, 28, 34]); drawInfiniteCard(b, dw, dh, 36, 28, 44, 62, 'Q', 'C', 242); return b; })()
+        ];
+        const settledQC = createRgba(dw, dh, [24, 28, 34]);
+        drawInfiniteCard(settledQC, dw, dh, 36, 28, 44, 62, 'Q', 'C', 242);
+        let tD = 1000;
+        const dEmits = [];
+        const tickD = (buf, dt) => {
+            tD += dt;
+            const r = trkD.stepOverlayZone('dealer', buf, dw, dh, 960, 720, tD, {});
+            if (r.emitted.length) dEmits.push(...r.emitted.map(c => `${c.rank}${c.suit}`));
+        };
+        tickD(emptyD, 33);
+        for (const sf of slideFrames) tickD(sf, 33);
+        // Settles still for 3 ticks (~99ms) -> locks cleanly in 2 settled frames!
+        for (let i = 0; i < 4; i++) tickD(settledQC, 33);
+        assert.deepStrictEqual(
+            dEmits,
+            ['QC'],
+            `Sliding Dealer card Q♣ must emit ONLY ['QC'] (no mid-slide 5♠ false positive or duplicate!), got ${JSON.stringify(dEmits)}`
+        );
+        console.log('  [PASS] Hole fragmented rank + wide pip + progressive refinement & Dealer mid-slide anti-duplicate verified');
+    }
+
+    // 24. Physical Dealer Card Intrusion Immunity Inside Virtual Dealer Recognition Zone
+    {
+        const dw = 220, dh = 120;
+        const emptyD = createRgba(dw, dh, [24, 28, 34]);
+        const drawPhysicalCardWithBarcode = (buf, x0, y0, cw, ch, rank, suit) => {
+            drawInfiniteCard(buf, dw, dh, x0, y0, cw, ch, rank, suit, 232);
+            // Evolution neutral-grey optical scanner barcode in the card's exact center band (y 42%..58%)
+            fillRect(buf, dw, dh, x0 + Math.round(cw * 0.32), y0 + Math.round(ch * 0.42),
+                Math.round(cw * 0.38), Math.round(ch * 0.16), [176, 174, 172]);
+        };
+
+        // 24a. Barcode predicate separation: clean virtual card (+ gold coin) = false; physical card w/ barcode = true
+        const virtBuf = createRgba(dw, dh, [24, 28, 34]);
+        drawInfiniteCard(virtBuf, dw, dh, 24, 28, 44, 62, 'Q', 'C', 242);
+        fillRect(virtBuf, dw, dh, 40, 52, 12, 12, [242, 200, 62]); // bright gold coin over center -> still NOT a barcode!
+        assert.strictEqual(M.hasPhysicalCardBarcode(virtBuf, dw, dh, { x: 24, y: 28, w: 44, h: 62 }), false, 'Virtual 2D Dealer card (+ gold coin) must NOT trigger physical barcode guard');
+
+        const physOnly = createRgba(dw, dh, [24, 28, 34]);
+        drawPhysicalCardWithBarcode(physOnly, 126, 30, 44, 58, 'Q', 'C');
+        assert.strictEqual(M.hasPhysicalCardBarcode(physOnly, dw, dh, { x: 126, y: 30, w: 44, h: 58 }), true, 'Physical Dealer card with center grey barcode MUST be detected');
+
+        const cfgPhys = M.mergeConfig('infinite', {
+            tracker: { dealerConfirmFrames: 2, emptyClearMs: 320, motionMeanMax: 2.5, minBoxConf: 0.72, rankConfMin: 0.72, suitConfMin: 0.74 }
+        });
+
+        // 24b. Exact user scenario: Dealer moves physical Q♣ (with barcode) into the DEALER zone & pauses briefly
+        //      BEFORE the virtual 2D Q♣ appears on the left -> MUST emit ONLY virtual ['QC'] (0 physical duplicate!)
+        const detPhysOnly = M.detectInfiniteDealerZone(physOnly, dw, dh, 960, 720, hydratedInf, cfgPhys, {});
+        assert.strictEqual(detPhysOnly.length, 0, `Physical card w/ barcode inside DEALER zone must be rejected (0 dets), got ${detPhysOnly.length}`);
+
+        const trkP = M.createInfiniteSlotTracker(() => cfgPhys, () => hydratedInf);
+        const emitsP = [];
+        let tP = 1000;
+        const tickP = (buf, dt) => {
+            tP += dt;
+            const r = trkP.stepOverlayZone('dealer', buf, dw, dh, 960, 720, tP, {});
+            if (r.emitted.length) emitsP.push(...r.emitted.map(c => `${c.rank}${c.suit}`));
+        };
+        const virtQC = createRgba(dw, dh, [24, 28, 34]);
+        drawInfiniteCard(virtQC, dw, dh, 24, 28, 44, 62, 'Q', 'C', 242);
+
+        tickP(emptyD, 33);
+        // Physical Q♣ pauses motionless for 5 ticks inside DEALER box BEFORE virtual Q♣ arrives
+        for (let i = 0; i < 5; i++) tickP(physOnly, 33);
+        // Virtual Q♣ appears on left while physical Q♣ is still visible on right
+        const bothPhysAndVirt = new Uint8ClampedArray(virtQC);
+        drawPhysicalCardWithBarcode(bothPhysAndVirt, 126, 30, 44, 58, 'Q', 'C');
+        for (let i = 0; i < 5; i++) tickP(bothPhysAndVirt, 33);
+        assert.deepStrictEqual(emitsP, ['QC'], `Physical Q♣ entering DEALER box before/during virtual Q♣ must emit ONLY ['QC'], got ${JSON.stringify(emitsP)}`);
+
+        // 24c. Even a glare-washed physical card WITHOUT a visible barcode entering the right side of the DEALER box
+        //      (both while virtual Q♣ is active AND on the next round before virtual Card #1 arrives!) MUST be ignored!
+        const virtPlusGlaredPhys = new Uint8ClampedArray(virtQC);
+        drawInfiniteCard(virtPlusGlaredPhys, dw, dh, 134, 30, 44, 58, '5', 'S', 236); // disconnected far-right intruder, no barcode!
+        for (let i = 0; i < 6; i++) tickP(virtPlusGlaredPhys, 33);
+        assert.deepStrictEqual(emitsP, ['QC'], `Disconnected far-right physical card while virtual Q♣ is active must be ignored, got ${JSON.stringify(emitsP)}`);
+
+        // Round ends -> clears slots (keeping learned virtualRow at leftX=24, y=28, h=62!)
+        for (let i = 0; i < 14; i++) tickP(emptyD, 35);
+        // Next round: a glare-washed physical card (no barcode!) briefly rests for 4 frames (~132ms) on right side (x=134)
+        // before virtual 7♥ appears at leftX=24 -> off-row/far-right guard blocks it and emits ONLY ['QC', '7H']!
+        const rightOnlyNoBarcode = createRgba(dw, dh, [24, 28, 34]);
+        drawInfiniteCard(rightOnlyNoBarcode, dw, dh, 134, 30, 44, 58, '5', 'S', 236);
+        for (let i = 0; i < 4; i++) tickP(rightOnlyNoBarcode, 33);
+        const virt7H = createRgba(dw, dh, [24, 28, 34]);
+        drawInfiniteCard(virt7H, dw, dh, 24, 28, 44, 62, '7', 'H', 242);
+        for (let i = 0; i < 5; i++) tickP(virt7H, 33);
+        assert.deepStrictEqual(
+            emitsP,
+            ['QC', '7H'],
+            `Brief far-right glare-washed physical card before Round 2 virtual 7♥ must be ignored, got ${JSON.stringify(emitsP)}`
+        );
+        console.log('  [PASS] Physical Dealer card intrusion immunity inside virtual Dealer zone verified (barcode filter, contiguous cluster & learned virtualRow guard)');
+    }
 }
 
 async function testBackgroundLiveFrameBridge() {

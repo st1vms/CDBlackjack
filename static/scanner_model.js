@@ -391,6 +391,66 @@
         return true;
     }
 
+    // Detects Evolution's neutral-grey rectangular optical-scanner barcode printed in the exact
+    // center of physical playing cards (y in 42%..58%, x in 34%..72%). Virtual 2D Dealer overlay
+    // cards NEVER have this center barcode (100% solid white center, skipping golden win coins),
+    // so this cleanly rejects physical Dealer cards moved across the virtual Dealer zone!
+    function hasPhysicalCardBarcode(rgba, w, h, box, minFracOverride) {
+        if (!rgba || !box || box.w < 12 || box.h < 16) return false;
+        if (box.w / Math.max(1, box.h) < 0.52) return false;
+        const bx0 = Math.max(0, Math.floor(box.x));
+        const by0 = Math.max(0, Math.floor(box.y));
+        const bx1 = Math.min(w - 1, Math.ceil(box.x + box.w) - 1);
+        const by1 = Math.min(h - 1, Math.ceil(box.y + box.h) - 1);
+        const bw = bx1 - bx0 + 1, bh = by1 - by0 + 1;
+        if (bw < 12 || bh < 16) return false;
+
+        const wLums = [];
+        const wy0 = by0 + Math.floor(bh * 0.10), wy1 = by0 + Math.floor(bh * 0.90);
+        const wx0 = bx0 + Math.floor(bw * 0.10), wx1 = bx0 + Math.floor(bw * 0.90);
+        for (let y = wy0; y < wy1; y++) {
+            const ro = y * w;
+            for (let x = wx0; x < wx1; x++) {
+                const i = (ro + x) * 4;
+                const r = rgba[i], g = rgba[i + 1], b = rgba[i + 2];
+                const mx = r > g ? (r > b ? r : b) : (g > b ? g : b);
+                const mn = r < g ? (r < b ? r : b) : (g < b ? g : b);
+                if ((mx - mn) <= 24) {
+                    const lum = pixelLum(r, g, b);
+                    if (lum >= 145) wLums.push(lum);
+                }
+            }
+        }
+        if (wLums.length < 16) return false;
+        wLums.sort((a, b) => a - b);
+        const paperLum = wLums[Math.min(wLums.length - 1, Math.floor(wLums.length * 0.85))];
+
+        const cy0 = by0 + Math.floor(bh * 0.42), cy1 = by0 + Math.floor(bh * 0.58);
+        const cx0 = bx0 + Math.floor(bw * 0.34), cx1 = bx0 + Math.floor(bw * 0.72);
+        let greyPx = 0, tot = 0, sumDrop = 0;
+        for (let y = cy0; y <= cy1; y++) {
+            const ro = y * w;
+            for (let x = cx0; x <= cx1; x++) {
+                const i = (ro + x) * 4;
+                const r = rgba[i], g = rgba[i + 1], b = rgba[i + 2];
+                tot++;
+                if (isGoldCoinOrSparkle(r, g, b)) continue;
+                const mx = r > g ? (r > b ? r : b) : (g > b ? g : b);
+                const mn = r < g ? (r < b ? r : b) : (g < b ? g : b);
+                if ((mx - mn) > 22) continue;
+                const lum = pixelLum(r, g, b);
+                const drop = paperLum - lum;
+                if (drop >= 24 && drop <= 125 && lum >= 85) {
+                    greyPx++;
+                    sumDrop += drop;
+                }
+            }
+        }
+        if (tot < 8) return false;
+        const minFrac = typeof minFracOverride === 'number' ? minFracOverride : 0.16;
+        return (greyPx / tot) >= minFrac && (greyPx > 0 ? (sumDrop / greyPx) : 0) >= 28;
+    }
+
     function isWhitePaper(r, g, b, lumMin, satMax) {
         const lum = 0.299 * r + 0.587 * g + 0.114 * b;
         if (lum < lumMin) return false;
@@ -1380,14 +1440,23 @@
         }
 
         if (!rankBox && blobs.length > 0) {
-            // Check whether a clean unobstructed bottom-right 180°-rotated rank exists so a
-            // finger-occluded top-left corner automatically falls back to the clean bottom-right corner!
-            const hasCleanBottomRight = isPhysicalZone && !isNarrowStrip && skinCount > 0 && blobs.some(b => {
+            // Check whether a clean unobstructed bottom-right 180°-rotated rank exists (including
+            // compressed physical Hole digits like 5, 8, 9, K, J split into 2-3 nearby ink fragments!)
+            // so a finger-occluded top-left corner automatically falls back to the clean bottom-right corner!
+            let brUnionY0 = rh, brUnionY1 = -1, brUnionX0 = rw, brUnionX1 = -1;
+            const brMinBh = (isPhysicalZone && skinCount > 0) ? Math.max(4, Math.round(rh * 0.10)) : Math.max(5, Math.round(rh * 0.12));
+            for (const b of blobs) {
                 const cx = 0.5 * (b.bx0 + b.bx1), cy = 0.5 * (b.by0 + b.by1);
-                return cx >= rw * 0.45 && cy >= rh * 0.48 &&
-                    b.bh >= Math.max(5, rh * 0.12) && b.bh <= rh * 0.68 &&
-                    !blobTouchesSkin(b);
-            });
+                if (cx >= rw * 0.45 && cy >= rh * 0.48 && b.bh <= rh * 0.68 && !blobTouchesSkin(b)) {
+                    if (b.bx0 < brUnionX0) brUnionX0 = b.bx0;
+                    if (b.bx1 > brUnionX1) brUnionX1 = b.bx1;
+                    if (b.by0 < brUnionY0) brUnionY0 = b.by0;
+                    if (b.by1 > brUnionY1) brUnionY1 = b.by1;
+                }
+            }
+            const brUnionH = brUnionY1 >= brUnionY0 ? (brUnionY1 - brUnionY0 + 1) : 0;
+            const hasCleanBottomRight = isPhysicalZone && !isNarrowStrip && skinCount > 0 &&
+                brUnionH >= Math.max(5, Math.round(rh * 0.12)) && brUnionH <= rh * 0.68;
 
             // Find primary top-left rank glyph blob (allowing narrow '1' of '10' with bw >= 2!)
             let primary = null;
@@ -1412,7 +1481,7 @@
                 for (const b of blobs) {
                     const cx = 0.5 * (b.bx0 + b.bx1), cy = 0.5 * (b.by0 + b.by1);
                     if (cx < rw * 0.45 || cy < rh * 0.48) continue;
-                    if (b.bh < Math.max(5, rh * 0.12) || b.bh > rh * 0.68) continue;
+                    if (b.bh < brMinBh || b.bh > rh * 0.68) continue;
                     const skinPen = blobTouchesSkin(b) ? -20 : 0;
                     const sc = b.by1 * 1.5 + b.bx1 * 1.2 + Math.min(18, b.bh) * 0.9 + skinPen;
                     if (sc > brScore) {
@@ -1431,41 +1500,83 @@
             rankBlobCount = 1;
             rankHoleCount = primary.holes;
 
-            // Group adjacent second digit for '10' (either immediately right for upright '10',
-            // or left if primary landed on '0' or bottom-right inverted '10'), while refusing
-            // to merge with the top-right / bottom-left suit pip!
             const primaryInTopHalf = (0.5 * (primary.by0 + primary.by1)) < rh * 0.50;
-            for (const nb of blobs) {
-                if (nb === primary) continue;
-                const topAlign = Math.abs(nb.by0 - primary.by0) <= Math.max(4, primary.bh * 0.32);
-                const botAlign = Math.abs(nb.by1 - primary.by1) <= Math.max(4, primary.bh * 0.32);
-                const hMatch = Math.abs(nb.bh - primary.bh) <= Math.max(5, primary.bh * 0.40);
-                if (!(topAlign || botAlign) || !hMatch) continue;
-
-                const gapRight = nb.bx0 - rx1;
-                const gapLeft = rx0 - nb.bx1;
-                const maxGap = Math.max(5, Math.round(primary.bh * 0.40));
-                const isRight = (gapRight >= -1 && gapRight <= maxGap);
-                const isLeft = (gapLeft >= -1 && gapLeft <= maxGap);
-                if (!isRight && !isLeft) continue;
-
-                // Never merge a top-left rank with the top-right suit pip (which sits past 68% width)
-                // or a bottom-right inverted rank with the bottom-left suit pip (before 32% width)
-                if (!isNarrowStrip) {
-                    if (primaryInTopHalf && isRight && nb.bx1 > rw * 0.68) continue;
-                    if (!primaryInTopHalf && isLeft && nb.bx0 < rw * 0.32) continue;
+            if (!primaryInTopHalf && isPhysicalZone && !isNarrowStrip) {
+                // Physical Hole/Classic bottom-right inverted rank corner:
+                // Reconstruct digits split into 2-3 nearby ink fragments by 4:2:0 video compression
+                // (e.g. '5', '8', '9', 'K', 'J') as well as inverted '10', while strictly excluding
+                // the bottom-left suit pip (< 42% width) and top-right suit pip (< 46% height)!
+                const merged = new Set([primary]);
+                const maxFragGapX = Math.max(3, Math.round(rw * 0.13));
+                const maxFragGapY = Math.max(3, Math.round(rh * 0.16));
+                let changed = true;
+                while (changed) {
+                    changed = false;
+                    for (const nb of blobs) {
+                        if (merged.has(nb) || blobTouchesSkin(nb)) continue;
+                        if (nb.bx0 < rw * 0.42 || nb.by0 < rh * 0.46) continue;
+                        // Skip faint center barcode blobs sitting in the middle of physical Hole cards
+                        if (nb.bx1 < rw * 0.58 && nb.by1 < rh * 0.62) continue;
+                        const gapX = Math.max(0, Math.max(nb.bx0 - rx1, rx0 - nb.bx1));
+                        const gapY = Math.max(0, Math.max(nb.by0 - ry1, ry0 - nb.by1));
+                        if (gapX > maxFragGapX || gapY > maxFragGapY) continue;
+                        const nx0 = Math.min(rx0, nb.bx0);
+                        const ny0 = Math.min(ry0, nb.by0);
+                        const nx1 = Math.max(rx1, nb.bx1);
+                        const ny1 = Math.max(ry1, nb.by1);
+                        const nW = nx1 - nx0 + 1;
+                        const nH = ny1 - ny0 + 1;
+                        if (nW <= Math.max(rw * 0.46, nH * 2.15) && nH <= rh * 0.46) {
+                            rx0 = nx0; ry0 = ny0; rx1 = nx1; ry1 = ny1;
+                            merged.add(nb);
+                            rankHoleCount += nb.holes;
+                            changed = true;
+                        }
+                    }
                 }
+                // Count distinct side-by-side full-height digits (so a broken single '5' keeps rankBlobCount=1 while '10' gets 2!)
+                let tallSiblings = 0;
+                const boxH = Math.max(1, ry1 - ry0 + 1);
+                for (const mb of merged) {
+                    if (mb.bh >= boxH * 0.68) tallSiblings++;
+                }
+                rankBlobCount = Math.max(1, Math.min(2, tallSiblings));
+            } else {
+                // Group adjacent second digit for '10' (either immediately right for upright '10',
+                // or left if primary landed on '0' or bottom-right inverted '10'), while refusing
+                // to merge with the top-right / bottom-left suit pip!
+                for (const nb of blobs) {
+                    if (nb === primary) continue;
+                    const topAlign = Math.abs(nb.by0 - primary.by0) <= Math.max(4, primary.bh * 0.32);
+                    const botAlign = Math.abs(nb.by1 - primary.by1) <= Math.max(4, primary.bh * 0.32);
+                    const hMatch = Math.abs(nb.bh - primary.bh) <= Math.max(5, primary.bh * 0.40);
+                    if (!(topAlign || botAlign) || !hMatch) continue;
 
-                const totalW = Math.max(rx1, nb.bx1) - Math.min(rx0, nb.bx0) + 1;
-                const refH = Math.max(primary.bh, nb.bh);
-                if (totalW <= refH * 2.15) {
-                    rx0 = Math.min(rx0, nb.bx0);
-                    ry0 = Math.min(ry0, nb.by0);
-                    rx1 = Math.max(rx1, nb.bx1);
-                    ry1 = Math.max(ry1, nb.by1);
-                    rankBlobCount++;
-                    rankHoleCount += nb.holes;
-                    break;
+                    const gapRight = nb.bx0 - rx1;
+                    const gapLeft = rx0 - nb.bx1;
+                    const maxGap = Math.max(5, Math.round(primary.bh * 0.40));
+                    const isRight = (gapRight >= -1 && gapRight <= maxGap);
+                    const isLeft = (gapLeft >= -1 && gapLeft <= maxGap);
+                    if (!isRight && !isLeft) continue;
+
+                    // Never merge a top-left rank with the top-right suit pip (which sits past 68% width)
+                    // or a bottom-right inverted rank with the bottom-left suit pip (before 32% width)
+                    if (!isNarrowStrip) {
+                        if (primaryInTopHalf && isRight && nb.bx1 > rw * 0.68) continue;
+                        if (!primaryInTopHalf && isLeft && nb.bx0 < rw * 0.32) continue;
+                    }
+
+                    const totalW = Math.max(rx1, nb.bx1) - Math.min(rx0, nb.bx0) + 1;
+                    const refH = Math.max(primary.bh, nb.bh);
+                    if (totalW <= refH * 2.15) {
+                        rx0 = Math.min(rx0, nb.bx0);
+                        ry0 = Math.min(ry0, nb.by0);
+                        rx1 = Math.max(rx1, nb.bx1);
+                        ry1 = Math.max(ry1, nb.by1);
+                        rankBlobCount++;
+                        rankHoleCount += nb.holes;
+                        break;
+                    }
                 }
             }
             rankBox = { x0: rx0, y0: ry0, x1: rx1, y1: ry1 };
@@ -1494,9 +1605,10 @@
                 for (let xx = 0; xx < gw; xx++) {
                     const lx = sx0 + xx, ly = sy0 + yy;
                     const p = ly * rw + lx;
+                    const softScale = isPhysicalZone ? 0.68 : 0.40;
                     const val = usedExplicitRankAnchor
                         ? sampleExplicitPixel(lx, ly, false).ink
-                        : (bin[p] ? Math.max(0.70, inkMap[p]) : (inkMap[p] * 0.40));
+                        : (bin[p] ? Math.max(0.72, inkMap[p]) : Math.min(0.82, inkMap[p] * softScale));
                     sub[yy * gw + xx] = val;
                     subMass += val;
                 }
@@ -1578,8 +1690,15 @@
         if (!suitBox && blobs.length > 0) {
             let bestPip = null;
             let bestPipScore = -1e9;
+            // Scale minimum pip size with patch resolution so tiny 5% border specks on 96x85/90x120
+            // crops never outscore real 20% suit pips, and allow wider aspect on perspective-foreshortened
+            // overhead physical Hole cards (where ♣/♥/♦ pips reach aspect ~1.7-2.0)!
+            const effMinPip = Math.max(minPipPx, Math.round(Math.min(rw, rh) * 0.085));
+            const maxPipAspect = isPhysicalZone ? 2.15 : 1.65;
+            const idealPipAspect = isPhysicalZone ? 1.15 : 0.96;
+            const cardArea = Math.max(1, rw * rh);
             for (const b of blobs) {
-                if (b.bw < minPipPx || b.bh < minPipPx) continue;
+                if (b.bw < effMinPip || b.bh < effMinPip) continue;
                 // Skip blobs that belong to the extracted rankBox!
                 if (rankBox) {
                     const cx = 0.5 * (b.bx0 + b.bx1), cy = 0.5 * (b.by0 + b.by1);
@@ -1589,7 +1708,7 @@
                     }
                 }
                 const aspect = b.bw / b.bh;
-                if (aspect < 0.52 || aspect > 1.65) continue;
+                if (aspect < 0.52 || aspect > maxPipAspect) continue;
                 const fill = b.area / (b.bw * b.bh);
                 if (fill < 0.30 || fill > 0.94) continue;
                 if (b.holes >= 2) continue;
@@ -1602,7 +1721,7 @@
                     posScore = 2.6;
                 } else if (isNarrowStrip && b.by0 >= rh * 0.38) {
                     posScore = 2.4;
-                } else if (!isNarrowStrip && b.bx0 >= rw * 0.42 && b.by0 <= rh * 0.20 &&
+                } else if (!isNarrowStrip && b.bx0 >= rw * 0.42 && b.by0 <= rh * 0.24 &&
                            (!rankInTopHalf || Math.abs(b.by0 - rankBox.y0) <= Math.max(5, rh * 0.16))) {
                     // Case 2a: True top-right upright corner pip (aligned with top-left rank)
                     posScore = 2.4;
@@ -1617,8 +1736,10 @@
 
                 const holePen = b.holes === 1 ? -0.6 : 0;
                 const skinPipPen = blobTouchesSkin(b) ? -5.0 : 0;
-                const sqScore = 1.0 - Math.abs(aspect - 0.96);
-                const sc = posScore + sqScore + Math.min(0.6, b.area / 110) + holePen + skinPipPen;
+                const edgeSpeckPen = (!isNarrowStrip && (b.by0 <= 1 || b.bx0 <= 1 || b.bx1 >= rw - 2 || b.by1 >= rh - 2) && (b.area / cardArea) < 0.025) ? -1.8 : 0;
+                const sqScore = 1.0 - Math.abs(aspect - idealPipAspect) * (isPhysicalZone ? 0.65 : 1.0);
+                const relAreaScore = Math.min(1.2, (b.area / cardArea) * 24);
+                const sc = posScore + sqScore + relAreaScore + holePen + skinPipPen + edgeSpeckPen;
                 if (sc > bestPipScore) {
                     bestPipScore = sc;
                     bestPip = b;
@@ -2985,6 +3106,9 @@
                 const expStripW = ch * (geo.dealerStripAspect || 0.385);
 
                 const evalBox = (box) => {
+                    // Reject physical felt cards carrying Evolution's center optical barcode that
+                    // occasionally pass across the virtual 2D Dealer overlay recognition zone!
+                    if (hasPhysicalCardBarcode(rgba, w, h, box)) return;
                     const feats = extractCardFeatures(rgba, w, h, box, Object.assign({}, opts, {
                         config: cfg,
                         zoneKey: 'dealer',
@@ -2997,6 +3121,11 @@
 
                 if (cw <= expFullW * 1.28) {
                     evalBox({ x: rawComp.x0, y: rawComp.y0, w: cw, h: ch });
+                    continue;
+                }
+                // Reject a standalone landscape physical card (aspect ~0.92..1.40 with strong center barcode)
+                // before attempting multi-card vertical slicing!
+                if (cw <= ch * 1.40 && hasPhysicalCardBarcode(rgba, w, h, { x: rawComp.x0, y: rawComp.y0, w: cw, h: ch }, 0.24)) {
                     continue;
                 }
 
@@ -3049,9 +3178,52 @@
             // Reject tiny residual score ovals ONLY relative to actually validated cards (never relative to a tall white shirt!)
             if (passCards.length > 1) {
                 const maxValidH = passCards.reduce((m, c) => (c.box.h > m ? c.box.h : m), 0);
-                if (maxValidH >= 20) {
-                    return passCards.filter(c => c.box.h >= maxValidH * 0.65);
+                let filtered = (maxValidH >= 20)
+                    ? passCards.filter(c => c.box.h >= maxValidH * 0.65)
+                    : passCards.slice();
+                // Virtual 2D Dealer overlay cards ALWAYS form ONE contiguous horizontal row anchored on the
+                // left of the Dealer widget (overlapping/touching side-by-side). If a disconnected physical
+                // felt card also entered the right side or another vertical row of the DEALER box, keep only
+                // the single leftmost contiguous virtual cluster!
+                if (filtered.length > 1) {
+                    filtered.sort((a, b) => a.box.x - b.box.x);
+                    const clusters = [];
+                    for (const c of filtered) {
+                        let placed = false;
+                        for (const cl of clusters) {
+                            const gapX = c.box.x - cl.maxX;
+                            const sameY = Math.abs(c.box.y - cl.y) <= Math.max(10, cl.h * 0.22) &&
+                                Math.abs(c.box.h - cl.h) <= Math.max(10, cl.h * 0.24);
+                            if (sameY && gapX <= Math.max(16, cl.h * 0.42)) {
+                                cl.items.push(c);
+                                cl.maxX = Math.max(cl.maxX, c.box.x + c.box.w);
+                                placed = true;
+                                break;
+                            }
+                        }
+                        if (!placed) {
+                            clusters.push({
+                                minX: c.box.x,
+                                maxX: c.box.x + c.box.w,
+                                y: c.box.y,
+                                h: c.box.h,
+                                items: [c]
+                            });
+                        }
+                    }
+                    if (clusters.length > 1) {
+                        // Prefer the leftmost contiguous cluster (where virtual Dealer cards anchor & grow right);
+                        // break ties by more cards / larger height.
+                        clusters.sort((a, b) => {
+                            if (Math.abs(a.minX - b.minX) > Math.max(16, Math.max(a.h, b.h) * 0.45)) {
+                                return a.minX - b.minX;
+                            }
+                            return (b.items.length - a.items.length) || (b.h - a.h);
+                        });
+                        return clusters[0].items;
+                    }
                 }
+                return filtered;
             }
             return passCards;
         };
@@ -5554,7 +5726,7 @@
 
     function createInfiniteSlotTracker(getConfig, getModel) {
         const zoneState = {
-            dealer: { slots: [], prevSubLums: null, stableFrames: 0, emptySince: 0, recentCommitted: [] },
+            dealer: { slots: [], prevSubLums: null, stableFrames: 0, emptySince: 0, recentCommitted: [], virtualRow: null },
             player: { slots: [], prevSubLums: null, stableFrames: 0, emptySince: 0, recentCommitted: [] }
         };
         const holeState = {
@@ -5570,6 +5742,7 @@
             suitVotes: {},
             colorVotes: { R: 0, B: 0 },
             bestCard: null,
+            pendingRef: null,
             lastCommitMs: -1e9,
             lastCommitHash: null,
             lastCommitColor: null,
@@ -5596,11 +5769,12 @@
             holeState.suitVotes = {};
             holeState.colorVotes = { R: 0, B: 0 };
             holeState.bestCard = null;
+            holeState.pendingRef = null;
         }
 
         function reset() {
             for (const k of ['dealer', 'player']) {
-                zoneState[k] = { slots: [], prevSubLums: null, stableFrames: 0, emptySince: 0, recentCommitted: [] };
+                zoneState[k] = { slots: [], prevSubLums: null, stableFrames: 0, emptySince: 0, recentCommitted: [], virtualRow: null };
             }
             clearHoleState();
             holeState.prevSubLums = null;
@@ -5723,6 +5897,35 @@
             const holeMotionLockMax = Math.max(9.0, (tr.motionMeanMax || 3.5) * 2.5);
             const holeMotionVoteMax = Math.max(18.0, (tr.motionMeanMax || 3.5) * 4.5);
 
+            const buildHoleAggCard = () => {
+                if (!holeState.bestCard) return null;
+                const suitThresh = typeof tr.suitConfMin === 'number' ? tr.suitConfMin : 0.65;
+                const rankThresh = typeof tr.rankConfMin === 'number' ? tr.rankConfMin : 0.50;
+                const col = holeState.colorVotes.R >= holeState.colorVotes.B ? 'R' : 'B';
+                const fbSuit = SUITS.includes(holeState.bestCard.rawSuitGuess) ? holeState.bestCard.rawSuitGuess : holeState.bestCard.suit;
+                const fbRank = holeState.bestCard.rank || holeState.bestCard.rawRankGuess || '';
+                const sv = aggregateVoteDistribution(holeState.suitVotes, fbSuit, holeState.bestCard.pipConf || holeState.bestCard.suitConf);
+                const rv = aggregateVoteDistribution(holeState.rankVotes, fbRank, holeState.bestCard.rankConf);
+                let suit = sv.key || col;
+                if (col === 'R' && (suit === 'S' || suit === 'C' || suit === 'B')) suit = 'R';
+                if (col === 'B' && (suit === 'H' || suit === 'D' || suit === 'R')) suit = 'B';
+                const aggSuitConf = sv.conf || holeState.bestCard.pipConf || holeState.bestCard.suitConf || 0;
+                if (SUITS.includes(suit) && aggSuitConf < suitThresh) suit = col;
+                const aggRankConf = rv.conf || holeState.bestCard.rankConf || 0;
+                const finalRank = (rv.key && aggRankConf >= rankThresh) ? rv.key : '';
+                if (model && model.trained && !o.colorOnly && !finalRank) {
+                    return null;
+                }
+                return Object.assign({}, holeState.bestCard, {
+                    color: col,
+                    suit,
+                    suitConf: SUITS.includes(suit) ? aggSuitConf : (holeState.bestCard.colorConf || 0.95),
+                    pipConf: aggSuitConf,
+                    rank: finalRank,
+                    rankConf: aggRankConf
+                });
+            };
+
             const finalizeHole = (onExit) => {
                 if (!holeState.bestCard) return null;
                 const bestRC = holeState.bestCard.rankConf || 0;
@@ -5733,29 +5936,8 @@
                     : Math.max(1, Math.min(2, holeConfirmFrames));
                 const minFrames = onExit ? exitMinFrames : holeConfirmFrames;
                 if (holeState.validFrames < minFrames) return null;
-                const suitThresh = typeof tr.suitConfMin === 'number' ? tr.suitConfMin : 0.65;
-                const rankThresh = typeof tr.rankConfMin === 'number' ? tr.rankConfMin : 0.50;
-                const col = holeState.colorVotes.R >= holeState.colorVotes.B ? 'R' : 'B';
-                const sv = aggregateVoteDistribution(holeState.suitVotes, holeState.bestCard.suit, holeState.bestCard.suitConf);
-                const rv = aggregateVoteDistribution(holeState.rankVotes, holeState.bestCard.rank, holeState.bestCard.rankConf);
-                let suit = sv.key || col;
-                if (col === 'R' && (suit === 'S' || suit === 'C' || suit === 'B')) suit = 'R';
-                if (col === 'B' && (suit === 'H' || suit === 'D' || suit === 'R')) suit = 'B';
-                const aggSuitConf = sv.conf || holeState.bestCard.suitConf || 0;
-                if (SUITS.includes(suit) && aggSuitConf < suitThresh) suit = col;
-                const aggRankConf = rv.conf || holeState.bestCard.rankConf || 0;
-                const finalRank = (rv.key && aggRankConf >= rankThresh) ? rv.key : '';
-                // When a trained model is active (not colorOnly), drop blurry rankless Hole passes so they never pollute the queue
-                if (model && model.trained && !o.colorOnly && !finalRank) {
-                    return null;
-                }
-                const card = Object.assign({}, holeState.bestCard, {
-                    color: col,
-                    suit,
-                    suitConf: aggSuitConf,
-                    rank: finalRank,
-                    rankConf: aggRankConf
-                });
+                const card = buildHoleAggCard();
+                if (!card) return null;
                 const sinceLastCommit = nowMs - holeState.lastCommitMs;
                 // Hard physical gap: prevent sub-300ms double-triggers while allowing fast consecutive cards
                 if (sinceLastCommit < 300) {
@@ -5835,6 +6017,7 @@
                         holeState.suitVotes = {};
                         holeState.colorVotes = { R: 0, B: 0 };
                         holeState.bestCard = null;
+                        holeState.pendingRef = null;
                     }
                 } else if (holeState.committed && obs.card && holeState.lastCommitCard &&
                     (nowMs - holeState.lastCommitMs) >= 200 && (mot.meanDiff <= holeMotionVoteMax || isCrispObs)) {
@@ -5854,6 +6037,7 @@
                             holeState.suitVotes = {};
                             holeState.colorVotes = { R: 0, B: 0 };
                             holeState.bestCard = null;
+                            holeState.pendingRef = null;
                         }
                     } else {
                         holeState.diffStreak = 0;
@@ -5862,15 +6046,25 @@
                     holeState.diffStreak = 0;
                 }
 
+                // Helper to cast clean 4-suit/13-rank votes using rawSuitGuess/rawRankGuess so
+                // threshold-fallback 'R'/'B' tokens NEVER split voteShare and poison 4-suit confidence!
+                const castHoleVote = (cardObs, wgt) => {
+                    holeState.colorVotes[cardObs.color] = (holeState.colorVotes[cardObs.color] || 0) + wgt;
+                    const voteSuit = SUITS.includes(cardObs.rawSuitGuess) ? cardObs.rawSuitGuess : cardObs.suit;
+                    const voteSuitConf = cardObs.pipConf || cardObs.suitConf || 0.7;
+                    if (voteSuit) addVote(holeState.suitVotes, voteSuit, wgt, voteSuitConf);
+                    const voteRank = cardObs.rank || cardObs.rawRankGuess || '';
+                    if (voteRank) addVote(holeState.rankVotes, voteRank, wgt, cardObs.rankConf || 0.6);
+                    const obsScore = wgt * (0.5 + (cardObs.rankConf || 0) + voteSuitConf);
+                    if (!holeState.bestCard || obsScore > (holeState.bestCard._qScore || 0)) {
+                        holeState.bestCard = Object.assign({ _wgt: wgt, _qScore: obsScore }, cardObs);
+                    }
+                };
+
                 if (obs.card && !holeState.committed && (mot.meanDiff <= holeMotionVoteMax || isCrispObs)) {
                     holeState.validFrames++;
                     const wgt = (obs.card.clarity || 100) / (1.0 + Math.min(mot.meanDiff, 24) * 0.25);
-                    holeState.colorVotes[obs.card.color] = (holeState.colorVotes[obs.card.color] || 0) + wgt;
-                    if (obs.card.suit) addVote(holeState.suitVotes, obs.card.suit, wgt, obs.card.pipConf || obs.card.suitConf || 0.7);
-                    if (obs.card.rank) addVote(holeState.rankVotes, obs.card.rank, wgt, obs.card.rankConf || 0.6);
-                    if (!holeState.bestCard || wgt > (holeState.bestCard._wgt || 0)) {
-                        holeState.bestCard = Object.assign({ _wgt: wgt }, obs.card);
-                    }
+                    castHoleVote(obs.card, wgt);
                     const calmLock = (holeState.validFrames >= holeConfirmFrames && mot.meanDiff <= holeMotionLockMax);
                     const steadySlideLock = (holeState.validFrames >= holeConfirmFrames + 1 && (mot.meanDiff <= holeMotionVoteMax || isCrispObs));
                     if ((calmLock || steadySlideLock) && (nowMs - holeState.firstSeenMs) >= holeSettleMs) {
@@ -5878,6 +6072,24 @@
                         if (nowMs >= holeSuppressUntilMs) {
                             const c = finalizeHole(false);
                             if (c) emitted.push(c);
+                        }
+                    }
+                } else if (obs.card && holeState.committed && holeState.diffStreak === 0 &&
+                    holeState.pendingRef && pendingHoleEmits.includes(holeState.pendingRef) &&
+                    (mot.meanDiff <= holeMotionVoteMax || isCrispObs)) {
+                    // Progressive in-Hole refinement: while the SAME card remains resting in the Hole
+                    // (e.g. dealer finishes lifting her finger or card settles 60-300ms after fast lock),
+                    // continue voting & upgrade the waiting pendingHoleEmits entry in-place for sharper
+                    // rank, exact 4-suit, and cleaner thumbnail at zero extra latency!
+                    const prevCol = holeState.lastCommitColor;
+                    if (!prevCol || obs.card.color === prevCol) {
+                        const wgt = (obs.card.clarity || 100) / (1.0 + Math.min(mot.meanDiff, 24) * 0.25);
+                        castHoleVote(obs.card, wgt);
+                        const refined = buildHoleAggCard();
+                        if (refined) {
+                            holeState.pendingRef.card = refined;
+                            holeState.lastCommitCard = refined;
+                            if (refined.appearanceHash) holeState.lastCommitHash = refined.appearanceHash;
                         }
                     }
                 }
@@ -5898,7 +6110,9 @@
                     (nowMs - ph.ts) < holeCooldownMs && doesCardMatchHole(ph.card, hc, true)
                 );
                 if (dupPending) continue;
-                pendingHoleEmits.push({ card: hc, ts: nowMs });
+                const entry = { card: hc, ts: nowMs };
+                pendingHoleEmits.push(entry);
+                if (holeState.committed) holeState.pendingRef = entry;
             }
 
             const readyHole = [];
@@ -6111,6 +6325,16 @@
                     appearanceHash: sl.appearanceHash,
                     ts: nowMs
                 });
+                if (isDealerZone && sl.box && sl.box.h >= 16) {
+                    const confDealerCount = st.slots.filter(s => s.confirmed).length;
+                    if (!st.virtualRow || confDealerCount <= 1) {
+                        st.virtualRow = { y: sl.box.y, h: sl.box.h, leftX: sl.box.x };
+                    } else {
+                        st.virtualRow.y = 0.5 * (st.virtualRow.y + sl.box.y);
+                        st.virtualRow.h = 0.5 * (st.virtualRow.h + sl.box.h);
+                        st.virtualRow.leftX = Math.min(st.virtualRow.leftX, sl.box.x);
+                    }
+                }
                 if (!alreadyEmittedByHole) {
                     emitted.push(finalCard);
                 }
@@ -6153,7 +6377,30 @@
             const allDetectedCards = cards;
 
             if (isDealerZone && cards.length > 0) {
-                const cardMotMax = Math.max(8.5, (tr.motionMeanMax || 3.5) * 2.6);
+                // Active-round contiguous virtual Dealer row filter: once virtual Dealer Card #1 is on screen,
+                // any additional card MUST sit on the exact same vertical row and touch/overlap contiguously
+                // (never floating off-row or across a dark felt gap to the right like a passing physical card!).
+                const confD = st.slots.filter(s => s.confirmed);
+                if (confD.length > 0) {
+                    let rowY = 0, rowH = 0, maxRight = 0;
+                    for (const s of confD) {
+                        rowY += s.box.y;
+                        rowH += s.box.h;
+                        const rx = s.box.x + s.box.w;
+                        if (rx > maxRight) maxRight = rx;
+                    }
+                    rowY /= confD.length;
+                    rowH /= confD.length;
+                    const rowCards = cards.filter(c =>
+                        Math.abs(c.box.y - rowY) <= Math.max(8, rowH * 0.20) &&
+                        Math.abs(c.box.h - rowH) <= Math.max(8, rowH * 0.22) &&
+                        c.box.x <= maxRight + Math.max(16, rowH * 0.42)
+                    );
+                    if (rowCards.length > 0) cards = rowCards;
+                }
+                // Tighten per-card local motion cutoff so sliding physical cards / half-animated Dealer cards
+                // wait until they land completely still, while staying 100% immune to waving sleeves elsewhere!
+                const cardMotMax = Math.max(4.0, (tr.motionMeanMax || 3.5) * 1.55);
                 const stableCards = cards.filter(c =>
                     measureBoxSubLumDiff(prevSubLums, mot.curSubLums, w, h, c.box) <= cardMotMax
                 );
@@ -6508,6 +6755,7 @@
                 const si = matchedSlotForCard[ci];
                 if (si >= 0) {
                     const sl = st.slots[si];
+                    const prevBox = sl.box;
                     const isClippedLock = !!(clippedSlotMatchFlags[ci] && sl.confirmed);
                     const isCoveredLock = !!((dealerCoveredMatchFlags[ci] || playerCoveredMatchFlags[ci]) && sl.confirmed);
                     if (isCoveredLock) {
@@ -6527,15 +6775,32 @@
                         if (sl.suit) { c.suit = sl.suit; c.suitConf = sl.suitConf; }
                     }
                     sl.lastSeenMs = nowMs;
-                    sl.seenFrames++;
+                    // On an unconfirmed Dealer slot, if the card box is still actively sliding/expanding
+                    // mid-animation, restart confirmation cleanly so a half-slid smudge never emits early!
+                    const dealerStillSliding = isDealerZone && !sl.confirmed && prevBox && (
+                        Math.abs(c.box.x - prevBox.x) > 3 ||
+                        Math.abs(c.box.y - prevBox.y) > 3 ||
+                        Math.abs(c.box.w - prevBox.w) > 4 ||
+                        Math.abs(c.box.h - prevBox.h) > 4
+                    );
+                    if (dealerStillSliding) {
+                        sl.seenFrames = 1;
+                        sl.suitVotes = {};
+                        sl.rankVotes = {};
+                    } else {
+                        sl.seenFrames++;
+                    }
                     if (!sl.confirmed) {
-                        if (c.suit) addVote(sl.suitVotes, c.suit, 1.0, c.pipConf || c.suitConf || 0.7);
-                        if (c.rank) addVote(sl.rankVotes, c.rank, 1.0, c.rankConf || 0.6);
-                        const sv = aggregateVoteDistribution(sl.suitVotes, c.suit, c.suitConf);
-                        const rv = aggregateVoteDistribution(sl.rankVotes, c.rank, c.rankConf);
-                        sl.suit = sv.key || c.suit;
-                        sl.suitConf = sv.conf || c.suitConf;
-                        sl.rank = rv.key || c.rank;
+                        const voteSuit = SUITS.includes(c.rawSuitGuess) ? c.rawSuitGuess : c.suit;
+                        const voteSuitConf = c.pipConf || c.suitConf || 0.7;
+                        const voteRank = c.rank || c.rawRankGuess || '';
+                        if (voteSuit) addVote(sl.suitVotes, voteSuit, 1.0, voteSuitConf);
+                        if (voteRank) addVote(sl.rankVotes, voteRank, 1.0, c.rankConf || 0.6);
+                        const sv = aggregateVoteDistribution(sl.suitVotes, voteSuit, voteSuitConf);
+                        const rv = aggregateVoteDistribution(sl.rankVotes, voteRank, c.rankConf);
+                        sl.suit = sv.key || voteSuit;
+                        sl.suitConf = sv.conf || voteSuitConf;
+                        sl.rank = rv.key || voteRank;
                         sl.rankConf = rv.conf || c.rankConf;
                         if (isDealerZone) {
                             const snap = snapshotBoxRgba(rgba, w, h, c.box);
@@ -6544,14 +6809,23 @@
                     }
                     sl.latestCard = c;
 
-                    if (!sl.confirmed && sl.seenFrames >= needConfirmFrames) {
+                    const isOffLearnedDealerRow = isDealerZone && !sl.confirmed && confirmedSlots.length === 0 && st.virtualRow && (
+                        Math.abs(c.box.y - st.virtualRow.y) > Math.max(10, st.virtualRow.h * 0.22) ||
+                        Math.abs(c.box.h - st.virtualRow.h) > Math.max(10, st.virtualRow.h * 0.24) ||
+                        (cards.length === 1 && c.box.x > st.virtualRow.leftX + Math.max(28, st.virtualRow.h * 0.80))
+                    );
+                    const slotNeedConfirm = isOffLearnedDealerRow ? Math.max(needConfirmFrames, 8) : needConfirmFrames;
+                    if (!sl.confirmed && sl.seenFrames >= slotNeedConfirm) {
                         commitOverlaySlot(sl, c, usedSlotIdx, cards.length);
                     }
                 } else {
                     const suitVotes = {};
                     const rankVotes = {};
-                    if (c.suit) addVote(suitVotes, c.suit, 1.0, c.pipConf || c.suitConf || 0.7);
-                    if (c.rank) addVote(rankVotes, c.rank, 1.0, c.rankConf || 0.6);
+                    const voteSuit = SUITS.includes(c.rawSuitGuess) ? c.rawSuitGuess : c.suit;
+                    const voteSuitConf = c.pipConf || c.suitConf || 0.7;
+                    const voteRank = c.rank || c.rawRankGuess || '';
+                    if (voteSuit) addVote(suitVotes, voteSuit, 1.0, voteSuitConf);
+                    if (voteRank) addVote(rankVotes, voteRank, 1.0, c.rankConf || 0.6);
                     if (isDealerZone) {
                         const snap = snapshotBoxRgba(rgba, w, h, c.box);
                         if (snap) Object.assign(c, snap);
@@ -6559,9 +6833,9 @@
                     const newSlot = {
                         box: c.box,
                         color: c.color,
-                        suit: c.suit,
-                        suitConf: c.suitConf || 0,
-                        rank: c.rank || '',
+                        suit: voteSuit,
+                        suitConf: voteSuitConf,
+                        rank: voteRank,
                         rankConf: c.rankConf || 0,
                         suitVotes,
                         rankVotes,
@@ -7283,6 +7557,7 @@
         measureFastMotion,
         isGoldCoinOrSparkle,
         isDealerFingerSkin,
+        hasPhysicalCardBarcode,
         normalizeVec,
         l2Normalize,
         nccScore,

@@ -2938,6 +2938,156 @@ async function testBackgroundLiveFrameBridge() {
     }
 }
 
+function testInfiniteBottomPipFlipAaBorderAndCausalHoleDedup(ctx) {
+    const { infCfg, hydratedInf: infModel } = ctx;
+    const cfg = JSON.parse(JSON.stringify(infCfg));
+    cfg.tracker.confirmFrames = 2;
+    cfg.tracker.holeConfirmFrames = 2;
+    cfg.tracker.holeEmitDelayMs = 1200;
+    cfg.tracker.holeDedupWindowMs = 4500;
+    cfg.tracker.minBoxConf = 0.50;
+
+    // Helper: draw 180°-inverted suit pip directly into a buffer
+    const stampInvertedPip = (rgba, w, h, cx, cy, radius, suit, col) => {
+        const tmp = createRgba(w, h, [255, 255, 255]);
+        stampSuitPip(tmp, w, h, cx, cy, radius, suit, col);
+        const r0 = Math.ceil(radius) + 1;
+        for (let dy = -r0; dy <= r0; dy++) {
+            for (let dx = -r0; dx <= r0; dx++) {
+                const sx = Math.round(cx - dx), sy = Math.round(cy - dy);
+                const tx = Math.round(cx + dx), ty = Math.round(cy + dy);
+                if (sx < 0 || sx >= w || sy < 0 || sy >= h || tx < 0 || tx >= w || ty < 0 || ty >= h) continue;
+                const si = (sy * w + sx) * 4;
+                if (tmp[si] < 245 || tmp[si + 1] < 245 || tmp[si + 2] < 245) {
+                    const ti = (ty * w + tx) * 4;
+                    rgba[ti] = tmp[si]; rgba[ti + 1] = tmp[si + 1]; rgba[ti + 2] = tmp[si + 2]; rgba[ti + 3] = 255;
+                }
+            }
+        }
+    };
+
+    // --- 25A: Anti-aliased 1px grey top card edge (lum=178) touching top of 6 + top-right ♣ ---
+    // Previously lum=178 passed BOTH whiteMask (>=178) and binBlkCut (206), gluing 6 and ♣ into a wide '10'!
+    {
+        const w = 70, h = 76;
+        const buf = createRgba(w, h, [38, 34, 30]);
+        // Draw card paper starting at (12, 11) with 1px grey AA top border at y=10 (lum=178)
+        fillRect(buf, w, h, 12, 10, 46, 1, [178, 178, 178]);
+        fillRect(buf, w, h, 12, 11, 46, 53, [244, 244, 246]);
+        // Place '6' and '♣' right against y=11 (1px from AA top border)
+        stampRank(buf, w, h, 16, 11, '6', 2, [22, 24, 28]);
+        stampSuitPip(buf, w, h, 12 + 46 * 0.72, 17, 6.2, 'C', [22, 24, 28]);
+        const feat = M.extractCardFeatures(buf, w, h, { x: 12, y: 10, w: 46, h: 54 }, { config: cfg, zoneKey: 'player' });
+        assert(feat && feat.rankBox, '25A: 6C with AA top edge must extract features');
+        assert(feat.rankBox.w < 0.42, `25A: AA top border must NOT bridge 6+♣ into a wide box (got rankBox.w=${feat.rankBox.w.toFixed(3)})`);
+        const pred = M.classifyCardFeatures(feat, infModel, cfg, { zoneKey: 'player', keepLowConf: true });
+        assert.strictEqual(pred.rawRankGuess, '6', `25A: AA top border 6C must classify as 6 (got ${pred.rawRankGuess}, rej=${pred.rejected})`);
+        assert.strictEqual(pred.rawSuitGuess, 'C', `25A: AA top border 6C must classify as C (got ${pred.rawSuitGuess})`);
+    }
+
+    // --- 25B: Evolution Infinite bottom-left 180°-inverted suit pip at y=0.50..0.54 (♣ -> ♣ not ♠, ♥ -> ♥ not ♦) ---
+    for (const [rank, suit, col] of [['6', 'C', [22, 24, 28]], ['3', 'H', [215, 34, 42]]]) {
+        const w = 70, h = 76;
+        const buf = createRgba(w, h, [38, 34, 30]);
+        fillRect(buf, w, h, 12, 10, 46, 54, [244, 244, 246]);
+        stampRank(buf, w, h, 16, 12, rank, 2, col);
+        // Only bottom-left 180°-inverted pip visible (top-right covered by next card) with top edge y=28/54 (~0.51 < 0.55!)
+        stampInvertedPip(buf, w, h, 24, 10 + 34, 6.0, suit, col);
+        const feat = M.extractCardFeatures(buf, w, h, { x: 12, y: 10, w: 46, h: 54 }, { config: cfg, zoneKey: 'player' });
+        assert(feat && feat.suitBox, `25B: ${rank}${suit} must detect bottom-left suit pip`);
+        assert.strictEqual(feat.suitInverted, true, `25B: Infinite bottom-left pip at y=${feat.suitBox.y.toFixed(2)} MUST be 180°-flipped`);
+        const pred = M.classifyCardFeatures(feat, infModel, cfg, { zoneKey: 'player', keepLowConf: true });
+        assert.strictEqual(pred.rawSuitGuess, suit, `25B: Infinite inverted ${suit} pip must classify as ${suit} (got ${pred.rawSuitGuess}, rej=${pred.rejected})`);
+    }
+
+    // --- 25C: Causal Hole -> Player anti-duplicate even when Player misreads rank (6♣ in Hole -> 10♣ in Player) ---
+    {
+        const tracker = M.createInfiniteSlotTracker(() => cfg, () => infModel);
+        const hW = 90, hH = 76;
+        const pW = 240, pH = 140;
+        const emptyHole = createRgba(hW, hH, [34, 30, 26]);
+        const emptyPlayer = createRgba(pW, pH, [34, 30, 26]);
+
+        const hole6C = createRgba(hW, hH, [34, 30, 26]);
+        drawInfiniteCard(hole6C, hW, hH, 16, 10, 56, 56, '6', 'C');
+
+        const player10C = createRgba(pW, pH, [34, 30, 26]);
+        drawInfiniteCard(player10C, pW, pH, 92, 36, 56, 62, '10', 'C');
+
+        // Case 1: 6♣ enters Hole at t=100, emits from Hole at t=1400 (after holeEmitDelayMs=1200),
+        // then Player overlay confirms as misread 10♣ at t=1900 -> MUST emit 0 duplicates (only the 1 Hole emit)!
+        let holeEmits = [], playerEmits = [];
+        let t = 100;
+        for (let f = 0; f < 4; f++) {
+            holeEmits.push(...tracker.stepHole(hole6C, hW, hH, t));
+            t += 45;
+        }
+        // Card leaves Hole; Hole timer fires at t=1450
+        for (let k = 0; k < 5; k++) {
+            t += 260;
+            holeEmits.push(...tracker.stepHole(emptyHole, hW, hH, t));
+        }
+        assert.strictEqual(holeEmits.length, 1, `25C-1: Hole should emit 1 card (6C), got ${holeEmits.length}`);
+        assert.strictEqual(holeEmits[0].rank, '6', `25C-1: Hole emitted rank 6 (got ${holeEmits[0].rank})`);
+
+        // Now Player overlay settles with misread '10♣' at t=1900..2150
+        for (let f = 0; f < 5; f++) {
+            t += 80;
+            playerEmits.push(...tracker.stepOverlayZone('player', player10C, pW, pH, 1280, 720, t).emitted);
+        }
+        assert.strictEqual(playerEmits.length, 0,
+            `25C-1: Misread Player 10♣ arriving after causal Hole 6♣ must NOT emit a duplicate (got ${playerEmits.map(c => c.rank + c.suit)})`);
+
+        // Case 2: 6♣ enters Hole at t=8000, Player settles as misread 10♣ at t=8500 BEFORE Hole timer fires (1200ms)
+        // -> Player absorbs pendingHoleEmits so total emits across Hole + Player = 1 (0 duplicates)!
+        tracker.reset();
+        holeEmits = []; playerEmits = [];
+        t = 8000;
+        for (let f = 0; f < 4; f++) {
+            holeEmits.push(...tracker.stepHole(hole6C, hW, hH, t));
+            t += 45;
+        }
+        t = 8450;
+        for (let f = 0; f < 5; f++) {
+            playerEmits.push(...tracker.stepOverlayZone('player', player10C, pW, pH, 1280, 720, t).emitted);
+            t += 70;
+        }
+        // Advance past holeEmitDelayMs -> pending Hole emit must have been absorbed!
+        for (let k = 0; k < 6; k++) {
+            t += 300;
+            holeEmits.push(...tracker.stepHole(emptyHole, hW, hH, t));
+        }
+        assert.strictEqual(playerEmits.length + holeEmits.length, 1,
+            `25C-2: Pending Hole 6♣ + misread Player 10♣ must emit exactly 1 card total (got P=${playerEmits.length}, H=${holeEmits.length})`);
+
+        // Case 3: Non-regression — two rapid distinct same-color cards (5♠ then 6♣) both emit 2/2 cleanly!
+        tracker.reset();
+        holeEmits = []; playerEmits = [];
+        const hole5S = createRgba(hW, hH, [34, 30, 26]);
+        drawInfiniteCard(hole5S, hW, hH, 16, 10, 56, 56, '5', 'S');
+        const player5S = createRgba(pW, pH, [34, 30, 26]);
+        drawInfiniteCard(player5S, pW, pH, 40, 36, 56, 62, '5', 'S');
+        const player5S6C = createRgba(pW, pH, [34, 30, 26]);
+        drawInfiniteCard(player5S6C, pW, pH, 40, 36, 56, 62, '5', 'S');
+        drawInfiniteCard(player5S6C, pW, pH, 118, 36, 56, 62, '6', 'C');
+
+        t = 15000;
+        for (let f = 0; f < 4; f++) { holeEmits.push(...tracker.stepHole(hole5S, hW, hH, t)); t += 45; }
+        for (let f = 0; f < 5; f++) { holeEmits.push(...tracker.stepHole(emptyHole, hW, hH, t)); t += 45; }
+        for (let f = 0; f < 4; f++) { playerEmits.push(...tracker.stepOverlayZone('player', player5S, pW, pH, 1280, 720, t).emitted); t += 70; }
+        t += 400;
+        for (let f = 0; f < 4; f++) { holeEmits.push(...tracker.stepHole(hole6C, hW, hH, t)); t += 45; }
+        for (let f = 0; f < 5; f++) { holeEmits.push(...tracker.stepHole(emptyHole, hW, hH, t)); t += 45; }
+        for (let f = 0; f < 4; f++) { playerEmits.push(...tracker.stepOverlayZone('player', player5S6C, pW, pH, 1280, 720, t).emitted); t += 70; }
+        for (let k = 0; k < 6; k++) { t += 300; holeEmits.push(...tracker.stepHole(emptyHole, hW, hH, t)); }
+        const allCards = playerEmits.concat(holeEmits).map(c => c.rank + c.suit);
+        assert.strictEqual(allCards.length, 2, `25C-3: Two distinct black cards (5S, 6C) must emit 2 cards, got ${JSON.stringify(allCards)}`);
+        assert(allCards.includes('5S') && allCards.includes('6C'), `25C-3: Expected [5S, 6C], got ${JSON.stringify(allCards)}`);
+    }
+
+    console.log('  [PASS] Infinite bottom-left 180° pip flip, AA top-border rank bridge immunity & causal Hole->Player rank-mismatch dedup verified');
+}
+
 async function main() {
     console.log('=== Running Scanner Vision, ML, Anti-Duplicate & Persistence Suite ===');
     testExportsAndFeatureExtraction();
@@ -2945,6 +3095,7 @@ async function main() {
     testAntiDuplicateTrackersAndLatency(ctx);
     testBettingPhaseHoleSuppression(ctx);
     testSplitHandShearAndDimmedPeer(ctx);
+    testInfiniteBottomPipFlipAaBorderAndCausalHoleDedup(ctx);
     await testBackgroundLiveFrameBridge();
 
     const srvArgIdx = process.argv.indexOf('--server-url');

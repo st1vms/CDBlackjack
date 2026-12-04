@@ -786,7 +786,8 @@
         const o = opts || {};
         const cfg = o.config || createDefaultConfig(o.modelType || 'infinite');
         const cc = cfg.colorCalib || {};
-        const zoneKey = o.zoneKey || 'player';
+        const zoneKey = o.zoneKey || o.zone || 'player';
+        const isInfiniteFourCorner = (cfg.modelType !== 'classic' && (zoneKey === 'dealer' || zoneKey === 'player' || zoneKey === 'hole'));
         const excludeBox = o.excludeBox || null;
         const deskewAngle = typeof o.deskewAngle === 'number' ? o.deskewAngle : 0;
 
@@ -1156,8 +1157,14 @@
         // Binarize ink for connected-component glyph/pip isolation
         const bin = sharedScratch.u8('ef_bin', area);
         const binBlkCut = paperLum - Math.max(24, effBlackOff);
+        // On the 1px outer perimeter of the white card (where bright paper anti-aliases into dark felt),
+        // grey transition pixels (lum ~165-205) can otherwise pass whiteMask AND binBlkCut simultaneously,
+        // forming a fake 1px dark bar across y=0 that bridges the top-left rank into the top-right suit
+        // (turning e.g. '6♣' or '3♣' into a wide '10'!). Require true dark ink on card-perimeter pixels.
+        const borderBlkCut = Math.min(binBlkCut, darkInkCutoff);
         for (let ly = 0; ly < rh; ly++) {
             const y = y0 + ly;
+            const atYEdge = (ly === 0 || ly === rh - 1);
             for (let lx = 0; lx < rw; lx++) {
                 const p = ly * rw + lx;
                 if (!cardInterior[p]) continue;
@@ -1176,7 +1183,10 @@
                 if (color === 'R') {
                     if (r >= redMinR && redness >= rednessMin && lum < redLumMax) bin[p] = 1;
                 } else {
-                    if (lum <= binBlkCut && redness < rednessMin) bin[p] = 1;
+                    const isCardPerimeter = atYEdge || lx === 0 || lx === rw - 1 ||
+                        !cardInterior[p - rw] || !cardInterior[p + rw] || !cardInterior[p - 1] || !cardInterior[p + 1];
+                    const cut = isCardPerimeter ? borderBlkCut : binBlkCut;
+                    if (lum <= cut && redness < rednessMin) bin[p] = 1;
                 }
             }
         }
@@ -1683,7 +1693,7 @@
             if (sx1 > sx0 && sy1 > sy0) {
                 suitBox = { x0: sx0, y0: sy0, x1: sx1, y1: sy1 };
                 usedExplicitSuitAnchor = true;
-                suitInverted = !o.noBottomFlip && (((sy0 + sy1) * 0.5) >= rh * 0.56);
+                suitInverted = !o.noBottomFlip && (((sy0 + sy1) * 0.5) >= rh * (isInfiniteFourCorner ? 0.50 : 0.56));
             }
         }
 
@@ -1747,9 +1757,17 @@
             }
             if (bestPip) {
                 suitBox = { x0: bestPip.bx0, y0: bestPip.by0, x1: bestPip.bx1, y1: bestPip.by1 };
-                // Bottom-half pip (not immediately under top-left rank) is 180° inverted
-                const isDirectlyUnderRank = rankBox && bestPip.by0 <= (rankBox.y1 + Math.max(10, (rankBox.y1 - rankBox.y0) * 1.15)) && bestPip.by0 < rh * 0.55;
-                suitInverted = !o.noBottomFlip && !isDirectlyUnderRank && (bestPip.by0 >= rh * 0.48);
+                // On Evolution Infinite 4-corner cards (Dealer, Player, Hole), the bottom-left pip is
+                // ALWAYS 180° inverted (never an upright Classic vertical-index pip below top-left rank!).
+                // Not flipping pips whose top edge lands at y=0.48..0.54 turns ♣ into ♠ and ♥ into ♦!
+                const pipCy = (bestPip.by0 + bestPip.by1) * 0.5;
+                if (isInfiniteFourCorner) {
+                    suitInverted = !o.noBottomFlip && (pipCy >= rh * 0.50);
+                } else {
+                    // Classic 7-Seat: bottom-half pip (not immediately under top-left rank) is 180° inverted
+                    const isDirectlyUnderRank = rankBox && bestPip.by0 <= (rankBox.y1 + Math.max(10, (rankBox.y1 - rankBox.y0) * 1.15)) && bestPip.by0 < rh * 0.55;
+                    suitInverted = !o.noBottomFlip && !isDirectlyUnderRank && (bestPip.by0 >= rh * 0.48);
+                }
             }
         }
 
@@ -6120,7 +6138,7 @@
             for (const ph of pendingHoleEmits) {
                 if (nowMs - ph.ts >= emitDelay) {
                     readyHole.push(ph.card);
-                    recentHoleEmits.push({ card: ph.card, ts: nowMs });
+                    recentHoleEmits.push({ card: ph.card, ts: nowMs, seenTs: ph.ts });
                 } else {
                     keepHole.push(ph);
                 }
@@ -6292,6 +6310,16 @@
                     // instead of stealing Card #2's pendingHoleEmits slot and duplicating Card #1!
                     const holeMemWin = Math.max(4800, tr.holeDedupWindowMs || 3800);
                     recentHoleEmits = recentHoleEmits.filter(rh => (nowMs - rh.ts) <= holeMemWin);
+                    const isCausalHoleMismatch = (overlayCard, holeCard, holeSeenTs) => {
+                        if (!overlayCard || !holeCard || overlayCard.color !== holeCard.color) return false;
+                        const seenAge = nowMs - holeSeenTs;
+                        if (seenAge < 180 || seenAge > holeMemWin) return false;
+                        const bothFour = SUITS.includes(overlayCard.suit) && SUITS.includes(holeCard.suit);
+                        if (!bothFour || overlayCard.suit === holeCard.suit) return true;
+                        const ovUltra = (overlayCard.rankConf || 0) >= 0.92 && (overlayCard.suitConf || 0) >= 0.92;
+                        const hlUltra = (holeCard.rankConf || 0) >= 0.92 && (holeCard.suitConf || 0) >= 0.92;
+                        return !(ovUltra && hlUltra);
+                    };
                     let rIdx = recentHoleEmits.findIndex(rh => doesCardMatchHole(finalCard, rh.card, false));
                     if (rIdx >= 0) {
                         recentHoleEmits.splice(rIdx, 1);
@@ -6311,9 +6339,27 @@
                                 if (hIdx >= 0) {
                                     pendingHoleEmits.splice(hIdx, 1);
                                 } else {
-                                    // Only record in recentPlayerCommits if NOT already paired with a Hole scan,
-                                    // so a real 2nd 7♦ arriving shortly after in Hole is never falsely dropped!
-                                    recentPlayerCommits.push({ card: finalCard, ts: nowMs });
+                                    // Pass 3 (Causal FIFO same-color fallback):
+                                    // In Evolution Infinite, every Player overlay card passes through the center Hole
+                                    // ~0.2-4.0s BEFORE appearing in Player. If one side misread the rank (e.g. Hole 6♣
+                                    // vs Player 10♣), still pair 1-to-1 FIFO with the older causal Hole card so the
+                                    // exact same physical card is NEVER emitted twice!
+                                    rIdx = recentHoleEmits.findIndex(rh =>
+                                        isCausalHoleMismatch(finalCard, rh.card, typeof rh.seenTs === 'number' ? rh.seenTs : rh.ts)
+                                    );
+                                    if (rIdx >= 0) {
+                                        recentHoleEmits.splice(rIdx, 1);
+                                        alreadyEmittedByHole = true;
+                                    } else {
+                                        hIdx = pendingHoleEmits.findIndex(ph => isCausalHoleMismatch(finalCard, ph.card, ph.ts));
+                                        if (hIdx >= 0) {
+                                            pendingHoleEmits.splice(hIdx, 1);
+                                        } else {
+                                            // Only record in recentPlayerCommits if NOT already paired with a Hole scan,
+                                            // so a real 2nd 7♦ arriving shortly after in Hole is never falsely dropped!
+                                            recentPlayerCommits.push({ card: finalCard, ts: nowMs });
+                                        }
+                                    }
                                 }
                             }
                         }

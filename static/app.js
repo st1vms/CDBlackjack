@@ -1876,6 +1876,8 @@
 
             strip.innerHTML = qItems.map((it) => {
                 const isRed = (it.color === 'R');
+                const suitCode = String(it.suit || '').toUpperCase();
+                const suitCls = ['S', 'C', 'H', 'D', 'R', 'B'].includes(suitCode) ? ` st-suit-${suitCode.toLowerCase()}` : '';
                 const selCls = (it.id === st.selectedQueueId) ? ' selected' : '';
                 const zoneTag = it.seat ? `S${it.seat}` : (it.zone === 'dealer' ? 'D' : (it.zone === 'hole' ? 'H' : 'P'));
                 const suitTxt = escHtml(glyphs[it.suit] || it.suit);
@@ -1885,7 +1887,7 @@
                     LABELS.map(r => `<option value="${r}" ${it.rank === r ? 'selected' : ''}>${r}</option>`).join('');
                 const statusTxt = it.counted ? 'AUTO-COUNTED IN STATS' : 'PENDING RANK';
                 const confTip = `${statusTxt} · Rank ${Math.round((it.rankConf || 0) * 100)}% · Suit ${Math.round((it.suitConf || 0) * 100)}%`;
-                return `<div class="scan-thumb scan-confirm-chip ${isRed ? 'st-red' : 'st-blk'}${selCls}" data-id="${it.id}" title="${confTip}">
+                return `<div class="scan-thumb scan-confirm-chip ${isRed ? 'st-red' : 'st-blk'}${suitCls}${selCls}" data-id="${it.id}" title="${confTip}">
                     ${imgHtml}
                     <span class="sc-conf-dot ${hiConf ? 'hi' : 'lo'}"></span>
                     <select class="sc-rank-sel" title="Fix Rank (updates stats live)">${rankOpts}</select>
@@ -1954,6 +1956,8 @@
 
         strip.innerHTML = items.map((it) => {
             const isRed = (it.color === 'R');
+            const suitCode = String(it.suit || '').toUpperCase();
+            const suitCls = ['S', 'C', 'H', 'D', 'R', 'B'].includes(suitCode) ? ` st-suit-${suitCode.toLowerCase()}` : '';
             const selCls = (isPaired && it.id === st.selectedQueueId) ? ' selected' : '';
             const zoneTag = it.seat ? `S${it.seat}` : (it.zone === 'dealer' ? 'D' : (it.zone === 'hole' ? 'H' : 'P'));
             const rankTxt = it.boundRank ? `${escHtml(it.boundRank)}` : (it.rank ? `${escHtml(it.rank)}` : '');
@@ -1962,9 +1966,9 @@
             const tip = isPaired
                 ? 'Click to select for next typed rank · Right-click to cycle suit · × to discard'
                 : 'Recent scanned suit · Click × to undo this scan';
-            return `<div class="scan-thumb ${isRed ? 'st-red' : 'st-blk'}${selCls}" data-id="${it.id}" data-paired="${isPaired ? '1' : '0'}" title="${tip}">
+            return `<div class="scan-thumb ${isRed ? 'st-red' : 'st-blk'}${suitCls}${selCls}" data-id="${it.id}" data-paired="${isPaired ? '1' : '0'}" title="${tip}">
                 ${imgHtml}
-                <span class="st-suit">${rankTxt}${suitTxt}</span>
+                <span class="st-suit">${rankTxt}<span class="st-suit-glyph">${suitTxt}</span></span>
                 <span class="st-zone">${zoneTag}</span>
                 <button type="button" class="st-del" data-del="${it.id}" title="Remove scan">✕</button>
             </div>`;

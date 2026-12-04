@@ -2021,6 +2021,7 @@
                 });
 
                 await saveDatasetToDisk();
+                renderCoverageMatrix();
             } else {
                 setDiskBadge('Skipped Exact Duplicate ✓', true);
             }
@@ -2199,9 +2200,9 @@
     }
 
     // -----------------------------------------------------------------------
-    // Tab 3: Dataset Coverage Matrix & Sample Gallery
+    // Tab 3: Dataset Coverage Matrix & Sample Gallery (Matrix mirrored in Tabs 1–3)
     // -----------------------------------------------------------------------
-    function renderCoverageAndGallery() {
+    function renderCoverageMatrix() {
         const samples = dataset.samples || [];
         const counts = {};
         for (const s of SUITS) {
@@ -2233,7 +2234,7 @@
         }
         html += `<tr><th>Rank Total</th>` + RANKS.map(r => `<th>${rankTot[r]}</th>`).join('') + `<th>${samples.length - negCount}</th></tr>`;
         html += '</tbody>';
-        $('tblCoverage').innerHTML = html;
+        document.querySelectorAll('.cov-matrix-table').forEach(tbl => { tbl.innerHTML = html; });
 
         const missingRanks = RANKS.filter(r => rankTot[r] === 0);
         const lowRanks = RANKS.filter(r => rankTot[r] > 0 && rankTot[r] < 3);
@@ -2241,7 +2242,12 @@
         if (missingRanks.length) gaps.push(`Missing Ranks: ${missingRanks.join(', ')}`);
         if (lowRanks.length) gaps.push(`Low (<3): ${lowRanks.join(', ')}`);
         gaps.push(`Negatives: ${negCount}`);
-        $('lblDatasetGaps').textContent = gaps.join(' · ');
+        const gapsTxt = gaps.join(' · ');
+        document.querySelectorAll('.cov-gaps-label').forEach(el => { el.textContent = gapsTxt; });
+    }
+
+    function renderCoverageAndGallery() {
+        renderCoverageMatrix();
 
         // Populate Rank filter dropdown once
         const fltR = $('fltGalleryRank');

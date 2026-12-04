@@ -3389,6 +3389,159 @@ function testHalfEnteredHoleSuitAndSameRankRefinement(ctx) {
     console.log('  [PASS] Half-entered Hole bottom-left pip selection (barcode/speck immunity) & same-rank suit-refinement anti-duplicate verified');
 }
 
+function testClassic7LabelingPatchAlignmentAndDeskew() {
+    const clsCfg = M.createDefaultConfig('classic');
+
+    // Helper: render a tilted foreshortened Classic 7 4-corner card (wide aspect like real Evolution Classic 7 seats)
+    const renderTiltedClassic4Corner = (w, h, cx, cy, cw, ch, rank, suit, angleDeg, extraRedCorner) => {
+        const tmpW = cw + 40, tmpH = ch + 40;
+        const cardBuf = createRgba(tmpW, tmpH, [26, 98, 56]);
+        const ox = 20, oy = 20;
+        fillRect(cardBuf, tmpW, tmpH, ox, oy, cw, ch, [238, 240, 242]);
+        const isRed = (suit === 'H' || suit === 'D');
+        const ink = isRed ? [210, 34, 42] : [22, 25, 31];
+        // Top-left upright rank
+        stampRank(cardBuf, tmpW, tmpH, ox + 4, oy + 4, rank, 2, ink);
+        // Top-right upright suit pip
+        stampSuitPip(cardBuf, tmpW, tmpH, ox + cw - 11, oy + 11, 6.0, suit, ink);
+        // Center grey optical barcode
+        fillRect(cardBuf, tmpW, tmpH, ox + Math.round(cw * 0.36), oy + Math.round(ch * 0.44), Math.round(cw * 0.28), Math.round(ch * 0.14), [145, 148, 152]);
+        // Optional large overlapping red neighbor card in top-right (like red K♥ overlapping black 10♠)
+        if (extraRedCorner) {
+            fillRect(cardBuf, tmpW, tmpH, ox + Math.round(cw * 0.50), oy + 1, Math.round(cw * 0.48), Math.round(ch * 0.48), [240, 240, 242]);
+            fillRect(cardBuf, tmpW, tmpH, ox + Math.round(cw * 0.54), oy + 3, Math.round(cw * 0.40), Math.round(ch * 0.40), [212, 32, 42]);
+        }
+
+        const scene = createRgba(w, h, [26, 98, 56]);
+        const rad = (angleDeg * Math.PI) / 180;
+        const cosA = Math.cos(rad), sinA = Math.sin(rad);
+        let bx0 = w, by0 = h, bx1 = 0, by1 = 0;
+        for (let y = 0; y < h; y++) {
+            for (let x = 0; x < w; x++) {
+                const dx = x - cx, dy = y - cy;
+                const sx = tmpW * 0.5 + dx * cosA + dy * sinA;
+                const sy = tmpH * 0.5 - dx * sinA + dy * cosA;
+                if (sx >= 0 && sx <= tmpW - 1 && sy >= 0 && sy <= tmpH - 1) {
+                    const ix = Math.floor(sx), iy = Math.floor(sy);
+                    const ix1 = Math.min(tmpW - 1, ix + 1), iy1 = Math.min(tmpH - 1, iy + 1);
+                    const fx = sx - ix, fy = sy - iy;
+                    const i00 = (iy * tmpW + ix) * 4, i10 = (iy * tmpW + ix1) * 4;
+                    const i01 = (iy1 * tmpW + ix) * 4, i11 = (iy1 * tmpW + ix1) * 4;
+                    const di = (y * w + x) * 4;
+                    for (let c = 0; c < 3; c++) {
+                        scene[di + c] = Math.round(
+                            (cardBuf[i00 + c] * (1 - fx) + cardBuf[i10 + c] * fx) * (1 - fy) +
+                            (cardBuf[i01 + c] * (1 - fx) + cardBuf[i11 + c] * fx) * fy
+                        );
+                    }
+                    if (scene[di] > 180 && scene[di + 1] > 180) {
+                        if (x < bx0) bx0 = x;
+                        if (x > bx1) bx1 = x;
+                        if (y < by0) by0 = y;
+                        if (y > by1) by1 = y;
+                    }
+                }
+            }
+        }
+        return { scene, box: { x: bx0, y: by0, w: bx1 - bx0 + 1, h: by1 - by0 + 1 } };
+    };
+
+    // 1. Wide foreshortened tilted Seat 1 (-26 deg) & Seat 7 (+26 deg) cards:
+    //    - Must NOT clip top-left rank or top-right suit corners during deskew
+    //    - Custom anchors drawn in feats.patchRgba space (cvInspCard) must capture the exact rank & suit
+    //    - Re-extracting on saved patchRgba with deskewAngle=0 (Tab 3 editor) must match Tab 2 bit-for-bit!
+    for (const deg of [-26, 26]) {
+        const angRad = (deg * Math.PI) / 180;
+        const { scene: refScene, box: refBox } = renderTiltedClassic4Corner(160, 120, 80, 60, 62, 42, '7', 'H', 0, false);
+        const refFeats = M.extractCardFeatures(refScene, 160, 120, refBox, {
+            config: clsCfg, modelType: 'classic', zoneKey: 'seat', deskewAngle: 0,
+            customAnchors: { rank: [0.03, 0.04, 0.28, 0.42], suit: [0.70, 0.05, 0.28, 0.44] },
+            forceExtract: true, includePatchRgba: true
+        });
+        assert(refFeats && refFeats.patchRgba, 'Reference upright card extracted');
+
+        const { scene, box } = renderTiltedClassic4Corner(160, 120, 80, 60, 62, 42, '7', 'H', deg, false);
+        const initFeats = M.extractCardFeatures(scene, 160, 120, box, {
+            config: clsCfg, modelType: 'classic', zoneKey: 'seat', deskewAngle: angRad,
+            forceExtract: true, includePatchRgba: true
+        });
+        assert(initFeats && initFeats.patchRgba, `Deskewed patchRgba returned at ${deg}deg`);
+        assert(Math.abs(initFeats.deskewAngle - angRad) < 1e-6, 'deskewAngle metadata preserved');
+        assert.strictEqual(initFeats.patchRgba.length, initFeats.rw * initFeats.rh * 4, 'patchRgba matches rw*rh*4');
+
+        // User draws Rank & Suit sub-boxes on cvInspCard (showing initFeats.patchRgba)
+        const custom = { rank: [0.03, 0.04, 0.28, 0.42], suit: [0.70, 0.05, 0.28, 0.44] };
+        const tab2 = M.extractCardFeatures(scene, 160, 120, box, {
+            config: clsCfg, modelType: 'classic', zoneKey: 'seat', deskewAngle: angRad,
+            customAnchors: custom, forceExtract: true, includePatchRgba: true
+        });
+        assert(tab2 && tab2.patchRgba, `Tab 2 custom extraction succeeded at ${deg}deg`);
+
+        // Verify captured Rank 20x24 & Suit 16x16 genuinely match the upright reference glyph/pip (not shifted/barcode!)
+        const rankSim = M.nccScore(tab2.rankFeat.subarray(0, 480), refFeats.rankFeat.subarray(0, 480));
+        const suitSim = M.nccScore(tab2.suitFeat.subarray(0, 256), refFeats.suitFeat.subarray(0, 256));
+        assert(rankSim >= 0.72, `Classic ${deg}deg custom Rank box must match drawn rank (NCC=${rankSim.toFixed(3)})`);
+        assert(suitSim >= 0.75, `Classic ${deg}deg custom Suit box must match drawn suit (NCC=${suitSim.toFixed(3)})`);
+
+        // Simulate Tab 3 Sample Editor: re-extract directly from saved deskewed patchRgba with deskewAngle=0
+        const tab3 = M.extractCardFeatures(tab2.patchRgba, tab2.rw, tab2.rh, { x: 0, y: 0, w: tab2.rw, h: tab2.rh }, {
+            config: clsCfg, modelType: 'classic', zoneKey: 'seat', deskewAngle: 0,
+            customAnchors: custom, forceExtract: true
+        });
+        assert(tab3, `Tab 3 re-extraction succeeded at ${deg}deg`);
+        for (let i = 0; i < 480; i++) {
+            assert(Math.abs(tab2.rank20x24[i] - tab3.rank20x24[i]) < 1e-6, `Tab 2 vs Tab 3 rank20x24 mismatch at px ${i}`);
+        }
+        for (let i = 0; i < 256; i++) {
+            assert(Math.abs(tab2.suit16x16[i] - tab3.suit16x16[i]) < 1e-6, `Tab 2 vs Tab 3 suit16x16 mismatch at px ${i}`);
+        }
+    }
+
+    // 2. Wide horizontal Classic dealerFelt card (w > h):
+    //    detectClassicFeltZone MUST keep deskewAngle === 0 (never falsely rotate ±48.7° due to wide-blob PCA!)
+    {
+        const w = 120, h = 80;
+        const scene = createRgba(w, h, [26, 98, 56]);
+        fillRect(scene, w, h, 26, 20, 62, 40, [238, 240, 242]); // aspect 1.55 (wider than tall!)
+        stampRank(scene, w, h, 30, 24, '5', 2, [210, 34, 42]);
+        stampSuitPip(scene, w, h, 76, 30, 5.5, 'H', [210, 34, 42]);
+        const { solid } = M.buildClassicFeltSolidMask(scene, w, h, null, clsCfg);
+        const dets = M.detectClassicFeltZone(scene, w, h, 800, 600, solid, null, clsCfg, {
+            isDealerFelt: true, keepLowConf: true, includePatchRgba: true
+        });
+        assert(dets.length >= 1, 'Wide dealerFelt card detected');
+        for (const d of dets) {
+            assert.strictEqual(d.deskewAngle, 0, `Horizontal dealerFelt card must NOT be PCA-rotated (got ${d.deskewAngle})`);
+            assert(d.cropRgba && d.cropW > 0 && d.cropH > 0, 'Classic detection includes cropRgba when requested');
+        }
+    }
+
+    // 3. Mixed-color overlap explicit-anchor color isolation (black 10♠ overlapped by large red corner):
+    //    Explicit Rank & Suit boxes drawn over the black card must capture crisp black ink (color='B', max >= 0.70)
+    {
+        const angRad = (-17 * Math.PI) / 180;
+        const { scene, box } = renderTiltedClassic4Corner(160, 120, 80, 60, 66, 44, '10', 'S', -17, true);
+        // Add a bottom-left black spade in the unobstructed corner via upright scene first (or test top-left rank + unobstructed black ink)
+        const baseFeats = M.extractCardFeatures(scene, 160, 120, box, {
+            config: clsCfg, modelType: 'classic', zoneKey: 'seat', deskewAngle: angRad,
+            forceExtract: true, includePatchRgba: true
+        });
+        assert.strictEqual(baseFeats.color, 'R', 'Overlapping large red corner pollutes whole-patch color to R');
+
+        const expFeats = M.extractCardFeatures(scene, 160, 120, box, {
+            config: clsCfg, modelType: 'classic', zoneKey: 'seat', deskewAngle: angRad,
+            customAnchors: { rank: [0.02, 0.04, 0.34, 0.42], suit: null },
+            forceExtract: true, includePatchRgba: true
+        });
+        assert.strictEqual(expFeats.color, 'B', 'Explicit Rank anchor over black 10 must override overlapping red neighbor to color B');
+        let rankMax = 0;
+        for (let i = 0; i < 480; i++) if (expFeats.rank20x24[i] > rankMax) rankMax = expFeats.rank20x24[i];
+        assert(rankMax >= 0.90, `Explicit black rank must have crisp ink (max=${rankMax.toFixed(2)})`);
+    }
+
+    console.log('  [PASS] Classic 7-Seat WYSIWYG deskewed patch alignment, non-clipping rotation, wide dealerFelt 0° guard & mixed-color explicit anchor verified');
+}
+
 async function main() {
     console.log('=== Running Scanner Vision, ML, Anti-Duplicate & Persistence Suite ===');
     testExportsAndFeatureExtraction();
@@ -3399,6 +3552,7 @@ async function main() {
     testInfiniteBottomPipFlipAaBorderAndCausalHoleDedup(ctx);
     testGlossyFingernailSkinAndHoleFingerLiftAntiDup(ctx);
     testHalfEnteredHoleSuitAndSameRankRefinement(ctx);
+    testClassic7LabelingPatchAlignmentAndDeskew();
     await testBackgroundLiveFrameBridge();
 
     const srvArgIdx = process.argv.indexOf('--server-url');

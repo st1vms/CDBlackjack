@@ -77,6 +77,27 @@
     const workCtx = workCanvas.getContext('2d', { willReadFrequently: true });
     const patchCanvas = document.createElement('canvas');
     const patchCtx = patchCanvas.getContext('2d');
+    const inspPatchCanvas = document.createElement('canvas');
+    const inspPatchCtx = inspPatchCanvas.getContext('2d');
+
+    function drawRgbaToOffscreen(rgba, w, h, targetCv, targetCtx) {
+        if (!rgba || !w || !h || rgba.length < w * h * 4) return false;
+        if (targetCv.width !== w || targetCv.height !== h) {
+            targetCv.width = w;
+            targetCv.height = h;
+        }
+        const imgData = targetCtx.createImageData(w, h);
+        imgData.data.set(rgba.length === w * h * 4 ? rgba : rgba.subarray(0, w * h * 4));
+        targetCtx.putImageData(imgData, 0, 0);
+        return true;
+    }
+
+    function normalizeZoneKeyForModel(zoneTag) {
+        if (activeModelType === 'classic') {
+            return (zoneTag === 'dealer' || zoneTag === 'dealerFelt') ? 'dealerFelt' : 'seat';
+        }
+        return (zoneTag === 'dealer' || zoneTag === 'hole') ? zoneTag : 'player';
+    }
 
     let calibDrag = null;
     let labelDrag = null;
@@ -750,7 +771,7 @@
                 suit: it.isNegative ? '' : (it.suit || ''),
                 predRank: it.predRank || '',
                 predSuit: it.predSuit || '',
-                zone: it.zone || 'player',
+                zone: normalizeZoneKeyForModel(it.zone),
                 patchFile: it.thumbUrl ? patchFile : '',
                 rank20x24: f.rank20x24 || null,
                 suit16x16: f.suit16x16 || null,
@@ -1076,6 +1097,7 @@
                     config.seats[idx].angleDeg = deg;
                     $('valSeatAng_' + idx).textContent = `${deg}°`;
                     markConfigDirty();
+                    if (activeTab === 'capture' && hasMediaSource()) renderCaptureCanvas();
                 });
             });
         }
@@ -1090,7 +1112,9 @@
         const cropW = nativeSrc ? nativeSrc.sw : gameCv.width;
         const cropH = nativeSrc ? nativeSrc.sh : gameCv.height;
         const skipHole = !!(runOpts && runOpts.skipHole);
-        const detOpts = (runOpts && runOpts.keepLowConf) ? { keepLowConf: true } : {};
+        const detOpts = {};
+        if (runOpts && runOpts.keepLowConf) detOpts.keepLowConf = true;
+        if (runOpts && runOpts.includePatchRgba) detOpts.includePatchRgba = true;
         const allCards = [];
         const zones = config.zones || {};
 
@@ -1499,20 +1523,20 @@
         else freezeCurrentFrame();
     }
 
-    function extractFeaturesFromFrozenBox(box, zoneTag, customAnchors, customFlip) {
+    function extractFeaturesFromFrozenBox(box, zoneTag, customAnchors, customFlip, fixedDeskewAngle) {
         const fw = frozenGameCanvas.width, fh = frozenGameCanvas.height;
         const imgData = frozenGameCtx.getImageData(0, 0, fw, fh);
         let deskew = 0;
-        if (activeModelType === 'classic' && zoneTag !== 'dealerFelt' && zoneTag !== 'dealer') {
+        if (typeof fixedDeskewAngle === 'number') {
+            deskew = fixedDeskewAngle;
+        } else if (activeModelType === 'classic' && zoneTag !== 'dealerFelt' && zoneTag !== 'dealer') {
             const z = config.zones.playerArc || [0.235, 0.635, 0.535, 0.230];
             const relArcX = Math.max(0, Math.min(1, ((box.x + box.w * 0.5) / fw - z[0]) / Math.max(0.05, z[2])));
             const seatNum = Math.max(1, Math.min(7, 7 - Math.floor(relArcX * 7)));
             const seatObj = Array.isArray(config.seats) ? config.seats.find(s => s.seat === seatNum) : null;
             if (seatObj) deskew = (seatObj.angleDeg * Math.PI) / 180;
         }
-        const zKey = activeModelType === 'classic'
-            ? ((zoneTag === 'dealer' || zoneTag === 'dealerFelt') ? 'dealerFelt' : 'seat')
-            : (zoneTag === 'dealer' ? 'dealer' : (zoneTag === 'hole' ? 'hole' : 'player'));
+        const zKey = normalizeZoneKeyForModel(zoneTag);
 
         const opts = {
             config,
@@ -1520,39 +1544,65 @@
             zoneKey: zKey,
             deskewAngle: deskew,
             customAnchors: customAnchors || null,
-            forceExtract: true
+            forceExtract: true,
+            includePatchRgba: true
         };
         if (customFlip && typeof customFlip.rank === 'boolean') opts.rankFlip180 = customFlip.rank;
         if (customFlip && typeof customFlip.suit === 'boolean') opts.suitFlip180 = customFlip.suit;
 
         const feats = M.extractCardFeatures(imgData.data, fw, fh, box, opts);
         const pred = feats ? M.classifyCardFeatures(feats, trainedModelHydrated, config, { ignoreValidator: true, keepLowConf: true, rawRank: true }) : null;
-        return { feats, pred, zKey };
+        return { feats, pred, zKey, deskewAngle: feats ? (feats.deskewAngle || 0) : deskew };
     }
 
     function detectCandidatesOnFrozenFrame() {
         if (!frozenGameCanvas.width || !frozenGameCanvas.height) return;
-        const dets = runDetectionsOnGameCanvas(frozenGameCanvas, null, { keepLowConf: true });
+        const dets = runDetectionsOnGameCanvas(frozenGameCanvas, null, { keepLowConf: true, includePatchRgba: true });
         const existingByFeat = new Map();
         for (const sm of (dataset.samples || [])) {
             const k = sampleFeatureFingerprint(sm.zone, sm.validFeat);
             if (k && !existingByFeat.has(k)) existingByFeat.set(k, sm);
         }
         candidates = dets.map((d) => {
-            const fKey = d.feats && d.feats.validFeat ? sampleFeatureFingerprint(d.zone, d.feats.validFeat) : '';
+            let feats = d.feats;
+            let deskewAngle = typeof d.deskewAngle === 'number'
+                ? d.deskewAngle
+                : (d.feats && typeof d.feats.deskewAngle === 'number' ? d.feats.deskewAngle : 0);
+            let guessRank = d.rank || d.rawRankGuess || '';
+            let predRankConf = d.rankConf || 0;
+            let predSuit = M.SUITS.includes(d.suit) ? d.suit : (d.rawSuitGuess || '');
+            let predSuitConf = d.pipConf || d.suitConf || 0;
+            let cardProb = d.cardProb ?? 0.9;
+            // For Classic 7-Seat, extract directly at native frozenGameCanvas resolution with the
+            // exact detected deskewAngle so cvInspCard is bit-for-bit identical before & after dragging sub-boxes.
+            if (activeModelType === 'classic') {
+                const nat = extractFeaturesFromFrozenBox(d.gameBox, d.zone, null, null, deskewAngle);
+                if (nat.feats) {
+                    feats = nat.feats;
+                    deskewAngle = nat.deskewAngle;
+                    if (nat.pred) {
+                        guessRank = nat.pred.rank || nat.pred.rawRankGuess || '';
+                        predRankConf = nat.pred.rankConf || 0;
+                        predSuit = M.SUITS.includes(nat.pred.suit) ? nat.pred.suit : (nat.pred.rawSuitGuess || '');
+                        predSuitConf = nat.pred.pipConf || nat.pred.suitConf || 0;
+                        cardProb = nat.pred.cardProb ?? cardProb;
+                    }
+                }
+            }
+            const fKey = feats && feats.validFeat ? sampleFeatureFingerprint(d.zone, feats.validFeat) : '';
             const prev = fKey ? existingByFeat.get(fKey) : null;
-            const guessRank = d.rank || d.rawRankGuess || '';
             return {
                 box: d.gameBox,
-                zone: d.zone,
-                feats: d.feats,
+                zone: normalizeZoneKeyForModel(d.zone),
+                deskewAngle,
+                feats,
                 predRank: guessRank,
-                predRankConf: d.rankConf || 0,
-                predSuit: M.SUITS.includes(d.suit) ? d.suit : (d.rawSuitGuess || ''),
-                predSuitConf: d.pipConf || d.suitConf || 0,
-                cardProb: d.cardProb ?? 0.9,
+                predRankConf,
+                predSuit,
+                predSuitConf,
+                cardProb,
                 labelRank: prev ? (prev.rank || '') : guessRank,
-                labelSuit: prev ? (prev.suit || '') : (M.SUITS.includes(d.suit) ? d.suit : (d.rawSuitGuess || '')),
+                labelSuit: prev ? (prev.suit || '') : predSuit,
                 isNegative: prev ? !!prev.isNegative : false,
                 saved: !!prev
             };
@@ -1774,9 +1824,11 @@
         const cand = candidates[selectedCandIdx];
         if (customAnchors !== undefined) cand.customAnchors = customAnchors || null;
         if (customFlip !== undefined) cand.customFlip = customFlip || null;
-        const { feats, pred } = extractFeaturesFromFrozenBox(cand.box, cand.zone, cand.customAnchors, cand.customFlip);
+        const fixedAng = typeof cand.deskewAngle === 'number' ? cand.deskewAngle : undefined;
+        const { feats, pred, deskewAngle } = extractFeaturesFromFrozenBox(cand.box, cand.zone, cand.customAnchors, cand.customFlip, fixedAng);
         if (feats) {
             cand.feats = feats;
+            cand.deskewAngle = deskewAngle;
             if (pred) {
                 cand.predRank = pred.rank || '';
                 cand.predRankConf = pred.rankConf || 0;
@@ -1823,9 +1875,13 @@
         }
 
         const b = cand.box;
-        cCard.imageSmoothingEnabled = false;
-        cCard.drawImage(frozenGameCanvas, b.x, b.y, b.w, b.h, 4, 4, 104, 132);
         const f = cand.feats;
+        cCard.imageSmoothingEnabled = false;
+        if (f && f.patchRgba && drawRgbaToOffscreen(f.patchRgba, f.rw, f.rh, inspPatchCanvas, inspPatchCtx)) {
+            cCard.drawImage(inspPatchCanvas, 0, 0, f.rw, f.rh, 4, 4, 104, 132);
+        } else {
+            cCard.drawImage(frozenGameCanvas, b.x, b.y, b.w, b.h, 4, 4, 104, 132);
+        }
         if (f && f.rankBox) {
             cCard.strokeStyle = '#38bdf8';
             cCard.lineWidth = 1.6;
@@ -1850,7 +1906,11 @@
 
         const rPct = Math.round((cand.predRankConf || 0) * 100);
         const sPct = Math.round((cand.predSuitConf || 0) * 100);
-        $('lblCurrentPred').textContent = `${cand.predRank || '?'} (${rPct}%) · ${GLYPHS[cand.predSuit] || '?'} (${sPct}%) · Card ${Math.round((cand.cardProb ?? 0.9) * 100)}%`;
+        const deskewDeg = (f && typeof f.deskewAngle === 'number' && Math.abs(f.deskewAngle) >= 0.055)
+            ? Math.round((f.deskewAngle * 180) / Math.PI)
+            : 0;
+        const deskewTag = deskewDeg !== 0 ? ` · Deskew ${deskewDeg > 0 ? '+' : ''}${deskewDeg}°` : '';
+        $('lblCurrentPred').textContent = `${cand.predRank || '?'} (${rPct}%) · ${GLYPHS[cand.predSuit] || '?'} (${sPct}%) · Card ${Math.round((cand.cardProb ?? 0.9) * 100)}%${deskewTag}`;
 
         document.querySelectorAll('#lblRankGrid .lbl-btn').forEach(btn => {
             btn.classList.toggle('active', !cand.isNegative && btn.dataset.rank === cand.labelRank);
@@ -1919,9 +1979,17 @@
                 const patchFile = `${id}.png`;
 
                 const b = cand.box;
-                patchCanvas.width = Math.max(16, Math.min(96, Math.round(b.w)));
-                patchCanvas.height = Math.max(20, Math.min(128, Math.round(b.h)));
-                patchCtx.drawImage(frozenGameCanvas, b.x, b.y, b.w, b.h, 0, 0, patchCanvas.width, patchCanvas.height);
+                if (f.patchRgba && drawRgbaToOffscreen(f.patchRgba, f.rw, f.rh, inspPatchCanvas, inspPatchCtx)) {
+                    const sc = Math.min(1, 96 / Math.max(1, f.rw), 128 / Math.max(1, f.rh));
+                    patchCanvas.width = Math.max(16, Math.round(f.rw * sc));
+                    patchCanvas.height = Math.max(20, Math.round(f.rh * sc));
+                    patchCtx.imageSmoothingEnabled = false;
+                    patchCtx.drawImage(inspPatchCanvas, 0, 0, f.rw, f.rh, 0, 0, patchCanvas.width, patchCanvas.height);
+                } else {
+                    patchCanvas.width = Math.max(16, Math.min(96, Math.round(b.w)));
+                    patchCanvas.height = Math.max(20, Math.min(128, Math.round(b.h)));
+                    patchCtx.drawImage(frozenGameCanvas, b.x, b.y, b.w, b.h, 0, 0, patchCanvas.width, patchCanvas.height);
+                }
                 const pngDataUrl = patchCanvas.toDataURL('image/png');
                 await uploadPatchPng(patchFile, pngDataUrl);
 
@@ -2322,7 +2390,7 @@
         const opts = {
             config,
             modelType: activeModelType,
-            zoneKey: sm.zone || 'player',
+            zoneKey: normalizeZoneKeyForModel(sm.zone),
             customAnchors: editCustomAnchors || null,
             forceExtract: true
         };
@@ -2383,7 +2451,7 @@
                     const pf = M.extractCardFeatures(imgData.data, w, h, { x: 0, y: 0, w, h }, {
                         config,
                         modelType: activeModelType,
-                        zoneKey: sm.zone || 'player',
+                        zoneKey: normalizeZoneKeyForModel(sm.zone),
                         customAnchors: editCustomAnchors || null,
                         forceExtract: true
                     });
@@ -2545,7 +2613,7 @@
         }
 
         if (trainWorker) { trainWorker.terminate(); trainWorker = null; }
-        trainWorker = new Worker('scanner_trainer_worker.js?v=70');
+        trainWorker = new Worker('scanner_trainer_worker.js?v=71');
         $('btnRunTraining').disabled = true;
         $('btnPublishModel').disabled = true;
         $('trainProgFill').style.width = '3%';
@@ -3359,11 +3427,12 @@
                             }
                         }
                     }
-                    const { feats, pred } = extractFeaturesFromFrozenBox({ x: d.x, y: d.y, w: d.w, h: d.h }, zone);
+                    const { feats, pred, zKey, deskewAngle } = extractFeaturesFromFrozenBox({ x: d.x, y: d.y, w: d.w, h: d.h }, zone);
                     if (feats) {
                         candidates.push({
                             box: { x: d.x, y: d.y, w: d.w, h: d.h },
-                            zone,
+                            zone: zKey,
+                            deskewAngle,
                             feats,
                             predRank: (pred && pred.rank) || '',
                             predRankConf: (pred && pred.rankConf) || 0,

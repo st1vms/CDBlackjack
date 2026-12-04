@@ -719,64 +719,90 @@
     }
 
     // Rotate RGBA patch around its center so tilted Classic seat cards become upright
-    function deskewRgbaPatch(rgba, imgW, imgH, box, angleRad) {
-        const bw = Math.max(8, Math.round(box.w));
-        const bh = Math.max(10, Math.round(box.h));
-        const cx = box.x + box.w * 0.5;
-        const cy = box.y + box.h * 0.5;
+    function deskewRgbaPatch(rgba, imgW, imgH, box, angleRad, config) {
+        const bx0 = Math.max(0, Math.floor(box.x));
+        const by0 = Math.max(0, Math.floor(box.y));
+        const bx1 = Math.min(imgW - 1, Math.ceil(box.x + box.w) - 1);
+        const by1 = Math.min(imgH - 1, Math.ceil(box.y + box.h) - 1);
+        const bw = Math.max(8, bx1 - bx0 + 1);
+        const bh = Math.max(10, by1 - by0 + 1);
+        const cx = bx0 + bw * 0.5;
+        const cy = by0 + bh * 0.5;
         const cosA = Math.cos(angleRad);
         const sinA = Math.sin(angleRad);
-        const out = new Uint8ClampedArray(bw * bh * 4);
-        for (let oy = 0; oy < bh; oy++) {
-            const dy = oy - bh * 0.5 + 0.5;
-            for (let ox = 0; ox < bw; ox++) {
-                const dx = ox - bw * 0.5 + 0.5;
+        const absC = Math.abs(cosA);
+        const absS = Math.abs(sinA);
+        // Expand rotation buffer to full rotated bounding box so wide/foreshortened
+        // Classic seat cards never clip off top/bottom rank or suit corners!
+        const outW = Math.max(bw, Math.ceil(bw * absC + bh * absS));
+        const outH = Math.max(bh, Math.ceil(bw * absS + bh * absC));
+        const out = new Uint8ClampedArray(outW * outH * 4);
+        const cc = (config && config.colorCalib) || {};
+        const trimLumMin = Math.min(172, Math.max(140, (typeof cc.paperLumMin === 'number' ? cc.paperLumMin : 186) - 14));
+        const trimSatMax = Math.max(46, (typeof cc.paperSatMax === 'number' ? cc.paperSatMax : 38) + 8);
+        const feltGreenDelta = typeof cc.feltGreenDelta === 'number' ? cc.feltGreenDelta : 10;
+
+        let wx0 = outW, wy0 = outH, wx1 = -1, wy1 = -1;
+        let vx0 = outW, vy0 = outH, vx1 = -1, vy1 = -1;
+        for (let oy = 0; oy < outH; oy++) {
+            const dy = oy - outH * 0.5 + 0.5;
+            for (let ox = 0; ox < outW; ox++) {
+                const dx = ox - outW * 0.5 + 0.5;
                 const sx = cx + dx * cosA - dy * sinA;
                 const sy = cy + dx * sinA + dy * cosA;
-                const di = (oy * bw + ox) * 4;
-                if (sx >= 0 && sx <= imgW - 1 && sy >= 0 && sy <= imgH - 1) {
+                const di = (oy * outW + ox) * 4;
+                if (sx >= bx0 && sx <= bx1 && sy >= by0 && sy <= by1) {
                     const ix = Math.floor(sx), iy = Math.floor(sy);
-                    const ix1 = Math.min(imgW - 1, ix + 1), iy1 = Math.min(imgH - 1, iy + 1);
+                    const ix1 = Math.min(bx1, ix + 1), iy1 = Math.min(by1, iy + 1);
                     const fx = sx - ix, fy = sy - iy;
                     const i00 = (iy * imgW + ix) * 4;
                     const i10 = (iy * imgW + ix1) * 4;
                     const i01 = (iy1 * imgW + ix) * 4;
                     const i11 = (iy1 * imgW + ix1) * 4;
-                    for (let c = 0; c < 3; c++) {
-                        const v = (rgba[i00 + c] * (1 - fx) + rgba[i10 + c] * fx) * (1 - fy) +
-                                  (rgba[i01 + c] * (1 - fx) + rgba[i11 + c] * fx) * fy;
-                        out[di + c] = Math.round(v);
+                    const r = Math.round((rgba[i00] * (1 - fx) + rgba[i10] * fx) * (1 - fy) +
+                                         (rgba[i01] * (1 - fx) + rgba[i11] * fx) * fy);
+                    const g = Math.round((rgba[i00 + 1] * (1 - fx) + rgba[i10 + 1] * fx) * (1 - fy) +
+                                         (rgba[i01 + 1] * (1 - fx) + rgba[i11 + 1] * fx) * fy);
+                    const b = Math.round((rgba[i00 + 2] * (1 - fx) + rgba[i10 + 2] * fx) * (1 - fy) +
+                                         (rgba[i01 + 2] * (1 - fx) + rgba[i11 + 2] * fx) * fy);
+                    out[di] = r; out[di + 1] = g; out[di + 2] = b; out[di + 3] = 255;
+                    if (ox < vx0) vx0 = ox;
+                    if (ox > vx1) vx1 = ox;
+                    if (oy < vy0) vy0 = oy;
+                    if (oy > vy1) vy1 = oy;
+                    if (!(g > r + feltGreenDelta && g > b + 6) && isWhitePaper(r, g, b, trimLumMin, trimSatMax)) {
+                        if (ox < wx0) wx0 = ox;
+                        if (ox > wx1) wx1 = ox;
+                        if (oy < wy0) wy0 = oy;
+                        if (oy > wy1) wy1 = oy;
                     }
-                    out[di + 3] = 255;
                 } else {
-                    out[di] = 30; out[di + 1] = 60; out[di + 2] = 40; out[di + 3] = 255;
+                    // Pure green-felt padding outside rotated source box (ignored by felt & white filters)
+                    out[di] = 20; out[di + 1] = 90; out[di + 2] = 40; out[di + 3] = 255;
                 }
             }
         }
-        // Trim outer felt corners left by rotating an axis-aligned bounding box
-        let wx0 = bw, wy0 = bh, wx1 = -1, wy1 = -1;
-        for (let y = 0; y < bh; y++) {
-            for (let x = 0; x < bw; x++) {
-                const i = (y * bw + x) * 4;
-                if (isWhitePaper(out[i], out[i + 1], out[i + 2], 172, 46)) {
-                    if (x < wx0) wx0 = x;
-                    if (x > wx1) wx1 = x;
-                    if (y < wy0) wy0 = y;
-                    if (y > wy1) wy1 = y;
-                }
-            }
-        }
+        // Trim outer felt corners left by rotating an axis-aligned bounding box (keep 1px pad for edge ink)
+        let tx0 = 0, ty0 = 0, tx1 = outW - 1, ty1 = outH - 1;
         if (wx1 - wx0 >= 8 && wy1 - wy0 >= 10) {
-            const tw = wx1 - wx0 + 1, th = wy1 - wy0 + 1;
+            tx0 = Math.max(vx0 <= vx1 ? vx0 : 0, wx0 - 1);
+            ty0 = Math.max(vy0 <= vy1 ? vy0 : 0, wy0 - 1);
+            tx1 = Math.min(vx0 <= vx1 ? vx1 : outW - 1, wx1 + 1);
+            ty1 = Math.min(vy0 <= vy1 ? vy1 : outH - 1, wy1 + 1);
+        } else if (vx1 - vx0 >= 8 && vy1 - vy0 >= 10) {
+            tx0 = vx0; ty0 = vy0; tx1 = vx1; ty1 = vy1;
+        }
+        const tw = tx1 - tx0 + 1, th = ty1 - ty0 + 1;
+        if (tx0 > 0 || ty0 > 0 || tw !== outW || th !== outH) {
             const trimmed = new Uint8ClampedArray(tw * th * 4);
             for (let y = 0; y < th; y++) {
-                const srcOff = ((wy0 + y) * bw + wx0) * 4;
+                const srcOff = ((ty0 + y) * outW + tx0) * 4;
                 const dstOff = y * tw * 4;
                 trimmed.set(out.subarray(srcOff, srcOff + tw * 4), dstOff);
             }
             return { rgba: trimmed, w: tw, h: th };
         }
-        return { rgba: out, w: bw, h: bh };
+        return { rgba: out, w: outW, h: outH };
     }
 
     // -----------------------------------------------------------------------
@@ -799,13 +825,15 @@
         let y1 = Math.min(imgH - 1, Math.ceil(box.y + box.h) - 1);
         let localExcl = excludeBox;
 
+        let appliedDeskewAngle = 0;
         if (Math.abs(deskewAngle) >= 0.055) {
-            const rot = deskewRgbaPatch(rgba, imgW, imgH, box, deskewAngle);
+            const rot = deskewRgbaPatch(rgba, imgW, imgH, box, deskewAngle, cfg);
             localRgba = rot.rgba;
             lw = rot.w;
             lh = rot.h;
             x0 = 0; y0 = 0; x1 = lw - 1; y1 = lh - 1;
             localExcl = null;
+            appliedDeskewAngle = deskewAngle;
         }
 
         const rw = x1 - x0 + 1;
@@ -991,7 +1019,7 @@
         // (e.g. sliding a 5♦, 10♦, 3♥, or 9♣ into the center Hole) is NEVER mistaken for red or black card ink,
         // allowing automatic 180° fallback to the unobstructed bottom-right corner — while strictly NEVER firing
         // on clean cards' interior blurred red digits, warm paper, or dark brown table felt!
-        const isPhysicalZone = (zoneKey === 'hole' || zoneKey === 'dealerFelt' || zoneKey === 'seat');
+        const isPhysicalZone = (zoneKey === 'hole' || zoneKey === 'dealerFelt' || zoneKey === 'seat' || zoneKey === 'playerArc');
         const skinOccluded = sharedScratch.u8('ef_skin', area);
         let skinCount = 0;
         let topLeftSkinCount = 0;
@@ -1147,7 +1175,7 @@
         const minInk = typeof o.minInk === 'number' ? o.minInk : 12.0;
         if (!o.forceExtract && totalInk < minInk) return null;
 
-        const redRatio = totalInk > 1e-4 ? (redInk / totalInk) : 0;
+        let redRatio = totalInk > 1e-4 ? (redInk / totalInk) : 0;
         const redThresh = typeof cc.redRatioRed === 'number' ? cc.redRatioRed : 0.38;
         const blkThresh = typeof cc.redRatioBlack === 'number' ? cc.redRatioBlack : 0.24;
         let color = null;
@@ -1395,16 +1423,76 @@
         }
         blobs.sort((a, b) => (a.by0 - b.by0) || (a.bx0 - b.bx0));
 
+        // When an explicit user/zone anchor is drawn over a card overlapped by an opposite-color
+        // neighbor (common on fanned Classic 7-Seat hands, e.g. black 10♠ overlapped by red K♥),
+        // determine ink color directly inside the explicit anchor box(es) so dark/red glyphs
+        // aren't suppressed by the overlapping neighbor card's ink color or skin mask.
+        let explicitTargetColor = color;
+        let explicitColorStats = null;
+        const hasExpRankAnchor = !!(zoneAnchor && Array.isArray(zoneAnchor.rank) && zoneAnchor.rank.length === 4);
+        const hasExpSuitAnchor = !!(zoneAnchor && Array.isArray(zoneAnchor.suit) && zoneAnchor.suit.length === 4);
+        if (hasExpRankAnchor || hasExpSuitAnchor) {
+            let expRed = 0, expBlk = 0;
+            const scanExpAnchor = (arr) => {
+                const ex0 = Math.max(0, Math.min(rw - 2, Math.floor(arr[0] * rw)));
+                const ey0 = Math.max(0, Math.min(rh - 2, Math.floor(arr[1] * rh)));
+                const ex1 = Math.min(rw - 1, Math.max(ex0 + 1, Math.ceil((arr[0] + arr[2]) * rw) - 1));
+                const ey1 = Math.min(rh - 1, Math.max(ey0 + 1, Math.ceil((arr[1] + arr[3]) * rh) - 1));
+                for (let ly = ey0; ly <= ey1; ly++) {
+                    const y = y0 + ly;
+                    for (let lx = ex0; lx <= ex1; lx++) {
+                        const x = x0 + lx;
+                        const p = ly * rw + lx;
+                        const idx = (y * lw + x) * 4;
+                        const r = localRgba[idx], g = localRgba[idx + 1], b = localRgba[idx + 2];
+                        if (g > r + feltGreenDelta && g > b + 6) continue;
+                        if (isGoldCoinOrSparkle(r, g, b)) continue;
+                        const lum = lums[p];
+                        const maxGB = g > b ? g : b;
+                        const redness = r - maxGB;
+                        const mx = r > maxGB ? r : maxGB;
+                        const mn = r < g ? (r < b ? r : b) : (g < b ? g : b);
+                        const sat = mx > 0 ? (mx - mn) / mx : 0;
+                        if (r >= redMinR && redness >= rednessMin && sat >= redSatMin && lum < redLumMax) {
+                            expRed += Math.min(1.0, Math.max(0.35, (redness - (rednessMin - 10)) / redNormDenom));
+                        } else if (lum <= darkInkCutoff && redness < rednessMin - 4) {
+                            expBlk += Math.min(1.0, Math.max(0.25, (paperLum - lum) / Math.max(36, paperLum - 28)));
+                        }
+                    }
+                }
+            };
+            if (hasExpRankAnchor) scanExpAnchor(zoneAnchor.rank);
+            if (hasExpSuitAnchor) scanExpAnchor(zoneAnchor.suit);
+            const expTot = expRed + expBlk;
+            if (expTot >= 3.0) {
+                const expRatio = expRed / expTot;
+                if (expRatio >= redThresh) {
+                    explicitTargetColor = 'R';
+                    explicitColorStats = {
+                        color: 'R',
+                        redInk: expRed,
+                        blackInk: expBlk,
+                        redRatio: expRatio,
+                        colorConf: Math.min(0.999, 0.58 + (expRatio - redThresh) / Math.max(0.15, 1 - redThresh) * 0.42)
+                    };
+                } else if (expRatio <= blkThresh) {
+                    explicitTargetColor = 'B';
+                    explicitColorStats = {
+                        color: 'B',
+                        redInk: expRed,
+                        blackInk: expBlk,
+                        redRatio: expRatio,
+                        colorConf: Math.min(0.999, 0.58 + (blkThresh - expRatio) / Math.max(0.10, blkThresh) * 0.42)
+                    };
+                }
+            }
+        }
+
         // Helper used only when an explicit user/zone anchor box covers edge-touching ink
-        // that cardInterior clipped off (e.g., top-edge rank digits or bottom-edge stacked pips).
+        // that cardInterior clipped off (e.g., top-edge rank digits or bottom-edge stacked pips),
+        // or when an overlapping neighbor card polluted the whole-patch ink color.
         const sampleExplicitPixel = (lx, ly, allowAnyInk) => {
             const p = ly * rw + lx;
-            if (cardInterior[p]) {
-                return {
-                    ink: bin[p] ? Math.max(0.70, inkMap[p]) : (inkMap[p] * 0.40),
-                    chr: redChromaMap[p]
-                };
-            }
             const x = x0 + lx, y = y0 + ly;
             const idx = (y * lw + x) * 4;
             const r = localRgba[idx], g = localRgba[idx + 1], b = localRgba[idx + 2];
@@ -1418,13 +1506,13 @@
             const sat = mx > 0 ? (mx - mn) / mx : 0;
             const isRedPx = (r >= redMinR && redness >= rednessMin && sat >= redSatMin && lum < redLumMax);
             const isBlkPx = (lum <= inkLumCutoff && redness < rednessMin);
-            if ((color === 'R' || allowAnyInk) && isRedPx) {
+            if ((explicitTargetColor === 'R' || allowAnyInk) && isRedPx) {
                 return {
                     ink: Math.min(1.0, Math.max(0.65, (redness - (rednessMin - 10)) / redNormDenom)),
                     chr: Math.min(1.0, redness / Math.max(55, 95 * dimScale))
                 };
             }
-            if ((color === 'B' || allowAnyInk) && isBlkPx) {
+            if ((explicitTargetColor === 'B' || allowAnyInk) && isBlkPx) {
                 const w = Math.min(1.0, Math.max(0.25, (paperLum - lum) / Math.max(36, paperLum - 28)));
                 const strong = lum <= binBlkCut;
                 return {
@@ -1432,7 +1520,7 @@
                     chr: Math.max(-1.0, (redness - 10) / 50)
                 };
             }
-            return { ink: 0, chr: color === 'R' ? Math.min(1.0, redness / Math.max(55, 95 * dimScale)) : Math.max(-1.0, (redness - 10) / 50) };
+            return { ink: 0, chr: explicitTargetColor === 'R' ? Math.min(1.0, redness / Math.max(55, 95 * dimScale)) : Math.max(-1.0, (redness - 10) / 50) };
         };
 
         // --- A. Locate Rank Sub-Box & Extract 20x24 Rank Features ---
@@ -1867,6 +1955,14 @@
             }
         }
 
+        if (explicitColorStats && (usedExplicitRankAnchor || usedExplicitSuitAnchor)) {
+            color = explicitColorStats.color;
+            redInk = explicitColorStats.redInk;
+            blackInk = explicitColorStats.blackInk;
+            redRatio = explicitColorStats.redRatio;
+            colorConf = explicitColorStats.colorConf;
+        }
+
         // Compute geometric suit features on suit16x16
         const rowW = new Float32Array(16);
         let topMass = 0, suitMass = 0;
@@ -1953,9 +2049,24 @@
         }
         const appearanceHash = normalizeVec(app12);
 
+        let patchRgba = null;
+        if (o.includePatchRgba) {
+            if (x0 === 0 && y0 === 0 && rw === lw && rh === lh) {
+                patchRgba = new Uint8ClampedArray(localRgba);
+            } else {
+                patchRgba = new Uint8ClampedArray(rw * rh * 4);
+                for (let ly = 0; ly < rh; ly++) {
+                    const srcOff = ((y0 + ly) * lw + x0) * 4;
+                    patchRgba.set(localRgba.subarray(srcOff, srcOff + rw * 4), ly * rw * 4);
+                }
+            }
+        }
+
         return {
             rw,
             rh,
+            deskewAngle: appliedDeskewAngle,
+            patchRgba,
             color,
             colorConf,
             redInk,
@@ -5608,6 +5719,10 @@
                 }
             }
         }
+        // Only estimate vertical-axis tilt when the white card silhouette is clearly taller than wide;
+        // perspective-foreshortened wider-than-tall cards (u20 >= u02) would otherwise flip the PCA
+        // major axis ~90° and falsely spin upright/tilted cards by ±49°!
+        if (u02 <= u20 * 1.15) return 0;
         const theta = 0.5 * Math.atan2(2 * u11, u20 - u02);
         let dev = theta - (theta >= 0 ? Math.PI * 0.5 : -Math.PI * 0.5);
         if (dev > Math.PI * 0.5) dev -= Math.PI;
@@ -5681,7 +5796,8 @@
 
         const evalSub = (box, pcaAngle, seatEst) => {
             const nomAngle = isDealer ? 0 : (typeof o.fixedAngleRad === 'number' ? o.fixedAngleRad : seatNominalAngleRad(seatEst, cfg));
-            const deskewAngle = Math.abs(pcaAngle) > 0.06 ? pcaAngle : nomAngle;
+            const usePca = !isDealer && Math.abs(pcaAngle) > 0.06 && Math.abs(pcaAngle - nomAngle) <= 0.30;
+            const deskewAngle = usePca ? pcaAngle : nomAngle;
             const feats = extractCardFeatures(rgba, w, h, box, Object.assign({}, o, {
                 config: cfg,
                 modelType: 'classic',
@@ -5695,6 +5811,10 @@
                 cards.push(Object.assign({
                     box,
                     feats,
+                    deskewAngle: feats.deskewAngle || 0,
+                    cropRgba: feats.patchRgba || null,
+                    cropW: feats.patchRgba ? feats.rw : 0,
+                    cropH: feats.patchRgba ? feats.rh : 0,
                     seatEstimate: isDealer ? null : seatEst
                 }, cls));
             }

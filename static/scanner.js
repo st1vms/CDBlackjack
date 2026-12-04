@@ -1265,17 +1265,23 @@
             } else {
                 if (cfg.zones.dealerFelt) {
                     const dz = extractZonePixels(gameRect, cfg.zones.dealerFelt, zoneCanvas, zoneCtx, 280);
-                    const resD = classicTracker.stepZone('dealerFelt', dz.rgba, dz.w, dz.h, dz.refGameW, dz.refGameH, nowMs, opts);
+                    const resD = classicTracker.stepZone('dealerFelt', dz.rgba, dz.w, dz.h, dz.refGameW, dz.refGameH, nowMs, Object.assign({ includePatchRgba: true }, opts));
                     for (const c of resD.emitted) {
-                        emitConfirmedCard(c, 'dealer', makeThumbnailDataUrl(zoneCanvas, c.box));
+                        const thumbUrl = (c.cropRgba && c.cropW && c.cropH)
+                            ? makeThumbnailFromRgba(c.cropRgba, c.cropW, c.cropH)
+                            : makeThumbnailDataUrl(zoneCanvas, c.box);
+                        emitConfirmedCard(c, 'dealer', thumbUrl);
                     }
                 }
                 if (cfg.zones.playerArc) {
                     const pz = extractZonePixels(gameRect, cfg.zones.playerArc, zoneCanvas, zoneCtx, 640);
-                    const resP = classicTracker.stepZone('playerArc', pz.rgba, pz.w, pz.h, pz.refGameW, pz.refGameH, nowMs, opts);
+                    const resP = classicTracker.stepZone('playerArc', pz.rgba, pz.w, pz.h, pz.refGameW, pz.refGameH, nowMs, Object.assign({ includePatchRgba: true }, opts));
                     if (resP.cleared && syncMode === 'paired') flushPairedQueueToShoe();
                     for (const c of resP.emitted) {
-                        emitConfirmedCard(c, 'seat', makeThumbnailDataUrl(zoneCanvas, c.box));
+                        const thumbUrl = (c.cropRgba && c.cropW && c.cropH)
+                            ? makeThumbnailFromRgba(c.cropRgba, c.cropW, c.cropH)
+                            : makeThumbnailDataUrl(zoneCanvas, c.box);
+                        emitConfirmedCard(c, 'seat', thumbUrl);
                     }
                 }
             }

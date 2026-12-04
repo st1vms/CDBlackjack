@@ -1844,7 +1844,7 @@
             const readyCnt = (st.syncMode === 'confirm' && Array.isArray(st.confirmQueue))
                 ? st.confirmQueue.filter(q => !!q.rank).length : 0;
             $('btnConfirmAllQueue').disabled = readyCnt === 0;
-            $('btnConfirmAllQueue').textContent = readyCnt > 0 ? `Confirm All (${readyCnt} · ⇧C)` : 'Confirm All (⇧C)';
+            $('btnConfirmAllQueue').textContent = readyCnt > 0 ? `Confirm All (${readyCnt} · ⇧↵)` : 'Confirm All (⇧↵)';
             $('btnConfirmAllQueue').style.display = st.syncMode === 'confirm' ? 'inline-block' : 'none';
         }
         if ($('btnTier4Suit')) $('btnTier4Suit').classList.toggle('active', !st.colorOnlyMode);
@@ -1869,7 +1869,7 @@
                 strip.innerHTML = `<span class="scanner-empty-hint">${
                     !st.streaming
                         ? 'Click "Select Source" to scan, or open "Train Model ↗" to train persistent Rank + Suit recognition.'
-                        : `Auto Queue live — detected cards auto-update stats immediately (click ✕/⊘ to cancel &amp; revert, edit Rank/Suit inline, Shift+C to clear strip)${lastTxt}.`
+                        : `Auto Queue live — detected cards auto-update stats immediately (click ✕/⊘ to cancel &amp; revert, edit Rank/Suit inline, Shift+Enter to clear strip)${lastTxt}.`
                 }</span>`;
                 return;
             }
@@ -2306,11 +2306,14 @@
     });
 
     window.addEventListener('keydown', (event) => {
-        if (event.target && (event.target.tagName === 'INPUT' || event.target.tagName === 'TEXTAREA' || event.target.tagName === 'SELECT')) {
-            return;
-        }
         const key = event.key;
         const code = event.code;
+        const isShiftEnter = (key === 'Enter' || code === 'NumpadEnter') && event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey;
+        if (event.target && (event.target.tagName === 'INPUT' || event.target.tagName === 'TEXTAREA' || event.target.tagName === 'SELECT')) {
+            if (!(isShiftEnter && event.target.classList && event.target.classList.contains('sc-rank-sel'))) {
+                return;
+            }
+        }
 
         if (key === 'Escape') {
             const modal = $('scannerModal');
@@ -2357,13 +2360,22 @@
             submitHotkeyOutcome('loss');
             return;
         }
-        if ((key === 'c' || key === 'C') && !event.ctrlKey && !event.metaKey && !event.altKey) {
+        if (isShiftEnter) {
             if (window.BJScanner && window.BJScanner.getState) {
                 const st = window.BJScanner.getState();
                 if (st.syncMode === 'confirm' && st.confirmQueue && st.confirmQueue.length > 0) {
                     event.preventDefault();
-                    if (event.shiftKey) window.BJScanner.confirmAllQueue();
-                    else window.BJScanner.confirmNextInQueue();
+                    window.BJScanner.confirmAllQueue();
+                    return;
+                }
+            }
+        }
+        if ((key === 'c' || key === 'C') && !event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey) {
+            if (window.BJScanner && window.BJScanner.getState) {
+                const st = window.BJScanner.getState();
+                if (st.syncMode === 'confirm' && st.confirmQueue && st.confirmQueue.length > 0) {
+                    event.preventDefault();
+                    window.BJScanner.confirmNextInQueue();
                     return;
                 }
             }
@@ -2412,7 +2424,7 @@
                 toggleAutoFlow();
                 return;
             }
-            if (key === 'n' || key === 'N' || key === 'Enter' || code === 'NumpadEnter') {
+            if (key === 'n' || key === 'N' || ((key === 'Enter' || code === 'NumpadEnter') && !event.shiftKey)) {
                 event.preventDefault();
                 if (window.BJScanner) window.BJScanner.onRoundBoundary();
                 send({ type: 'round_end' });

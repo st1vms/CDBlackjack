@@ -65,7 +65,8 @@
     };
 
     let profiles = {};
-    let activeProfileName = 'Default';
+    let activeProfileName = 'Evo Default';
+    let profileNameDirty = false;
 
     // Offscreen scratch canvases (reused across frames — zero DOM churn)
     const holeCanvas = document.createElement('canvas');
@@ -136,6 +137,9 @@
                 if (['confirm', 'paired', 'auto'].includes(s.syncMode)) syncMode = s.syncMode;
                 if (typeof s.colorOnlyMode === 'boolean') colorOnlyMode = s.colorOnlyMode;
                 if (typeof s.logCorrections === 'boolean') logCorrections = s.logCorrections;
+                if (typeof s.activeProfileName === 'string' && s.activeProfileName.trim()) {
+                    activeProfileName = s.activeProfileName.trim().slice(0, 32);
+                }
             }
         } catch (_) {}
         try {
@@ -149,7 +153,8 @@
             localStorage.setItem(STORAGE_UI_SETTINGS_KEY, JSON.stringify({
                 syncMode,
                 colorOnlyMode,
-                logCorrections
+                logCorrections,
+                activeProfileName
             }));
         } catch (_) {}
     }
@@ -1584,6 +1589,7 @@
         const modal = document.getElementById('scannerModal');
         if (!modal) return;
         calibOpen = true;
+        profileNameDirty = false;
         modal.style.display = 'flex';
         dockLiveVideoElement();
         updateLiveMonitorDiagnostics();
@@ -1598,6 +1604,30 @@
         calibOpen = false;
         calibDrag = null;
         dockLiveVideoElement();
+    }
+
+    function syncProfileControls(forceInputSync) {
+        const profSel = document.getElementById('calibProfileSelect');
+        const profInp = document.getElementById('calibProfileName');
+        const names = Object.keys(profiles);
+        if (profSel) {
+            profSel.innerHTML = '';
+            const placeholder = document.createElement('option');
+            placeholder.value = '';
+            placeholder.textContent = `-- Saved Profiles (${names.length}) --`;
+            profSel.appendChild(placeholder);
+            for (const n of names) {
+                const opt = document.createElement('option');
+                opt.value = n;
+                opt.textContent = n;
+                profSel.appendChild(opt);
+            }
+            profSel.value = Object.prototype.hasOwnProperty.call(profiles, activeProfileName) ? activeProfileName : '';
+        }
+        if (profInp && (forceInputSync || (!profileNameDirty && document.activeElement !== profInp))) {
+            profInp.value = activeProfileName;
+            if (forceInputSync) profileNameDirty = false;
+        }
     }
 
     function syncModalControls() {
@@ -1616,12 +1646,7 @@
                 ? 'Step 1: Drag over the 16:9 player or game iframe (or click "Auto-Detect Player" / "Snap 16:9"). Saved persistently per preset.'
                 : 'Step 2: Adjust scan zones. Live Rank + Suit detections from your trained model highlight automatically.';
         }
-        const profSel = document.getElementById('calibProfileSelect');
-        if (profSel) {
-            const names = Object.keys(profiles);
-            profSel.innerHTML = `<option value="">-- Saved Profiles (${names.length}) --</option>` +
-                names.map(n => `<option value="${n.replace(/"/g, '&quot;')}" ${n === activeProfileName ? 'selected' : ''}>${n}</option>`).join('');
-        }
+        syncProfileControls(false);
         updateFileTransportUi();
     }
 
@@ -1955,8 +1980,9 @@
     }
 
     function saveProfile(name) {
-        const clean = String(name || 'Custom').trim().slice(0, 32) || 'Custom';
+        const clean = String(name || activeProfileName || 'Evo Default').trim().slice(0, 32) || 'Evo Default';
         activeProfileName = clean;
+        profileNameDirty = false;
         const cfg = activeConfig();
         profiles[clean] = {
             presetMode,
@@ -1964,6 +1990,8 @@
             zones: JSON.parse(JSON.stringify(cfg.zones))
         };
         try { localStorage.setItem(STORAGE_PROFILES_KEY, JSON.stringify(profiles)); } catch (_) {}
+        saveLocalUiSettings();
+        syncProfileControls(true);
         persistConfigToServer(presetMode);
         notifyUi();
     }
@@ -1972,9 +2000,21 @@
         const p = profiles[name];
         if (!p) return false;
         activeProfileName = name;
+        profileNameDirty = false;
         const cfg = activeConfig();
-        if (Array.isArray(p.gameCrop)) cfg.gameCrop = p.gameCrop.slice();
-        if (p.zones) Object.assign(cfg.zones, JSON.parse(JSON.stringify(p.zones)));
+        if (Array.isArray(p.gameCrop) && p.gameCrop.length === 4) {
+            cfg.gameCrop = p.gameCrop.slice();
+        }
+        if (p.zones && typeof p.zones === 'object') {
+            const cloned = JSON.parse(JSON.stringify(p.zones));
+            for (const k of Object.keys(cloned)) {
+                if (Object.prototype.hasOwnProperty.call(cfg.zones, k)) {
+                    cfg.zones[k] = cloned[k];
+                }
+            }
+        }
+        saveLocalUiSettings();
+        syncProfileControls(true);
         persistConfigToServer(presetMode);
         infiniteTracker.reset();
         classicTracker.reset(true);
@@ -2134,14 +2174,29 @@
             captureEmptyClassicFeltNow();
             renderCalibrationPreview();
         });
+        const inpProf = document.getElementById('calibProfileName');
+        if (inpProf) {
+            inpProf.addEventListener('input', () => {
+                profileNameDirty = true;
+            });
+            inpProf.addEventListener('keydown', (e) => {
+                if (e.key === 'Enter' || e.code === 'NumpadEnter') {
+                    e.preventDefault();
+                    saveProfile(inpProf.value.trim() || activeProfileName);
+                }
+            });
+        }
         if (btnSaveProf) btnSaveProf.addEventListener('click', () => {
             const inp = document.getElementById('calibProfileName');
             saveProfile(inp && inp.value.trim() ? inp.value.trim() : activeProfileName);
-            syncModalControls();
         });
         if (selProf) selProf.addEventListener('change', () => {
-            if (selProf.value) { loadProfile(selProf.value); renderCalibrationPreview(); }
+            if (selProf.value) {
+                loadProfile(selProf.value);
+                renderCalibrationPreview();
+            }
         });
+        syncProfileControls(true);
         if (btnVidPP) btnVidPP.addEventListener('click', () => {
             if (sourceType !== 'file' || !videoEl) return;
             if (videoEl.paused || paused) { paused = false; videoEl.play().catch(() => {}); }

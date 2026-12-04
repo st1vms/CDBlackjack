@@ -104,7 +104,7 @@ vanilla-JS frontend — no external runtime dependencies.
 | `U` or `.` / `,` | Undo last card globally |
 | `Z` / `X` | Mark round **Played** (resets skip counter) / **Skipped** (increments anti-kick skip counter) |
 | `W` / `L` | Settle round **Won** (`+Round Bet`) / **Lost** (`−Round Bet`) — auto-adjusts bankroll & unlocks next bet suggestion |
-| `C` / `Shift+C` | Confirm next (`C`) or all (`Shift+C`) queued Rank+Suit scanner detections |
+| `C` / `Shift+Enter` | Confirm next (`C`) or all (`Shift+Enter`) queued Rank+Suit scanner detections |
 | `V` / `Shift+V` | Dismiss queued scan (`V` = duplicate, `Shift+V` = log `NOT A CARD` negative to Trainer Inbox) |
 | `Esc` | Clear pinned dealer column highlight in Strategy Grid |
 | `N` or `Enter` | End round (clears hands, keeps depleted shoe) |

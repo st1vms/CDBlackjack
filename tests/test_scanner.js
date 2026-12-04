@@ -3140,6 +3140,115 @@ function testInfiniteBottomPipFlipAaBorderAndCausalHoleDedup(ctx) {
     console.log('  [PASS] Infinite bottom-left 180° pip flip, AA top-border rank bridge immunity & causal Hole->Player rank-mismatch dedup verified');
 }
 
+function testGlossyFingernailSkinAndHoleFingerLiftAntiDup(ctx) {
+    const { infCfg, hydratedInf } = ctx;
+    const cfg = JSON.parse(JSON.stringify(infCfg));
+    cfg.tracker.holeConfirmFrames = 2;
+    cfg.tracker.holeEmitDelayMs = 1200;
+    cfg.tracker.holeDedupWindowMs = 4500;
+    cfg.tracker.minBoxConf = 0.50;
+
+    // Helper: draw 180°-rotated rank glyph at bottom-right
+    const stampInvertedRank = (rgba, w, h, x0, y0, rank, scale, col) => {
+        const tmp = createRgba(w, h, [255, 255, 255]);
+        stampRank(tmp, w, h, x0, y0, rank, scale, col);
+        const rw = (rank === '10' ? 9 : 5) * scale;
+        const rh = 7 * scale;
+        for (let dy = 0; dy < rh; dy++) {
+            for (let dx = 0; dx < rw; dx++) {
+                const si = ((y0 + rh - 1 - dy) * w + (x0 + rw - 1 - dx)) * 4;
+                if (tmp[si] < 245 || tmp[si + 1] < 245 || tmp[si + 2] < 245) {
+                    const ti = ((y0 + dy) * w + (x0 + dx)) * 4;
+                    rgba[ti] = tmp[si]; rgba[ti + 1] = tmp[si + 1]; rgba[ti + 2] = tmp[si + 2]; rgba[ti + 3] = 255;
+                }
+            }
+        }
+    };
+
+    // --- 26A: Glossy pink manicured fingernail over top-left of Q♦ must be masked AND must NOT leak down felt edge to bottom-right Q ---
+    {
+        const w = 96, h = 74;
+        // Warm brown studio felt around card (previously caused BFS to crawl around felt edge into bottom-right Q!)
+        const buf = createRgba(w, h, [110, 82, 74]);
+        // Slightly warm studio card paper (lum ~222)
+        fillRect(buf, w, h, 10, 0, 76, 58, [238, 220, 220]);
+        // 1px warm-brown anti-aliased transition border around left, right, bottom of card
+        fillRect(buf, w, h, 9, 0, 1, 59, [152, 118, 118]);
+        fillRect(buf, w, h, 86, 0, 1, 59, [152, 118, 118]);
+        fillRect(buf, w, h, 9, 58, 78, 1, [152, 118, 118]);
+
+        // Dealer finger entering from top border (y=0..18) + bright glossy pink fingernail tip (y=19..27)
+        fillRect(buf, w, h, 22, 0, 24, 19, [218, 148, 149]);
+        fillRect(buf, w, h, 26, 19, 18, 7, [246, 196, 202]); // bright glossy pink nail (lum=211 > paperLum-6!)
+        fillRect(buf, w, h, 24, 26, 20, 3, [216, 174, 180]); // pink nail rim (redness=36, whiteMask-like!)
+
+        // Top-right ♦, bottom-left ♦, and unobstructed 180°-rotated bottom-right Q
+        stampSuitPip(buf, w, h, 70, 11, 6.2, 'D', [215, 34, 42]);
+        stampSuitPip(buf, w, h, 24, 45, 6.2, 'D', [215, 34, 42]);
+        stampInvertedRank(buf, w, h, 64, 40, 'Q', 2, [215, 34, 42]);
+
+        const feat = M.extractCardFeatures(buf, w, h, { x: 0, y: 0, w, h }, { config: cfg, zoneKey: 'hole' });
+        assert(feat && feat.rankBox, '26A: Q♦ with glossy pink fingernail must extract features');
+        assert(feat.skinCount > 100 && feat.topLeftSkinFrac >= 0.14,
+            `26A: Glossy fingernail must be detected as top-left skin (skinCount=${feat.skinCount}, tlFrac=${feat.topLeftSkinFrac.toFixed(2)})`);
+        assert.strictEqual(feat.rankInverted, true,
+            `26A: Must fall back to clean bottom-right inverted Q (got rBox=${JSON.stringify(feat.rankBox)})`);
+        assert(feat.rankBox.x >= 0.50 && feat.rankBox.y >= 0.45,
+            `26A: rankBox must sit on bottom-right Q, NOT fingernail tip (got ${JSON.stringify(feat.rankBox)})`);
+        const pred = M.classifyCardFeatures(feat, hydratedInf, cfg, { keepLowConf: true });
+        assert.strictEqual(pred.rawRankGuess, 'Q', `26A: Finger-occluded Q♦ must classify as Q (got ${pred.rawRankGuess})`);
+        assert.strictEqual(pred.rawSuitGuess, 'D', `26A: Finger-occluded Q♦ must classify as D (got ${pred.rawSuitGuess})`);
+    }
+
+    // --- 26B: Finger-lift in-place Hole upgrade (same color+suit 10♦ -> Q♦ without leaving Hole must emit ONLY 1 card: Q♦!) ---
+    {
+        const tracker = M.createInfiniteSlotTracker(() => cfg, () => hydratedInf);
+        const hW = 90, hH = 76;
+        const emptyHole = createRgba(hW, hH, [34, 30, 26]);
+        const hole10D = createRgba(hW, hH, [34, 30, 26]);
+        drawInfiniteCard(hole10D, hW, hH, 16, 10, 56, 56, '10', 'D');
+        const holeQD = createRgba(hW, hH, [34, 30, 26]);
+        drawInfiniteCard(holeQD, hW, hH, 16, 10, 56, 56, 'Q', 'D');
+
+        let emits = [];
+        let t = 100;
+        // Frames 1-3: card locks in as 10♦ (simulating brief finger misread before finger lifts)
+        for (let f = 0; f < 4; f++) { emits.push(...tracker.stepHole(hole10D, hW, hH, t)); t += 45; }
+        // 240ms later, card NEVER left the Hole -> dealer lifts finger revealing crisp Q♦!
+        t += 240;
+        for (let f = 0; f < 4; f++) { emits.push(...tracker.stepHole(holeQD, hW, hH, t)); t += 45; }
+        // Card leaves Hole; advance past holeEmitDelayMs=1200 -> MUST emit ONLY 1 upgraded Q♦ (0 duplicates, no 10♦)!
+        for (let k = 0; k < 7; k++) { t += 260; emits.push(...tracker.stepHole(emptyHole, hW, hH, t)); }
+        assert.strictEqual(emits.length, 1, `26B: Finger-lift refinement 10♦ -> Q♦ must emit ONLY 1 card (got ${emits.map(c => c.rank + c.suit)})`);
+        assert.strictEqual(emits[0].rank, 'Q', `26B: Upgraded Hole card must be Q (got ${emits[0].rank})`);
+        assert.strictEqual(emits[0].suit, 'D', `26B: Upgraded Hole card suit must be D (got ${emits[0].suit})`);
+
+        // Also test uncommitted 1-frame 10♦ -> Q♦ transition (must NOT flush 10♦ as a separate card!)
+        tracker.reset();
+        emits = [];
+        t = 5000;
+        emits.push(...tracker.stepHole(hole10D, hW, hH, t)); t += 45;
+        for (let f = 0; f < 4; f++) { emits.push(...tracker.stepHole(holeQD, hW, hH, t)); t += 45; }
+        for (let k = 0; k < 7; k++) { t += 260; emits.push(...tracker.stepHole(emptyHole, hW, hH, t)); }
+        assert.strictEqual(emits.length, 1, `26B-uncommitted: 1-frame 10♦ -> Q♦ must emit ONLY 1 card (got ${emits.map(c => c.rank + c.suit)})`);
+        assert.strictEqual(emits[0].rank, 'Q', `26B-uncommitted: Expected Q, got ${emits[0].rank}`);
+
+        // Non-regression: genuine rapid back-to-back distinct suit/color (10♦ -> 5♠) STILL emits BOTH cards!
+        tracker.reset();
+        emits = [];
+        const hole5S = createRgba(hW, hH, [34, 30, 26]);
+        drawInfiniteCard(hole5S, hW, hH, 16, 10, 56, 56, '5', 'S');
+        t = 10000;
+        for (let f = 0; f < 4; f++) { emits.push(...tracker.stepHole(hole10D, hW, hH, t)); t += 45; }
+        t += 260;
+        for (let f = 0; f < 5; f++) { emits.push(...tracker.stepHole(hole5S, hW, hH, t)); t += 45; }
+        for (let k = 0; k < 8; k++) { t += 260; emits.push(...tracker.stepHole(emptyHole, hW, hH, t)); }
+        assert.strictEqual(emits.length, 2, `26B-nonreg: Distinct rapid 10♦ -> 5♠ must still emit 2 cards (got ${emits.map(c => c.rank + c.suit)})`);
+    }
+
+    console.log('  [PASS] Glossy pink fingernail skin mask (no felt-border leak) & Hole finger-lift in-place upgrade verified');
+}
+
 async function main() {
     console.log('=== Running Scanner Vision, ML, Anti-Duplicate & Persistence Suite ===');
     testExportsAndFeatureExtraction();
@@ -3148,6 +3257,7 @@ async function main() {
     testBettingPhaseHoleSuppression(ctx);
     testSplitHandShearAndDimmedPeer(ctx);
     testInfiniteBottomPipFlipAaBorderAndCausalHoleDedup(ctx);
+    testGlossyFingernailSkinAndHoleFingerLiftAntiDup(ctx);
     await testBackgroundLiveFrameBridge();
 
     const srvArgIdx = process.argv.indexOf('--server-url');

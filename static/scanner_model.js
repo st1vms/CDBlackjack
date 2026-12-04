@@ -383,11 +383,11 @@
         if (r < 112) return false;
         const maxGB = g > b ? g : b;
         const redness = r - maxGB;
-        if (redness < 32 || redness > 88) return false;
+        if (redness < 30 || redness > 88) return false;
         const lum = 0.299 * r + 0.587 * g + 0.114 * b;
-        if (lum < 86 || lum > 205) return false;
+        if (lum < 86 || lum > 224) return false;
         if (g < r * 0.50 || b < r * 0.42) return false;
-        if (g < b - 10) return false;
+        if (g < b - 14) return false;
         return true;
     }
 
@@ -1010,18 +1010,18 @@
             }
             if (wX1 < wX0) { wX0 = 0; wY0 = 0; wX1 = rw - 1; wY1 = rh - 1; }
 
-            // Seed ONLY from dealer fingers entering across the top, left, or right outer border
-            // (never the bottom border where clean Hole cards frequently have clipped inverted red digits!)
+            // Seed ONLY from dealer fingers entering across the top or upper left/right outer borders
+            // (never the lower half where clean Hole cards have bottom-right inverted red digits or brown felt edges!)
             const sqx = sharedScratch.i32('ef_sqx', area);
             const sqy = sharedScratch.i32('ef_sqy', area);
             let sHead = 0, sTail = 0;
+            const sideSeedMaxY = wY0 + Math.round((wY1 - wY0) * 0.45);
             for (let ly = 0; ly < rh; ly++) {
                 const isTopBorder = (ly <= 2);
-                const isBotBorder = (ly >= rh - 3);
+                if (!isTopBorder && ly > sideSeedMaxY) continue;
                 const y = y0 + ly;
                 for (let lx = 0; lx < rw; lx++) {
                     if (!isTopBorder && lx > 1 && lx < rw - 2) continue;
-                    if (isBotBorder && !isTopBorder) continue;
                     const p = ly * rw + lx;
                     if (whiteMask[p]) continue;
                     const idx = (y * lw + (x0 + lx)) * 4;
@@ -1036,25 +1036,36 @@
             if (sTail >= minBorderSeeds) {
                 skinCount = sTail;
                 // 8-connected BFS flood-fill from verified border-entering finger skin into contiguous
-                // skin + pale-pink fingernail/tip pixels (stops dead at crisp white paper, deep crimson
-                // ink G/R < 0.52 or redness > 88, and dark black ink R < 112).
+                // fleshy skin + bright glossy pink fingernails/tips.
+                // Stay bounded to the upper ~62% of the card height and strictly inside [wX0+3, wX1-3]
+                // below row 4 so the flood NEVER crawls down the exterior card-to-felt brown border and
+                // corrupts the clean bottom-right inverted rank corner!
+                const maxFloodY = Math.min(rh, wY0 + Math.round(Math.max(12, wY1 - wY0) * 0.62));
+                const innerX0 = Math.min(rw - 1, wX0 + 3);
+                const innerX1 = Math.max(0, wX1 - 3);
                 const sdx = [-1, 0, 1, -1, 1, -1, 0, 1];
                 const sdy = [-1, -1, -1, 0, 0, 1, 1, 1];
                 while (sHead < sTail) {
                     const cx = sqx[sHead], cy = sqy[sHead]; sHead++;
                     for (let d = 0; d < 8; d++) {
                         const nx = cx + sdx[d], ny = cy + sdy[d];
-                        if (nx < 0 || nx >= rw || ny < 0 || ny >= rh) continue;
+                        if (nx < 0 || nx >= rw || ny < 0 || ny >= maxFloodY) continue;
+                        if (ny > 4 && (nx < innerX0 || nx > innerX1)) continue;
                         const np = ny * rw + nx;
-                        if (skinOccluded[np] || whiteMask[np]) continue;
+                        if (skinOccluded[np]) continue;
                         const idx = ((y0 + ny) * lw + (x0 + nx)) * 4;
                         const r = localRgba[idx], g = localRgba[idx + 1], b = localRgba[idx + 2];
                         const maxGB = g > b ? g : b;
                         const redness = r - maxGB;
-                        const isContiguousSkin = isDealerFingerSkin(r, g, b) ||
-                            (r >= 112 && g >= r * 0.52 && b >= r * 0.44 && g >= b - 12 &&
-                             redness >= 12 && redness <= 88 && lums[np] < paperLum - 6);
-                        if (isContiguousSkin) {
+                        const isFlesh = !whiteMask[np] && isDealerFingerSkin(r, g, b);
+                        // Bright glossy pink fingernails (e.g. [244,196,200], [205,167,174]) can exceed paperLum
+                        // or pass whiteMask while still having redness 22..82 and high G/R, B/R ratios;
+                        // clean white card paper stops at redness < 22 and crimson card ink stops at g < 0.64*r!
+                        const isGlossyNail = (r >= 165 && g >= r * 0.64 && b >= r * 0.62 &&
+                            g >= b - 14 && redness >= 22 && redness <= 82);
+                        const isWarmTip = (!whiteMask[np] && r >= 132 && g >= r * 0.54 && b >= r * 0.48 &&
+                            g >= b - 14 && redness >= 22 && redness <= 88 && lums[np] < paperLum - 4);
+                        if (isFlesh || isGlossyNail || isWarmTip) {
                             skinOccluded[np] = 1;
                             skinCount++;
                             sqx[sTail] = nx; sqy[sTail] = ny; sTail++;
@@ -1944,6 +1955,8 @@
             rankHoleCount,
             rankInverted,
             suitInverted,
+            skinCount,
+            topLeftSkinFrac,
             rank20x24,
             suit16x16,
             rankFeat,
@@ -6007,11 +6020,30 @@
                     holeState.bestCard = null;
                 }
 
-                // Back-to-back distinct card replacement:
-                //   (a) If an UNCOMMITTED card was in the Hole and a clearly different crisp card arrives
-                //       (e.g. rapid Card 1 -> <180ms gap -> Card 2), flush Card 1 first and start Card 2 cleanly!
-                //   (b) If a COMMITTED card was in the Hole and a clearly different card arrives before
-                //       holeEmptyClearMs elapsed, unlock after 2 consistent frames instead of swallowing Card 2!
+                // Helper to cast clean 4-suit/13-rank votes using rawSuitGuess/rawRankGuess so
+                // threshold-fallback 'R'/'B' tokens NEVER split voteShare and poison 4-suit confidence!
+                const castHoleVote = (cardObs, wgt) => {
+                    const skinScale = (cardObs.feats && cardObs.feats.skinCount > 0) ? 0.55 : 1.0;
+                    const effWgt = wgt * skinScale;
+                    holeState.colorVotes[cardObs.color] = (holeState.colorVotes[cardObs.color] || 0) + effWgt;
+                    const voteSuit = SUITS.includes(cardObs.rawSuitGuess) ? cardObs.rawSuitGuess : cardObs.suit;
+                    const voteSuitConf = cardObs.pipConf || cardObs.suitConf || 0.7;
+                    if (voteSuit) addVote(holeState.suitVotes, voteSuit, effWgt, voteSuitConf);
+                    const voteRank = cardObs.rank || cardObs.rawRankGuess || '';
+                    if (voteRank) addVote(holeState.rankVotes, voteRank, effWgt, cardObs.rankConf || 0.6);
+                    const obsScore = effWgt * (0.5 + (cardObs.rankConf || 0) + voteSuitConf);
+                    if (!holeState.bestCard || obsScore > (holeState.bestCard._qScore || 0)) {
+                        holeState.bestCard = Object.assign({ _wgt: effWgt, _qScore: obsScore }, cardObs);
+                    }
+                };
+
+                // Back-to-back distinct card replacement vs. same-card finger-lift refinement:
+                //   (a) Uncommitted card: only flush Card 1 on genuine color/suit change (e.g. 5♠ -> 9♥).
+                //       If rank changes on the SAME color & suit (e.g. finger lifts revealing Q♦ after 10♦),
+                //       NEVER flush the finger-occluded frame as a separate card!
+                //   (b) Committed card: if still waiting in pendingHoleEmits and the card NEVER left the Hole,
+                //       upgrade the pending entry IN-PLACE on same-color/same-suit rank reveal instead of
+                //       unlocking and emitting a duplicate card!
                 const isCrispObs = !!(obs.card && obs.card.rank &&
                     (obs.card.rankConf || 0) >= 0.78 &&
                     (obs.card.pipConf || obs.card.suitConf || 0) >= 0.78);
@@ -6019,10 +6051,14 @@
                     (mot.meanDiff <= holeMotionVoteMax || isCrispObs)) {
                     const prevB = holeState.bestCard;
                     const diffColorB = !!(obs.card.color && prevB.color && obs.card.color !== prevB.color);
+                    const prevSuitB = SUITS.includes(prevB.rawSuitGuess) ? prevB.rawSuitGuess : prevB.suit;
+                    const curSuitB = SUITS.includes(obs.card.rawSuitGuess) ? obs.card.rawSuitGuess : obs.card.suit;
+                    const diffStrongSuitB = !!(SUITS.includes(prevSuitB) && SUITS.includes(curSuitB) && prevSuitB !== curSuitB &&
+                        (obs.card.pipConf || obs.card.suitConf || 0) >= 0.82 && (prevB.pipConf || prevB.suitConf || 0) >= 0.82);
                     const diffStrongRankB = !!(obs.card.rank && prevB.rank &&
                         (obs.card.rankConf || 0) >= 0.78 && (prevB.rankConf || 0) >= 0.78 &&
                         obs.card.rank !== prevB.rank);
-                    if (diffColorB || diffStrongRankB) {
+                    if (diffColorB || diffStrongSuitB) {
                         if (nowMs >= holeSuppressUntilMs) {
                             const flushed = finalizeHole(true);
                             if (flushed) emitted.push(flushed);
@@ -6036,15 +6072,38 @@
                         holeState.colorVotes = { R: 0, B: 0 };
                         holeState.bestCard = null;
                         holeState.pendingRef = null;
+                    } else if (diffStrongRankB) {
+                        const prevHadSkinB = !!(prevB.feats && prevB.feats.skinCount > 0);
+                        const curHasSkinB = !!(obs.card.feats && obs.card.feats.skinCount > 0);
+                        if (prevHadSkinB && !curHasSkinB) {
+                            // Finger just lifted off the same card -> discard occluded votes & lock cleanly onto crisp card!
+                            holeState.firstSeenMs = nowMs;
+                            holeState.validFrames = 0;
+                            holeState.diffStreak = 0;
+                            holeState.rankVotes = {};
+                            holeState.suitVotes = {};
+                            holeState.colorVotes = { R: 0, B: 0 };
+                            holeState.bestCard = null;
+                        }
                     }
                 } else if (holeState.committed && obs.card && holeState.lastCommitCard &&
                     (nowMs - holeState.lastCommitMs) >= 200 && (mot.meanDiff <= holeMotionVoteMax || isCrispObs)) {
                     const prevC = holeState.lastCommitCard;
                     const diffColor = !!(obs.card.color && prevC.color && obs.card.color !== prevC.color);
+                    const prevSuitC = SUITS.includes(prevC.rawSuitGuess) ? prevC.rawSuitGuess : prevC.suit;
+                    const curSuitC = SUITS.includes(obs.card.rawSuitGuess) ? obs.card.rawSuitGuess : obs.card.suit;
+                    const diffStrongSuit = !!(SUITS.includes(prevSuitC) && SUITS.includes(curSuitC) && prevSuitC !== curSuitC &&
+                        (obs.card.pipConf || obs.card.suitConf || 0) >= 0.82 && (prevC.pipConf || prevC.suitConf || 0) >= 0.82);
                     const diffStrongRank = !!(obs.card.rank && prevC.rank &&
                         (obs.card.rankConf || 0) >= 0.78 && (prevC.rankConf || 0) >= 0.78 &&
                         obs.card.rank !== prevC.rank);
-                    if (diffColor || diffStrongRank) {
+                    const pendingStillWaiting = !!(holeState.pendingRef && pendingHoleEmits.includes(holeState.pendingRef));
+                    const prevHadSkin = !!(prevC.feats && prevC.feats.skinCount > 0);
+                    const curHasSkin = !!(obs.card.feats && obs.card.feats.skinCount > 0);
+                    const isSameCardRefinement = !diffColor && !diffStrongSuit && diffStrongRank &&
+                        pendingStillWaiting && ((prevHadSkin && !curHasSkin) || (nowMs - holeState.lastCommitMs) < 950);
+
+                    if (diffColor || diffStrongSuit || (diffStrongRank && !isSameCardRefinement)) {
                         holeState.diffStreak++;
                         if (holeState.diffStreak >= 2) {
                             holeState.committed = false;
@@ -6057,27 +6116,31 @@
                             holeState.bestCard = null;
                             holeState.pendingRef = null;
                         }
+                    } else if (isSameCardRefinement) {
+                        holeState.diffStreak++;
+                        if (holeState.diffStreak >= 2) {
+                            // Upgrade waiting pendingHoleEmits entry in-place to the clearer finger-free card!
+                            const wgt = (obs.card.clarity || 100) / (1.0 + Math.min(mot.meanDiff, 24) * 0.25);
+                            holeState.rankVotes = {};
+                            holeState.suitVotes = {};
+                            holeState.colorVotes = { R: 0, B: 0 };
+                            holeState.bestCard = null;
+                            castHoleVote(obs.card, wgt);
+                            const upgraded = buildHoleAggCard();
+                            if (upgraded) {
+                                holeState.pendingRef.card = upgraded;
+                                holeState.lastCommitCard = upgraded;
+                                holeState.lastCommitColor = upgraded.color;
+                                if (upgraded.appearanceHash) holeState.lastCommitHash = upgraded.appearanceHash;
+                            }
+                            holeState.diffStreak = 0;
+                        }
                     } else {
                         holeState.diffStreak = 0;
                     }
                 } else {
                     holeState.diffStreak = 0;
                 }
-
-                // Helper to cast clean 4-suit/13-rank votes using rawSuitGuess/rawRankGuess so
-                // threshold-fallback 'R'/'B' tokens NEVER split voteShare and poison 4-suit confidence!
-                const castHoleVote = (cardObs, wgt) => {
-                    holeState.colorVotes[cardObs.color] = (holeState.colorVotes[cardObs.color] || 0) + wgt;
-                    const voteSuit = SUITS.includes(cardObs.rawSuitGuess) ? cardObs.rawSuitGuess : cardObs.suit;
-                    const voteSuitConf = cardObs.pipConf || cardObs.suitConf || 0.7;
-                    if (voteSuit) addVote(holeState.suitVotes, voteSuit, wgt, voteSuitConf);
-                    const voteRank = cardObs.rank || cardObs.rawRankGuess || '';
-                    if (voteRank) addVote(holeState.rankVotes, voteRank, wgt, cardObs.rankConf || 0.6);
-                    const obsScore = wgt * (0.5 + (cardObs.rankConf || 0) + voteSuitConf);
-                    if (!holeState.bestCard || obsScore > (holeState.bestCard._qScore || 0)) {
-                        holeState.bestCard = Object.assign({ _wgt: wgt, _qScore: obsScore }, cardObs);
-                    }
-                };
 
                 if (obs.card && !holeState.committed && (mot.meanDiff <= holeMotionVoteMax || isCrispObs)) {
                     holeState.validFrames++;

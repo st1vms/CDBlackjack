@@ -3249,6 +3249,146 @@ function testGlossyFingernailSkinAndHoleFingerLiftAntiDup(ctx) {
     console.log('  [PASS] Glossy pink fingernail skin mask (no felt-border leak) & Hole finger-lift in-place upgrade verified');
 }
 
+function testHalfEnteredHoleSuitAndSameRankRefinement(ctx) {
+    const { infCfg, hydratedInf } = ctx;
+    const cfg = JSON.parse(JSON.stringify(infCfg));
+    cfg.tracker.holeConfirmFrames = 2;
+    cfg.tracker.holeEmitDelayMs = 1200;
+    cfg.tracker.holeDedupWindowMs = 4500;
+    cfg.tracker.minBoxConf = 0.50;
+
+    // Helpers to stamp 180°-rotated rank and suit pip
+    const stampInvertedRank = (rgba, w, h, x0, y0, rank, scale, col) => {
+        const tmp = createRgba(w, h, [255, 255, 255]);
+        stampRank(tmp, w, h, x0, y0, rank, scale, col);
+        const rw = (rank === '10' ? 9 : 5) * scale;
+        const rh = 7 * scale;
+        for (let dy = 0; dy < rh; dy++) {
+            for (let dx = 0; dx < rw; dx++) {
+                const si = ((y0 + rh - 1 - dy) * w + (x0 + rw - 1 - dx)) * 4;
+                if (tmp[si] < 245 || tmp[si + 1] < 245 || tmp[si + 2] < 245) {
+                    const ti = ((y0 + dy) * w + (x0 + dx)) * 4;
+                    rgba[ti] = tmp[si]; rgba[ti + 1] = tmp[si + 1]; rgba[ti + 2] = tmp[si + 2]; rgba[ti + 3] = 255;
+                }
+            }
+        }
+    };
+    const stampInvertedPip = (rgba, w, h, cx, cy, radius, suit, col) => {
+        const tmp = createRgba(w, h, [255, 255, 255]);
+        stampSuitPip(tmp, w, h, cx, cy, radius, suit, col);
+        const r0 = Math.ceil(radius) + 1;
+        for (let dy = -r0; dy <= r0; dy++) {
+            for (let dx = -r0; dx <= r0; dx++) {
+                const sx = Math.round(cx - dx), sy = Math.round(cy - dy);
+                const tx = Math.round(cx + dx), ty = Math.round(cy + dy);
+                if (sx < 0 || sx >= w || sy < 0 || sy >= h || tx < 0 || tx >= w || ty < 0 || ty >= h) continue;
+                const si = (sy * w + sx) * 4;
+                if (tmp[si] < 245 || tmp[si + 1] < 245 || tmp[si + 2] < 245) {
+                    const ti = (ty * w + tx) * 4;
+                    rgba[ti] = tmp[si]; rgba[ti + 1] = tmp[si + 1]; rgba[ti + 2] = tmp[si + 2]; rgba[ti + 3] = 255;
+                }
+            }
+        }
+    };
+
+    // --- 27A: Half-entered physical Hole cards (Q♣ & 10♠) with grey center barcode + top-border speck ---
+    // Only bottom half of card is in the crop: inverted bottom-left pip sits at y≈0.40 (< 0.46!), paired with
+    // bottom-right inverted rank at y≈0.37. Must pick real bottom-left pip (suitInverted=true), NEVER the barcode!
+    for (const [rank, suit] of [['Q', 'C'], ['10', 'S']]) {
+        const w = 96, h = 62;
+        const buf = createRgba(w, h, [76, 66, 58]); // warm brown table felt
+        // Half-entered card entering from top (y=0..46), left/right margins on felt
+        fillRect(buf, w, h, 8, 0, 80, 46, [238, 236, 234]);
+        // Dealer fingertip sliding the card in from the top-left border (matches real half-entered Hole patches!)
+        fillRect(buf, w, h, 14, 0, 26, 15, [214, 146, 146]);
+        // Grey optical center barcode square at x≈0.46..0.56, y≈0.14..0.28 (previously mis-picked as suit pip!)
+        fillRect(buf, w, h, 44, 9, 10, 8, [145, 145, 148]);
+        // Small top-border noise speck at x≈0.45, y=1..5 (previously mis-picked on 10♠!)
+        fillRect(buf, w, h, 43, 1, 7, 5, [118, 118, 122]);
+        // Real 180°-inverted bottom-left suit pip at x≈24 (0.25*w), y≈31 (0.50*h -> by0≈0.40!)
+        stampInvertedPip(buf, w, h, 24, 31, 6.4, suit, [24, 26, 30]);
+        // Real 180°-inverted bottom-right rank paired horizontally with bottom-left pip (rCy ≈ 0.49*h!)
+        const rx0 = rank === '10' ? 56 : 64;
+        stampInvertedRank(buf, w, h, rx0, 24, rank, 2, [24, 26, 30]);
+
+        const feat = M.extractCardFeatures(buf, w, h, { x: 0, y: 0, w, h }, { config: cfg, zoneKey: 'hole' });
+        assert(feat && feat.rankBox && feat.suitBox, `27A: Half-entered ${rank}${suit} must extract rank+suit features`);
+        assert.strictEqual(feat.rankInverted, true, `27A: Half-entered ${rank}${suit} must use 180°-inverted bottom-right rank`);
+        assert.strictEqual(feat.suitInverted, true, `27A: Half-entered ${rank}${suit} bottom-left pip must be 180°-flipped`);
+        assert(feat.suitBox.x < 0.35 && feat.suitBox.y >= 0.32,
+            `27A: Half-entered ${rank}${suit} must lock onto bottom-left pip, NOT center barcode/speck (got sBox=${JSON.stringify(feat.suitBox)})`);
+        const pred = M.classifyCardFeatures(feat, hydratedInf, cfg, { keepLowConf: true });
+        assert.strictEqual(pred.rawRankGuess, rank, `27A: Half-entered ${rank}${suit} must classify rank=${rank} (got ${pred.rawRankGuess})`);
+        assert.strictEqual(pred.rawSuitGuess, suit, `27A: Half-entered ${rank}${suit} must classify suit=${suit} (got ${pred.rawSuitGuess})`);
+    }
+
+    // --- 27B: Same-rank suit-refinement in-place Hole upgrade (Q♠ -> Q♣ without leaving Hole = ONLY 1 card: Q♣!) ---
+    {
+        const tracker = M.createInfiniteSlotTracker(() => cfg, () => hydratedInf);
+        const hW = 90, hH = 76;
+        const emptyHole = createRgba(hW, hH, [34, 30, 26]);
+        const holeQS = createRgba(hW, hH, [34, 30, 26]);
+        drawInfiniteCard(holeQS, hW, hH, 16, 10, 56, 56, 'Q', 'S');
+        const holeQC = createRgba(hW, hH, [34, 30, 26]);
+        drawInfiniteCard(holeQC, hW, hH, 16, 10, 56, 56, 'Q', 'C');
+        const hole9C = createRgba(hW, hH, [34, 30, 26]);
+        drawInfiniteCard(hole9C, hW, hH, 16, 10, 56, 56, '9', 'C');
+
+        // 1) Committed pending upgrade: half-entered Q♠ locks in, 240ms later clearer Q♣ arrives -> upgrades in-place to 1 Q♣!
+        let emits = [];
+        let t = 100;
+        for (let f = 0; f < 4; f++) { emits.push(...tracker.stepHole(holeQS, hW, hH, t)); t += 45; }
+        t += 240;
+        for (let f = 0; f < 4; f++) { emits.push(...tracker.stepHole(holeQC, hW, hH, t)); t += 45; }
+        for (let k = 0; k < 7; k++) { t += 260; emits.push(...tracker.stepHole(emptyHole, hW, hH, t)); }
+        assert.strictEqual(emits.length, 1, `27B-1: Same-rank suit refinement Q♠ -> Q♣ must emit ONLY 1 card (got ${emits.map(c => c.rank + c.suit)})`);
+        assert.strictEqual(`${emits[0].rank}${emits[0].suit}`, 'QC', `27B-1: Upgraded Hole card must be QC (got ${emits[0].rank}${emits[0].suit})`);
+
+        // 2) Uncommitted 1-frame Q♠ -> Q♣ transition: must NOT flush Q♠ as a separate card!
+        tracker.reset();
+        emits = [];
+        t = 5000;
+        emits.push(...tracker.stepHole(holeQS, hW, hH, t)); t += 45;
+        for (let f = 0; f < 4; f++) { emits.push(...tracker.stepHole(holeQC, hW, hH, t)); t += 45; }
+        for (let k = 0; k < 7; k++) { t += 260; emits.push(...tracker.stepHole(emptyHole, hW, hH, t)); }
+        assert.strictEqual(emits.length, 1, `27B-2: Uncommitted 1-frame Q♠ -> Q♣ must emit ONLY 1 card (got ${emits.map(c => c.rank + c.suit)})`);
+        assert.strictEqual(`${emits[0].rank}${emits[0].suit}`, 'QC', `27B-2: Expected QC, got ${emits[0].rank}${emits[0].suit}`);
+
+        // 3) Post-emit resting card: Q♠ rests past holeEmitDelayMs=1200 (emits once), then clarifies to Q♣ without leaving -> NO duplicate!
+        tracker.reset();
+        emits = [];
+        t = 10000;
+        for (let f = 0; f < 4; f++) { emits.push(...tracker.stepHole(holeQS, hW, hH, t)); t += 45; }
+        t += 1300; // exceeds emitDelay=1200 while card stays in Hole
+        emits.push(...tracker.stepHole(holeQS, hW, hH, t)); t += 45;
+        for (let f = 0; f < 4; f++) { emits.push(...tracker.stepHole(holeQC, hW, hH, t)); t += 45; }
+        for (let k = 0; k < 7; k++) { t += 260; emits.push(...tracker.stepHole(emptyHole, hW, hH, t)); }
+        assert.strictEqual(emits.length, 1, `27B-3: Post-emit resting card Q♠ -> Q♣ without leaving Hole must NOT duplicate (got ${emits.map(c => c.rank + c.suit)})`);
+
+        // 4) Non-regression: rapid distinct same-color card (Q♠ -> 9♣, diff rank + diff suit) STILL emits BOTH cards!
+        tracker.reset();
+        emits = [];
+        t = 20000;
+        for (let f = 0; f < 4; f++) { emits.push(...tracker.stepHole(holeQS, hW, hH, t)); t += 45; }
+        t += 260;
+        for (let f = 0; f < 5; f++) { emits.push(...tracker.stepHole(hole9C, hW, hH, t)); t += 45; }
+        for (let k = 0; k < 8; k++) { t += 260; emits.push(...tracker.stepHole(emptyHole, hW, hH, t)); }
+        assert.strictEqual(emits.length, 2, `27B-4: Rapid distinct Q♠ -> 9♣ must still emit 2 cards (got ${emits.map(c => c.rank + c.suit)})`);
+
+        // 5) Non-regression: distinct Q♠ -> empty felt -> next deal Q♣ (>1.2s later) STILL emits BOTH cards!
+        tracker.reset();
+        emits = [];
+        t = 30000;
+        for (let f = 0; f < 4; f++) { emits.push(...tracker.stepHole(holeQS, hW, hH, t)); t += 45; }
+        for (let f = 0; f < 6; f++) { emits.push(...tracker.stepHole(emptyHole, hW, hH, t)); t += 210; } // 1.26s inter-card gap
+        for (let f = 0; f < 4; f++) { emits.push(...tracker.stepHole(holeQC, hW, hH, t)); t += 45; }
+        for (let k = 0; k < 8; k++) { t += 260; emits.push(...tracker.stepHole(emptyHole, hW, hH, t)); }
+        assert.strictEqual(emits.length, 2, `27B-5: Separated Q♠ -> empty -> Q♣ must still emit 2 cards (got ${emits.map(c => c.rank + c.suit)})`);
+    }
+
+    console.log('  [PASS] Half-entered Hole bottom-left pip selection (barcode/speck immunity) & same-rank suit-refinement anti-duplicate verified');
+}
+
 async function main() {
     console.log('=== Running Scanner Vision, ML, Anti-Duplicate & Persistence Suite ===');
     testExportsAndFeatureExtraction();
@@ -3258,6 +3398,7 @@ async function main() {
     testSplitHandShearAndDimmedPeer(ctx);
     testInfiniteBottomPipFlipAaBorderAndCausalHoleDedup(ctx);
     testGlossyFingernailSkinAndHoleFingerLiftAntiDup(ctx);
+    testHalfEnteredHoleSuitAndSameRankRefinement(ctx);
     await testBackgroundLiveFrameBridge();
 
     const srvArgIdx = process.argv.indexOf('--server-url');

@@ -1468,7 +1468,7 @@
             const brMinBh = (isPhysicalZone && skinCount > 0) ? Math.max(4, Math.round(rh * 0.10)) : Math.max(5, Math.round(rh * 0.12));
             for (const b of blobs) {
                 const cx = 0.5 * (b.bx0 + b.bx1), cy = 0.5 * (b.by0 + b.by1);
-                if (cx >= rw * 0.45 && cy >= rh * 0.48 && b.bh <= rh * 0.68 && !blobTouchesSkin(b)) {
+                if (cx >= rw * 0.45 && cy >= rh * 0.46 && b.bh <= rh * 0.68 && !blobTouchesSkin(b)) {
                     if (b.bx0 < brUnionX0) brUnionX0 = b.bx0;
                     if (b.bx1 > brUnionX1) brUnionX1 = b.bx1;
                     if (b.by0 < brUnionY0) brUnionY0 = b.by0;
@@ -1501,7 +1501,7 @@
                 let brScore = -1e9;
                 for (const b of blobs) {
                     const cx = 0.5 * (b.bx0 + b.bx1), cy = 0.5 * (b.by0 + b.by1);
-                    if (cx < rw * 0.45 || cy < rh * 0.48) continue;
+                    if (cx < rw * 0.45 || cy < rh * 0.46) continue;
                     if (b.bh < brMinBh || b.bh > rh * 0.68) continue;
                     const skinPen = blobTouchesSkin(b) ? -20 : 0;
                     const sc = b.by1 * 1.5 + b.bx1 * 1.2 + Math.min(18, b.bh) * 0.9 + skinPen;
@@ -1521,21 +1521,23 @@
             rankBlobCount = 1;
             rankHoleCount = primary.holes;
 
-            const primaryInTopHalf = (0.5 * (primary.by0 + primary.by1)) < rh * 0.50;
+            const primaryInTopHalf = (0.5 * (primary.by0 + primary.by1)) < rh * 0.50 &&
+                (isNarrowStrip || (0.5 * (primary.bx0 + primary.bx1)) < rw * 0.48);
             if (!primaryInTopHalf && isPhysicalZone && !isNarrowStrip) {
                 // Physical Hole/Classic bottom-right inverted rank corner:
                 // Reconstruct digits split into 2-3 nearby ink fragments by 4:2:0 video compression
                 // (e.g. '5', '8', '9', 'K', 'J') as well as inverted '10', while strictly excluding
-                // the bottom-left suit pip (< 42% width) and top-right suit pip (< 46% height)!
+                // the bottom-left suit pip (< 42% width) and top-right suit pip!
                 const merged = new Set([primary]);
                 const maxFragGapX = Math.max(3, Math.round(rw * 0.13));
                 const maxFragGapY = Math.max(3, Math.round(rh * 0.16));
+                const brMinY = Math.max(rh * 0.32, Math.min(rh * 0.46, primary.by0 - Math.max(4, Math.round(rh * 0.08))));
                 let changed = true;
                 while (changed) {
                     changed = false;
                     for (const nb of blobs) {
                         if (merged.has(nb) || blobTouchesSkin(nb)) continue;
-                        if (nb.bx0 < rw * 0.42 || nb.by0 < rh * 0.46) continue;
+                        if (nb.bx0 < rw * 0.42 || nb.by0 < brMinY) continue;
                         // Skip faint center barcode blobs sitting in the middle of physical Hole cards
                         if (nb.bx1 < rw * 0.58 && nb.by1 < rh * 0.62) continue;
                         const gapX = Math.max(0, Math.max(nb.bx0 - rx1, rx0 - nb.bx1));
@@ -1612,7 +1614,7 @@
             if (typeof o.rankFlip180 === 'boolean') {
                 rankInverted = o.rankFlip180;
             } else {
-                rankInverted = !o.noBottomFlip && !isNarrowStrip && (rCx >= rw * 0.48) && (rCy >= rh * 0.50);
+                rankInverted = !o.noBottomFlip && !isNarrowStrip && (rCx >= rw * 0.48) && (rCy >= rh * 0.44);
             }
             const pad = usedExplicitRankAnchor ? 0 : 1;
             const sx0 = Math.max(0, rankBox.x0 - pad);
@@ -1704,7 +1706,12 @@
             if (sx1 > sx0 && sy1 > sy0) {
                 suitBox = { x0: sx0, y0: sy0, x1: sx1, y1: sy1 };
                 usedExplicitSuitAnchor = true;
-                suitInverted = !o.noBottomFlip && (((sy0 + sy1) * 0.5) >= rh * (isInfiniteFourCorner ? 0.50 : 0.56));
+                const expSCx = (sx0 + sx1) * 0.5;
+                const expSCy = (sy0 + sy1) * 0.5;
+                suitInverted = !o.noBottomFlip && (
+                    expSCy >= rh * (isInfiniteFourCorner ? 0.50 : 0.56) ||
+                    (isInfiniteFourCorner && !isNarrowStrip && expSCx < rw * 0.48)
+                );
             }
         }
 
@@ -1735,10 +1742,20 @@
                 if (b.holes >= 2) continue;
 
                 let posScore = -10;
-                const rankInTopHalf = rankBox && (0.5 * (rankBox.y0 + rankBox.y1) < rh * 0.50);
-                // Case 1: Directly below rankBox (Classic index corner OR Infinite narrow strip!)
-                if (rankBox && b.by0 >= rankBox.y1 - 2 && b.by0 <= Math.min(rh * 0.72, rankBox.y1 + rankBox.y1 - rankBox.y0 + 18) &&
-                    Math.abs(0.5 * (b.bx0 + b.bx1) - 0.5 * (rankBox.x0 + rankBox.x1)) <= Math.max(8, rw * 0.28)) {
+                const bCx = 0.5 * (b.bx0 + b.bx1);
+                const bCy = 0.5 * (b.by0 + b.by1);
+                const rankCy = rankBox ? 0.5 * (rankBox.y0 + rankBox.y1) : 0;
+                const rankInTopHalf = rankBox && (rankCy < rh * 0.50);
+                // Case 0: Bottom-left 180°-inverted suit pip horizontally paired with bottom-right inverted rank
+                // (critical on half-entered physical Hole cards like Q♣ / 10♠ where the bottom row sits at y~0.36..0.46!)
+                const pairedBottomLeft = !isNarrowStrip && isInfiniteFourCorner && rankBox && rankInverted &&
+                    bCx < rw * 0.48 && b.bx1 <= rankBox.x0 + 4 &&
+                    Math.abs(bCy - rankCy) <= Math.max(8, rh * 0.22);
+                if (pairedBottomLeft) {
+                    posScore = 2.85;
+                } else if (rankBox && b.by0 >= rankBox.y1 - 2 && b.by0 <= Math.min(rh * 0.72, rankBox.y1 + rankBox.y1 - rankBox.y0 + 18) &&
+                    Math.abs(bCx - 0.5 * (rankBox.x0 + rankBox.x1)) <= Math.max(8, rw * 0.28)) {
+                    // Case 1: Directly below rankBox (Classic index corner OR Infinite narrow strip!)
                     posScore = 2.6;
                 } else if (isNarrowStrip && b.by0 >= rh * 0.38) {
                     posScore = 2.4;
@@ -1746,7 +1763,8 @@
                            (!rankInTopHalf || Math.abs(b.by0 - rankBox.y0) <= Math.max(5, rh * 0.16))) {
                     // Case 2a: True top-right upright corner pip (aligned with top-left rank)
                     posScore = 2.4;
-                } else if (!isNarrowStrip && b.bx0 <= rw * 0.48 && b.by0 >= rh * 0.46) {
+                } else if (!isNarrowStrip && b.bx0 <= rw * 0.48 &&
+                           (b.by0 >= rh * 0.46 || (isPhysicalZone && b.by0 >= rh * 0.34 && (rankInverted || skinCount > 0)))) {
                     // Case 3: Bottom-left inverted pip (preferred over mid-right intruder from overlapping Card #2!)
                     posScore = 2.1;
                 } else if (!isNarrowStrip && b.bx0 >= rw * 0.34 && b.by0 <= rh * 0.44) {
@@ -1758,9 +1776,13 @@
                 const holePen = b.holes === 1 ? -0.6 : 0;
                 const skinPipPen = blobTouchesSkin(b) ? -5.0 : 0;
                 const edgeSpeckPen = (!isNarrowStrip && (b.by0 <= 1 || b.bx0 <= 1 || b.bx1 >= rw - 2 || b.by1 >= rh - 2) && (b.area / cardArea) < 0.025) ? -1.8 : 0;
+                // Penalize faint grey optical center-barcode rectangles on half-entered physical Hole cards
+                const barcodePen = (isPhysicalZone && !isNarrowStrip &&
+                    bCx >= rw * 0.38 && bCx <= rw * 0.64 && bCy <= rh * 0.48 &&
+                    (b.area / cardArea) < 0.04 && (fill >= 0.76 || b.by0 <= 3)) ? -2.2 : 0;
                 const sqScore = 1.0 - Math.abs(aspect - idealPipAspect) * (isPhysicalZone ? 0.65 : 1.0);
                 const relAreaScore = Math.min(1.2, (b.area / cardArea) * 24);
-                const sc = posScore + sqScore + relAreaScore + holePen + skinPipPen + edgeSpeckPen;
+                const sc = posScore + sqScore + relAreaScore + holePen + skinPipPen + edgeSpeckPen + barcodePen;
                 if (sc > bestPipScore) {
                     bestPipScore = sc;
                     bestPip = b;
@@ -1769,11 +1791,12 @@
             if (bestPip) {
                 suitBox = { x0: bestPip.bx0, y0: bestPip.by0, x1: bestPip.bx1, y1: bestPip.by1 };
                 // On Evolution Infinite 4-corner cards (Dealer, Player, Hole), the bottom-left pip is
-                // ALWAYS 180° inverted (never an upright Classic vertical-index pip below top-left rank!).
-                // Not flipping pips whose top edge lands at y=0.48..0.54 turns ♣ into ♠ and ♥ into ♦!
+                // ALWAYS 180° inverted (both when pipCy >= 0.50*rh AND on half-entered Hole cards where
+                // the bottom-left pip sits in the left half pipCx < 0.48*rw!).
+                const pipCx = (bestPip.bx0 + bestPip.bx1) * 0.5;
                 const pipCy = (bestPip.by0 + bestPip.by1) * 0.5;
                 if (isInfiniteFourCorner) {
-                    suitInverted = !o.noBottomFlip && (pipCy >= rh * 0.50);
+                    suitInverted = !o.noBottomFlip && (pipCy >= rh * 0.50 || (!isNarrowStrip && pipCx < rw * 0.48));
                 } else {
                     // Classic 7-Seat: bottom-half pip (not immediately under top-left rank) is 180° inverted
                     const isDirectlyUnderRank = rankBox && bestPip.by0 <= (rankBox.y1 + Math.max(10, (rankBox.y1 - rankBox.y0) * 1.15)) && bestPip.by0 < rh * 0.55;
@@ -5975,11 +5998,17 @@
                     return null;
                 }
                 if (sinceLastCommit < holeCooldownMs) {
+                    const prevL = holeState.lastCommitCard;
+                    const clearlyDistinctCard = !!(prevL &&
+                        prevL.rank && card.rank && prevL.rank !== card.rank &&
+                        (prevL.rankConf || 0) >= 0.78 && (card.rankConf || 0) >= 0.78 &&
+                        SUITS.includes(prevL.suit) && SUITS.includes(card.suit) && prevL.suit !== card.suit &&
+                        (prevL.pipConf || prevL.suitConf || 0) >= 0.80 && (card.pipConf || card.suitConf || 0) >= 0.80);
                     const nccGate = Math.max(0.45, (tr.sameSlotNccMin || 0.60) - 0.12);
-                    const sameAppearance = holeState.lastCommitColor === card.color &&
+                    const sameAppearance = !clearlyDistinctCard && holeState.lastCommitColor === card.color &&
                         holeState.lastCommitHash && card.appearanceHash &&
                         nccScore(holeState.lastCommitHash, card.appearanceHash) >= nccGate;
-                    const sameIdentity = holeState.lastCommitCard && doesCardMatchHole(holeState.lastCommitCard, card, true);
+                    const sameIdentity = prevL && doesCardMatchHole(prevL, card, true);
                     if (sameAppearance || sameIdentity) {
                         return null;
                     }
@@ -6051,6 +6080,7 @@
                     (mot.meanDiff <= holeMotionVoteMax || isCrispObs)) {
                     const prevB = holeState.bestCard;
                     const diffColorB = !!(obs.card.color && prevB.color && obs.card.color !== prevB.color);
+                    const sameRankB = !!(obs.card.rank && prevB.rank && obs.card.rank === prevB.rank);
                     const prevSuitB = SUITS.includes(prevB.rawSuitGuess) ? prevB.rawSuitGuess : prevB.suit;
                     const curSuitB = SUITS.includes(obs.card.rawSuitGuess) ? obs.card.rawSuitGuess : obs.card.suit;
                     const diffStrongSuitB = !!(SUITS.includes(prevSuitB) && SUITS.includes(curSuitB) && prevSuitB !== curSuitB &&
@@ -6058,7 +6088,7 @@
                     const diffStrongRankB = !!(obs.card.rank && prevB.rank &&
                         (obs.card.rankConf || 0) >= 0.78 && (prevB.rankConf || 0) >= 0.78 &&
                         obs.card.rank !== prevB.rank);
-                    if (diffColorB || diffStrongSuitB) {
+                    if (diffColorB || (diffStrongSuitB && !sameRankB)) {
                         if (nowMs >= holeSuppressUntilMs) {
                             const flushed = finalizeHole(true);
                             if (flushed) emitted.push(flushed);
@@ -6072,11 +6102,13 @@
                         holeState.colorVotes = { R: 0, B: 0 };
                         holeState.bestCard = null;
                         holeState.pendingRef = null;
-                    } else if (diffStrongRankB) {
+                    } else if (diffStrongRankB || (sameRankB && diffStrongSuitB)) {
                         const prevHadSkinB = !!(prevB.feats && prevB.feats.skinCount > 0);
                         const curHasSkinB = !!(obs.card.feats && obs.card.feats.skinCount > 0);
-                        if (prevHadSkinB && !curHasSkinB) {
-                            // Finger just lifted off the same card -> discard occluded votes & lock cleanly onto crisp card!
+                        const clearlyFullCardB = (obs.card.clarity || 0) > (prevB.clarity || 0) * 1.25 ||
+                            ((obs.card.pipConf || obs.card.suitConf || 0) > (prevB.pipConf || prevB.suitConf || 0) + 0.05);
+                        if ((prevHadSkinB && !curHasSkinB) || (sameRankB && diffStrongSuitB && clearlyFullCardB)) {
+                            // Finger lifted or half-entered card slid fully in -> discard occluded votes & lock cleanly onto crisp card!
                             holeState.firstSeenMs = nowMs;
                             holeState.validFrames = 0;
                             holeState.diffStreak = 0;
@@ -6090,6 +6122,7 @@
                     (nowMs - holeState.lastCommitMs) >= 200 && (mot.meanDiff <= holeMotionVoteMax || isCrispObs)) {
                     const prevC = holeState.lastCommitCard;
                     const diffColor = !!(obs.card.color && prevC.color && obs.card.color !== prevC.color);
+                    const sameRankC = !!(obs.card.rank && prevC.rank && obs.card.rank === prevC.rank);
                     const prevSuitC = SUITS.includes(prevC.rawSuitGuess) ? prevC.rawSuitGuess : prevC.suit;
                     const curSuitC = SUITS.includes(obs.card.rawSuitGuess) ? obs.card.rawSuitGuess : obs.card.suit;
                     const diffStrongSuit = !!(SUITS.includes(prevSuitC) && SUITS.includes(curSuitC) && prevSuitC !== curSuitC &&
@@ -6100,10 +6133,17 @@
                     const pendingStillWaiting = !!(holeState.pendingRef && pendingHoleEmits.includes(holeState.pendingRef));
                     const prevHadSkin = !!(prevC.feats && prevC.feats.skinCount > 0);
                     const curHasSkin = !!(obs.card.feats && obs.card.feats.skinCount > 0);
-                    const isSameCardRefinement = !diffColor && !diffStrongSuit && diffStrongRank &&
-                        pendingStillWaiting && ((prevHadSkin && !curHasSkin) || (nowMs - holeState.lastCommitMs) < 950);
+                    // Same-card refinement while card NEVER left the Hole (e.g. finger lifts 10♦ -> Q♦, OR
+                    // half-entered card slides fully into view Q♠ -> Q♣): NEVER emit a duplicate card!
+                    const isSameCardRefinement = !diffColor && pendingStillWaiting &&
+                        ((prevHadSkin && !curHasSkin) || (nowMs - holeState.lastCommitMs) < 1100 || (sameRankC && diffStrongSuit)) &&
+                        ((!diffStrongSuit && diffStrongRank) || (sameRankC && diffStrongSuit));
+                    const suppressPostEmitSameCardDup = !diffColor && !pendingStillWaiting &&
+                        ((sameRankC && diffStrongSuit) || (prevHadSkin && !curHasSkin && !diffStrongSuit && diffStrongRank));
 
-                    if (diffColor || diffStrongSuit || (diffStrongRank && !isSameCardRefinement)) {
+                    if (diffColor ||
+                        (diffStrongSuit && !isSameCardRefinement && !suppressPostEmitSameCardDup) ||
+                        (diffStrongRank && !isSameCardRefinement && !suppressPostEmitSameCardDup)) {
                         holeState.diffStreak++;
                         if (holeState.diffStreak >= 2) {
                             holeState.committed = false;

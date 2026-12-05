@@ -3542,6 +3542,263 @@ function testClassic7LabelingPatchAlignmentAndDeskew() {
     console.log('  [PASS] Classic 7-Seat WYSIWYG deskewed patch alignment, non-clipping rotation, wide dealerFelt 0° guard & mixed-color explicit anchor verified');
 }
 
+function testClassic7BorderCleanupAndMultiAnglePiles() {
+    const clsCfg = M.createDefaultConfig('classic');
+
+    // Helper: stamp a rotated Classic card (with optional beveled AA border + inter-card shadow) onto a purple felt scene
+    const stampClassicCard = (scene, W, H, cx, cy, cw, ch, rank, suit, angleDeg, opts) => {
+        const o = opts || {};
+        const local = createRgba(cw, ch, [238, 240, 242]);
+        const isRed = (suit === 'H' || suit === 'D');
+        const ink = isRed ? [212, 34, 42] : [26, 26, 30];
+        stampRank(local, cw, ch, 4, 4, rank, 2, ink);
+        stampSuitPip(local, cw, ch, 10, 25, 4.8, suit, ink);
+        if (o.bevelBorder) {
+            for (let x = 0; x < cw; x++) {
+                const top = x * 4, bot = ((ch - 1) * cw + x) * 4;
+                local[top] = 132; local[top + 1] = 116; local[top + 2] = 122;
+                local[bot] = 132; local[bot + 1] = 116; local[bot + 2] = 122;
+            }
+            for (let y = 0; y < ch; y++) {
+                const l = (y * cw) * 4, r = (y * cw + cw - 1) * 4;
+                local[l] = 132; local[l + 1] = 116; local[l + 2] = 122;
+                local[r] = 132; local[r + 1] = 116; local[r + 2] = 122;
+            }
+        }
+        const rad = (angleDeg * Math.PI) / 180;
+        const cos = Math.cos(rad), sin = Math.sin(rad);
+        const radBox = Math.ceil(Math.hypot(cw, ch) * 0.5) + 4;
+        if (o.borderShadow) {
+            for (let dy = -radBox; dy <= radBox; dy++) {
+                for (let dx = -radBox; dx <= radBox; dx++) {
+                    const gx = Math.round(cx + dx), gy = Math.round(cy + dy);
+                    if (gx < 0 || gx >= W || gy < 0 || gy >= H) continue;
+                    const lx = dx * cos + dy * sin + cw * 0.5;
+                    const ly = -dx * sin + dy * cos + ch * 0.5;
+                    if (lx >= -2 && lx <= cw + 2 && ly >= -2 && ly <= ch + 2 && (lx < 0 || lx >= cw || ly < 0 || ly >= ch)) {
+                        const di = (gy * W + gx) * 4;
+                        if (scene[di] > 200 && scene[di + 1] > 200 && scene[di + 2] > 200) {
+                            scene[di] = o.borderShadow; scene[di + 1] = o.borderShadow; scene[di + 2] = o.borderShadow;
+                        }
+                    }
+                }
+            }
+        }
+        for (let dy = -radBox; dy <= radBox; dy++) {
+            for (let dx = -radBox; dx <= radBox; dx++) {
+                const gx = Math.round(cx + dx), gy = Math.round(cy + dy);
+                if (gx < 0 || gx >= W || gy < 0 || gy >= H) continue;
+                const lx = dx * cos + dy * sin + cw * 0.5;
+                const ly = -dx * sin + dy * cos + ch * 0.5;
+                if (lx >= 0 && lx < cw - 1 && ly >= 0 && ly < ch - 1) {
+                    const ix = Math.floor(lx), iy = Math.floor(ly);
+                    const fx = lx - ix, fy = ly - iy;
+                    const i00 = (iy * cw + ix) * 4, i10 = i00 + 4, i01 = i00 + cw * 4, i11 = i01 + 4;
+                    const di = (gy * W + gx) * 4;
+                    for (let c = 0; c < 3; c++) {
+                        scene[di + c] = Math.round(
+                            (local[i00 + c] * (1 - fx) + local[i10 + c] * fx) * (1 - fy) +
+                            (local[i01 + c] * (1 - fx) + local[i11 + c] * fx) * fy
+                        );
+                    }
+                    scene[di + 3] = 255;
+                }
+            }
+        }
+    };
+
+    // --- 1. Non-green (purple/burgundy + gold trim + beveled border) felt cleanup ---
+    {
+        // Sanity check isTableFeltColor: hits purple/green/brown-gold/blue felt, NEVER hits crimson red or neutral black ink
+        assert.strictEqual(M.isTableFeltColor(58, 28, 41, 38, 10), true, 'Purple/burgundy Evolution felt recognized');
+        assert.strictEqual(M.isTableFeltColor(127, 90, 40, 95, 10), true, 'Dark gold/brown table trim recognized');
+        assert.strictEqual(M.isTableFeltColor(22, 92, 46, 65, 10), true, 'Green table felt recognized');
+        assert.strictEqual(M.isTableFeltColor(26, 48, 96, 47, 10), true, 'Blue/navy table felt recognized');
+        assert.strictEqual(M.isTableFeltColor(205, 34, 42, 86, 10), false, 'Crimson red suit/rank ink NEVER masked as felt');
+        assert.strictEqual(M.isTableFeltColor(138, 44, 52, 73, 10), false, 'Darker crimson red ink NEVER masked as felt');
+        assert.strictEqual(M.isTableFeltColor(38, 36, 38, 37, 10), false, 'Neutral black card ink NEVER masked as felt');
+
+        // Render tilted 10♣ & Q♥ on dark purple Evolution felt with gold table trim and beveled border,
+        // and draw explicit Rank/Suit boxes that overshoot into the exterior purple felt + gold trim + card bevel!
+        for (const spec of [
+            { r: '10', s: 'C', col: 'B', deg: -24 },
+            { r: 'Q',  s: 'H', col: 'R', deg: 22 }
+        ]) {
+            const W = 160, H = 140;
+            // Clean upright reference on green felt (tight inside card)
+            const refScene = createRgba(W, H, [26, 98, 56]);
+            stampClassicCard(refScene, W, H, 80, 70, 56, 66, spec.r, spec.s, 0, { bevelBorder: false });
+            const refFeats = M.extractCardFeatures(refScene, W, H, { x: 52, y: 37, w: 56, h: 66 }, {
+                config: clsCfg, modelType: 'classic', zoneKey: 'seat', deskewAngle: 0, forceExtract: true
+            });
+            assert(refFeats, `Reference ${spec.r}${spec.s} extracted`);
+
+            // Dirty tilted scene: dark purple felt + gold trim stripe + beveled card border + overshooting explicit boxes
+            const scene = createRgba(W, H, [58, 28, 41]);
+            fillRect(scene, W, H, 0, 26, W, 16, [127, 90, 40]); // gold table trim right next to card edge!
+            fillRect(scene, W, H, 10, 44, 18, 8, [225, 224, 220]); // bright white felt lettering outside card!
+            stampClassicCard(scene, W, H, 80, 70, 56, 66, spec.r, spec.s, spec.deg, { bevelBorder: true });
+
+            const box = { x: 34, y: 20, w: 92, h: 100 };
+            const estRad = M.estimateClassicCardAngle(scene, W, H, box, 0, clsCfg);
+            const estDeg = (estRad * 180) / Math.PI;
+            assert(
+                Math.abs(estDeg - spec.deg) <= 3.5,
+                `estimateClassicCardAngle for ${spec.r}${spec.s} @ ${spec.deg}° must be within 3.5° (got ${estDeg.toFixed(1)}°)`
+            );
+
+            // Explicit boxes that deliberately overshoot the top-left border onto purple felt & gold trim
+            const feats = M.extractCardFeatures(scene, W, H, box, {
+                config: clsCfg, modelType: 'classic', zoneKey: 'seat', deskewAngle: estRad,
+                customAnchors: {
+                    rank: [0.00, 0.00, 0.44, 0.29],
+                    suit: [0.00, 0.28, 0.34, 0.28]
+                },
+                forceExtract: true
+            });
+            assert(feats, `Dirty purple-felt ${spec.r}${spec.s} extracted`);
+            assert.strictEqual(feats.color, spec.col, `Color preserved for ${spec.r}${spec.s} on purple+gold felt`);
+            const rankNcc = M.nccScore(M.normalizeVec(refFeats.rank20x24), M.normalizeVec(feats.rank20x24));
+            const suitNcc = M.nccScore(M.normalizeVec(refFeats.suit16x16), M.normalizeVec(feats.suit16x16));
+            assert(rankNcc >= 0.78, `Border-cleaned explicit Rank for ${spec.r}${spec.s} must match clean ref (NCC=${rankNcc.toFixed(3)})`);
+            assert(suitNcc >= 0.78, `Border-cleaned explicit Suit for ${spec.r}${spec.s} must match clean ref (NCC=${suitNcc.toFixed(3)})`);
+
+            // Also verify auto-detected extraction (no customAnchors) on purple felt + gold trim + beveled border!
+            const autoFeats = M.extractCardFeatures(scene, W, H, box, {
+                config: clsCfg, modelType: 'classic', zoneKey: 'seat', deskewAngle: estRad,
+                forceExtract: true
+            });
+            assert(autoFeats, `Auto-detected purple-felt ${spec.r}${spec.s} extracted`);
+            assert.strictEqual(autoFeats.color, spec.col, `Auto color preserved for ${spec.r}${spec.s}`);
+            const autoRankNcc = M.nccScore(M.normalizeVec(refFeats.rank20x24), M.normalizeVec(autoFeats.rank20x24));
+            const autoSuitNcc = M.nccScore(M.normalizeVec(refFeats.suit16x16), M.normalizeVec(autoFeats.suit16x16));
+            assert(autoRankNcc >= 0.78, `Auto-detected Rank for ${spec.r}${spec.s} on purple+gold felt must match clean ref (NCC=${autoRankNcc.toFixed(3)})`);
+            assert(autoSuitNcc >= 0.78, `Auto-detected Suit for ${spec.r}${spec.s} on purple+gold felt must match clean ref (NCC=${autoSuitNcc.toFixed(3)})`);
+
+            // Verify outer corner pixel (0,0) of rank20x24 is zero (no purple felt / bevel border pollution!)
+            assert(feats.rank20x24[0] < 0.05, `Rank top-left corner must be clean of felt/border dirt (got ${feats.rank20x24[0].toFixed(2)})`);
+            if (spec.r === '10') {
+                let leftM = 0, totM = 0;
+                for (let y = 0; y < 24; y++) {
+                    for (let x = 0; x < 20; x++) {
+                        const v = feats.rank20x24[y * 20 + x];
+                        totM += v;
+                        if (x < 9) leftM += v;
+                    }
+                }
+                assert(leftM / Math.max(1e-4, totM) >= 0.18, `Edge-near '1' of '10' must remain intact (leftFrac=${(leftM / Math.max(1e-4, totM)).toFixed(2)})`);
+            }
+        }
+    }
+
+    // --- 2. Multi-angle piled-card bounding box detection & per-card individual angles ---
+    const runPileCheck = (label, W, H, refW, refH, isDealer, specs, checks) => {
+        const scene = createRgba(W, H, [58, 28, 41]);
+        for (const c of specs) {
+            stampClassicCard(scene, W, H, c.cx, c.cy, c.cw, c.ch, c.r, c.s, c.ang, { borderShadow: c.sh || 0 });
+        }
+        const { solid } = M.buildClassicFeltSolidMask(scene, W, H, null, clsCfg);
+        const dets = M.detectClassicFeltZone(scene, W, H, refW, refH, solid, null, clsCfg, {
+            isDealerFelt: isDealer, keepLowConf: true, includePatchRgba: true
+        });
+        assert.strictEqual(
+            dets.length, specs.length,
+            `${label}: expected ${specs.length} cards, got ${dets.length} (${JSON.stringify(dets.map(d => d.box))})`
+        );
+        checks(dets);
+    };
+
+    // 2A. 2 cards piled at DIFFERENT angles (+28° & +4°) with dark shadow seam
+    runPileCheck('2-card diff-angle (+28°,+4°) w/ shadow', 260, 180, 960, 720, false, [
+        { cx: 100, cy: 100, cw: 46, ch: 60, r: 'K', s: 'S', ang: 28 },
+        { cx: 138, cy: 76,  cw: 46, ch: 60, r: '7', s: 'H', ang: 4, sh: 120 }
+    ], (dets) => {
+        const sorted = dets.slice().sort((a, b) => a.box.x - b.box.x);
+        const deg0 = (sorted[0].deskewAngle * 180) / Math.PI;
+        const deg1 = (sorted[1].deskewAngle * 180) / Math.PI;
+        assert(sorted[0].box.h >= 60, `Occluded Card 1 must keep full visible height (got ${sorted[0].box.h})`);
+        assert(Math.abs(deg0 - 28) <= 4.0, `Card 1 angle must match +28° within 4° (got ${deg0.toFixed(1)}°)`);
+        assert(Math.abs(deg1 - 4) <= 5.0, `Card 2 angle must match +4° within 5° (got ${deg1.toFixed(1)}°)`);
+        assert.strictEqual(sorted[0].color, 'B');
+        assert.strictEqual(sorted[1].color, 'R');
+    });
+
+    // 2B. 2 cards piled at DIFFERENT angles (-26° & +14°) with ZERO shadow seam (completely fused white)
+    runPileCheck('2-card diff-angle (-26°,+14°) ZERO shadow', 260, 180, 960, 720, false, [
+        { cx: 96,  cy: 100, cw: 46, ch: 60, r: 'Q', s: 'D', ang: -26 },
+        { cx: 140, cy: 78,  cw: 46, ch: 60, r: '4', s: 'C', ang: 14, sh: 0 }
+    ], (dets) => {
+        const sorted = dets.slice().sort((a, b) => a.box.x - b.box.x);
+        const deg0 = (sorted[0].deskewAngle * 180) / Math.PI;
+        const deg1 = (sorted[1].deskewAngle * 180) / Math.PI;
+        assert(Math.abs(deg0 - (-26)) <= 4.0, `Zero-shadow Card 1 must match -26° (got ${deg0.toFixed(1)}°)`);
+        assert(Math.abs(deg1 - 14) <= 4.0, `Zero-shadow Card 2 must match +14° (got ${deg1.toFixed(1)}°)`);
+        assert.strictEqual(sorted[0].color, 'R');
+        assert.strictEqual(sorted[1].color, 'B');
+    });
+
+    // 2C. 3 cards piled diagonally at 3 DIFFERENT angles (+26°, +12°, -5°), both WITH shadow & ZERO shadow
+    for (const sh of [130, 0]) {
+        runPileCheck(`3-card diff-angle (+26°,+12°,-5°) sh=${sh}`, 320, 200, 960, 720, false, [
+            { cx: 90,  cy: 122, cw: 46, ch: 60, r: '9', s: 'S', ang: 26 },
+            { cx: 130, cy: 96,  cw: 46, ch: 60, r: '5', s: 'H', ang: 12, sh },
+            { cx: 170, cy: 72,  cw: 46, ch: 60, r: 'A', s: 'C', ang: -5, sh }
+        ], (dets) => {
+            const sorted = dets.slice().sort((a, b) => a.box.x - b.box.x);
+            const expDegs = [26, 12, -5];
+            const expCols = ['B', 'R', 'B'];
+            for (let i = 0; i < 3; i++) {
+                const deg = (sorted[i].deskewAngle * 180) / Math.PI;
+                assert(
+                    Math.abs(deg - expDegs[i]) <= 4.5,
+                    `3-card pile (sh=${sh}) card ${i} angle must match ${expDegs[i]}° within 4.5° (got ${deg.toFixed(1)}°)`
+                );
+                assert.strictEqual(sorted[i].color, expCols[i], `3-card pile (sh=${sh}) card ${i} color`);
+            }
+        });
+    }
+
+    // 2D. 2 foreshortened wide cards (-22°, -6°) with subtle L=198 shadow (above paperLumMin=186!)
+    runPileCheck('2 foreshortened wide cards (-22°,-6°) subtle L=198', 260, 180, 960, 720, false, [
+        { cx: 100, cy: 102, cw: 58, ch: 40, r: '4', s: 'C', ang: -22 },
+        { cx: 132, cy: 78,  cw: 58, ch: 40, r: '8', s: 'H', ang: -6, sh: 198 }
+    ], (dets) => {
+        const sorted = dets.slice().sort((a, b) => a.box.x - b.box.x);
+        const deg0 = (sorted[0].deskewAngle * 180) / Math.PI;
+        const deg1 = (sorted[1].deskewAngle * 180) / Math.PI;
+        assert(Math.abs(deg0 - (-22)) <= 4.0, `Wide Card 1 angle must match -22° (got ${deg0.toFixed(1)}°)`);
+        assert(Math.abs(deg1 - (-6)) <= 4.0, `Wide Card 2 angle must match -6° (got ${deg1.toFixed(1)}°)`);
+        assert.strictEqual(sorted[0].color, 'B');
+        assert.strictEqual(sorted[1].color, 'R');
+    });
+
+    // 2E. Single wide foreshortened tilted card (64x42 @ +26°) with black 10♠: NEVER falsely split!
+    runPileCheck('Single wide foreshortened tilted card (64x42 @ +26°)', 200, 150, 960, 720, false, [
+        { cx: 100, cy: 75, cw: 64, ch: 42, r: '10', s: 'S', ang: 26 }
+    ], (dets) => {
+        const d = dets[0];
+        const deg = (d.deskewAngle * 180) / Math.PI;
+        assert(d.box.w >= 66 && d.box.h >= 56, `Single wide tilted card must keep full unsplit bbox (got ${d.box.w}x${d.box.h})`);
+        assert(Math.abs(deg - 26) <= 3.0, `Single wide tilted card angle must match +26° (got ${deg.toFixed(1)}°)`);
+        assert.strictEqual(d.color, 'B');
+    });
+
+    // 2F. 3-card horizontal dealerFelt fan: exact 3 boxes with 0° deskewAngle
+    runPileCheck('3-card horizontal dealerFelt fan', 240, 100, 960, 720, true, [
+        { cx: 70,  cy: 50, cw: 40, ch: 46, r: 'K', s: 'H', ang: 0 },
+        { cx: 100, cy: 50, cw: 40, ch: 46, r: '6', s: 'C', ang: 0, sh: 165 },
+        { cx: 130, cy: 50, cw: 40, ch: 46, r: '3', s: 'D', ang: 0, sh: 165 }
+    ], (dets) => {
+        const sorted = dets.slice().sort((a, b) => a.box.x - b.box.x);
+        assert.deepStrictEqual(sorted.map(d => d.color), ['R', 'B', 'R']);
+        for (const d of sorted) {
+            assert.strictEqual(d.deskewAngle, 0, `dealerFelt fan card must keep 0° deskew (got ${d.deskewAngle})`);
+        }
+    });
+
+    console.log('  [PASS] Classic 7-Seat border/purple-felt cleanup & multi-angle piled-card watershed segmentation verified');
+}
+
 async function main() {
     console.log('=== Running Scanner Vision, ML, Anti-Duplicate & Persistence Suite ===');
     testExportsAndFeatureExtraction();
@@ -3553,6 +3810,7 @@ async function main() {
     testGlossyFingernailSkinAndHoleFingerLiftAntiDup(ctx);
     testHalfEnteredHoleSuitAndSameRankRefinement(ctx);
     testClassic7LabelingPatchAlignmentAndDeskew();
+    testClassic7BorderCleanupAndMultiAnglePiles();
     await testBackgroundLiveFrameBridge();
 
     const srvArgIdx = process.argv.indexOf('--server-url');

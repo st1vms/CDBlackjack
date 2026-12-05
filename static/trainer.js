@@ -1535,6 +1535,12 @@
             const seatNum = Math.max(1, Math.min(7, 7 - Math.floor(relArcX * 7)));
             const seatObj = Array.isArray(config.seats) ? config.seats.find(s => s.seat === seatNum) : null;
             if (seatObj) deskew = (seatObj.angleDeg * Math.PI) / 180;
+            if (typeof M.estimateClassicCardAngle === 'function') {
+                const est = M.estimateClassicCardAngle(imgData.data, fw, fh, box, deskew, config);
+                if (typeof est === 'number' && isFinite(est)) {
+                    deskew = Math.abs(est) >= 0.055 ? est : 0;
+                }
+            }
         }
         const zKey = normalizeZoneKeyForModel(zoneTag);
 
@@ -2619,7 +2625,7 @@
         }
 
         if (trainWorker) { trainWorker.terminate(); trainWorker = null; }
-        trainWorker = new Worker('scanner_trainer_worker.js?v=71');
+        trainWorker = new Worker('scanner_trainer_worker.js?v=72');
         $('btnRunTraining').disabled = true;
         $('btnPublishModel').disabled = true;
         $('trainProgFill').style.width = '3%';

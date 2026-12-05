@@ -375,6 +375,25 @@
         return (gb / Math.max(1, rb)) >= 0.34;
     }
 
+    // Detects non-card table felt & table trim hues across Classic/Infinite studio tables:
+    //   - Green felt & deskew padding (G dominates R & B)
+    //   - Dark purple / burgundy / maroon felt (e.g. Evolution Classic 7 tables: R & B both above G, R-B small, dark)
+    //   - Dark brown / tan / gold felt trim (e.g. "ACES" / "PAYS 3 TO 2" lettering & rail trim)
+    //   - Blue / navy / teal felt (B dominates R & G)
+    // Strictly disjoint from neutral white card paper, neutral black ink, and crimson ♥/♦ red ink!
+    function isTableFeltColor(r, g, b, lum, feltGreenDelta) {
+        const gd = typeof feltGreenDelta === 'number' ? feltGreenDelta : 10;
+        // 1. Green felt & deskew padding
+        if (g > r + gd && g > b + 6) return true;
+        // 2. Dark purple / burgundy / maroon felt (real crimson red ink has r >= 110 or r - b >= 28)
+        if (r < 110 && lum < 98 && r > g + 10 && b > g + 6 && (r - b) < 28) return true;
+        // 3. Dark brown / tan / dark gold table trim (crimson red ink has r - g > 58 and g ≈ b)
+        if (lum < 160 && r > b + 16 && g >= b + 6 && (r - g) <= 58 && (g - b) >= (r - b) * 0.26) return true;
+        // 4. Blue / navy / teal felt (playing cards have no blue ink)
+        if (lum < 160 && b > r + 12 && b > g + 6) return true;
+        return false;
+    }
+
     // Filters dealer fingers/hands/skin entering physical felt cards (covers both cool-lit fair/rosy
     // studio skin where G ≈ B and warm peach/tan/olive/brown skin where G > B), while strictly
     // rejecting dark table felt (R < 112, Lum < 86, or redness < 32), white/warm card paper
@@ -718,6 +737,156 @@
         return holes;
     }
 
+    // Conservatively cleans border-touching edge slivers, specks, and disconnected corner-intruders
+    // from an extracted rank or suit sub-box mask while strictly preserving multi-part glyphs
+    // ('1' + '0' of '10', split strokes of '5'/'8'/'Q', and centered detached spade/club stems).
+    function cleanSubBoxComponents(sub, gw, gh, isSuit, extSub) {
+        const n = gw * gh;
+        if (n < 16 || gw < 4 || gh < 4) return;
+        const vis = new Uint8Array(n);
+        const q = new Int32Array(n);
+        const comps = [];
+        const dx8 = [-1, 0, 1, -1, 1, -1, 0, 1];
+        const dy8 = [-1, -1, -1, 0, 0, 1, 1, 1];
+
+        for (let sy = 0; sy < gh; sy++) {
+            for (let sx = 0; sx < gw; sx++) {
+                const s = sy * gw + sx;
+                if (sub[s] <= 0.22 || vis[s]) continue;
+                let head = 0, tail = 0;
+                q[tail++] = s;
+                vis[s] = 1;
+                let x0 = sx, x1 = sx, y0 = sy, y1 = sy;
+                let area = 0, mass = 0, sumX = 0, sumY = 0, edgePx = 0, touchesExt = false;
+                const px = [];
+                while (head < tail) {
+                    const cur = q[head++];
+                    const cx = cur % gw, cy = (cur / gw) | 0;
+                    const v = sub[cur];
+                    px.push(cur);
+                    area++;
+                    mass += v;
+                    sumX += cx * v;
+                    sumY += cy * v;
+                    if (cx < x0) x0 = cx;
+                    if (cx > x1) x1 = cx;
+                    if (cy < y0) y0 = cy;
+                    if (cy > y1) y1 = cy;
+                    let onEdge = (cx === 0 || cx === gw - 1 || cy === 0 || cy === gh - 1);
+                    for (let d = 0; d < 8; d++) {
+                        const nx = cx + dx8[d], ny = cy + dy8[d];
+                        if (nx < 0 || nx >= gw || ny < 0 || ny >= gh) continue;
+                        const ni = ny * gw + nx;
+                        if (extSub && extSub[ni]) { touchesExt = true; onEdge = true; }
+                        if (sub[ni] > 0.22 && !vis[ni]) {
+                            vis[ni] = 1;
+                            q[tail++] = ni;
+                        }
+                    }
+                    if (onEdge) edgePx++;
+                }
+                const cw = x1 - x0 + 1, ch = y1 - y0 + 1;
+                const touchesEdge = touchesExt || (x0 === 0 || y0 === 0 || x1 === gw - 1 || y1 === gh - 1);
+                comps.push({
+                    x0, y0, x1, y1, cw, ch, area, mass, px,
+                    cx: mass > 1e-4 ? sumX / mass : (x0 + x1) * 0.5,
+                    cy: mass > 1e-4 ? sumY / mass : (y0 + y1) * 0.5,
+                    touchesEdge,
+                    touchesExt,
+                    edgeFrac: edgePx / Math.max(1, area)
+                });
+            }
+        }
+        if (comps.length <= 1) return;
+
+        // Identify the primary glyph/pip component (prefer large centered mass over thin border stripes)
+        let main = comps[0];
+        let bestMainScore = -1;
+        for (const c of comps) {
+            const isThinBorderBar = c.touchesEdge && (
+                (c.cw <= 2 && (c.touchesExt || c.x0 === 0 || c.x1 === gw - 1)) ||
+                (c.ch <= 2 && (c.touchesExt || c.y0 === 0 || c.y1 === gh - 1))
+            );
+            const sc = c.mass * (isThinBorderBar ? 0.20 : 1.0);
+            if (sc > bestMainScore) {
+                bestMainScore = sc;
+                main = c;
+            }
+        }
+
+        const dropped = [];
+        const keptMask = new Uint8Array(n);
+        for (const c of comps) {
+            let drop = false;
+            if (c !== main && c.touchesEdge) {
+                const gapX = Math.max(0, Math.max(c.x0 - main.x1, main.x0 - c.x1));
+                const gapY = Math.max(0, Math.max(c.y0 - main.y1, main.y0 - c.y1));
+                const gapToMain = Math.max(gapX, gapY);
+
+                // Rule 1: Thin 1-2px edge/exterior-glued border stripe (never matches tall '1' of '10' in rank boxes)
+                const isFlatEdgeStripe = (
+                    (c.cw <= 2 && (c.touchesExt || c.x0 === 0 || c.x1 === gw - 1) && (isSuit || c.ch < gh * 0.55 || c.edgeFrac >= 0.70)) ||
+                    (c.ch <= 2 && (c.touchesExt || c.y0 === 0 || c.y1 === gh - 1))
+                );
+                if (isFlatEdgeStripe && c.mass < main.mass * (c.touchesExt ? 0.40 : 0.24)) {
+                    drop = true;
+                }
+                // Rule 2: Tiny edge-touching speck or corner artifact
+                if (!drop && c.mass < main.mass * 0.16 &&
+                    c.area <= Math.max(6, Math.round(n * 0.045)) &&
+                    (gapToMain >= 2 || c.edgeFrac >= 0.45)) {
+                    drop = true;
+                }
+                if (!drop && isSuit) {
+                    // Rule 3: Suit box corner/edge intruder from adjacent rank or border
+                    // (strictly preserve centered detached spade/club stems near main!)
+                    const isCenteredStem = (!c.touchesExt && c.cx >= gw * 0.26 && c.cx <= gw * 0.74 && gapToMain <= 2);
+                    const inOuterMargin = (c.touchesExt || c.cx < gw * 0.24 || c.cx > gw * 0.76 || c.cy < gh * 0.20 || c.cy > gh * 0.80);
+                    if (!isCenteredStem && c.mass < main.mass * 0.36 && (inOuterMargin || gapToMain >= 2)) {
+                        drop = true;
+                    }
+                } else if (!drop && !isSuit) {
+                    // Rule 4: Rank box corner intruder (e.g. suit pip tip) well below main digit height
+                    // ('1' of '10' has c.ch >= 0.65 * main.ch, so it is NEVER dropped!)
+                    if (c.mass < main.mass * 0.28 && c.ch < main.ch * 0.52 && gapToMain >= 2) {
+                        drop = true;
+                    }
+                }
+            }
+            if (drop) {
+                dropped.push(c);
+            } else {
+                for (let k = 0; k < c.px.length; k++) keptMask[c.px[k]] = 1;
+            }
+        }
+        if (dropped.length === 0) return;
+
+        // Dilate keptMask by 1px so we never erase soft AA halos belonging to kept strokes
+        const keepHalo = new Uint8Array(n);
+        for (let i = 0; i < n; i++) {
+            if (!keptMask[i]) continue;
+            keepHalo[i] = 1;
+            const cx = i % gw, cy = (i / gw) | 0;
+            for (let d = 0; d < 8; d++) {
+                const nx = cx + dx8[d], ny = cy + dy8[d];
+                if (nx >= 0 && nx < gw && ny >= 0 && ny < gh) keepHalo[ny * gw + nx] = 1;
+            }
+        }
+        for (const c of dropped) {
+            for (let k = 0; k < c.px.length; k++) {
+                const idx = c.px[k];
+                sub[idx] = 0;
+                const cx = idx % gw, cy = (idx / gw) | 0;
+                for (let d = 0; d < 8; d++) {
+                    const nx = cx + dx8[d], ny = cy + dy8[d];
+                    if (nx < 0 || nx >= gw || ny < 0 || ny >= gh) continue;
+                    const ni = ny * gw + nx;
+                    if (!keepHalo[ni] && sub[ni] <= 0.22) sub[ni] = 0;
+                }
+            }
+        }
+    }
+
     // Rotate RGBA patch around its center so tilted Classic seat cards become upright
     function deskewRgbaPatch(rgba, imgW, imgH, box, angleRad, config) {
         const bx0 = Math.max(0, Math.floor(box.x));
@@ -770,7 +939,7 @@
                     if (ox > vx1) vx1 = ox;
                     if (oy < vy0) vy0 = oy;
                     if (oy > vy1) vy1 = oy;
-                    if (!(g > r + feltGreenDelta && g > b + 6) && isWhitePaper(r, g, b, trimLumMin, trimSatMax)) {
+                    if (!isTableFeltColor(r, g, b, pixelLum(r, g, b), feltGreenDelta) && isWhitePaper(r, g, b, trimLumMin, trimSatMax)) {
                         if (ox < wx0) wx0 = ox;
                         if (ox > wx1) wx1 = ox;
                         if (oy < wy0) wy0 = oy;
@@ -880,7 +1049,7 @@
                 if (lum >= 112) {
                     const mx = r > g ? (r > b ? r : b) : (g > b ? g : b);
                     const mn = r < g ? (r < b ? r : b) : (g < b ? g : b);
-                    const isFelt = (g > r + feltGreenDelta && g > b + 6);
+                    const isFelt = isTableFeltColor(r, g, b, lum, feltGreenDelta);
                     const isSkin = (r > g + 16 && (r - b) > 30 && lum < 205);
                     if ((mx - mn) <= dimSatMax && !isFelt && !isSkin) {
                         const binL = Math.max(0, Math.min(255, Math.round(lum)));
@@ -924,7 +1093,7 @@
                         const idx = (y * lw + x) * 4;
                         const r = localRgba[idx], g = localRgba[idx + 1], b = localRgba[idx + 2];
                         const lum = lums[p];
-                        const isFelt = (g > r + feltGreenDelta && g > b + 6);
+                        const isFelt = isTableFeltColor(r, g, b, lum, feltGreenDelta);
                         const isSkin = (r > g + 16 && (r - b) > 30 && lum < 205);
                         if (!isFelt && !isSkin && isWhitePaper(r, g, b, effPaperLumMin, dimSatMax)) {
                             whiteMask[p] = 1;
@@ -983,6 +1152,181 @@
         const redLumMax = paperLum - Math.max(11, Math.round(16 * dimScale));
         const redNormDenom = Math.max(44, 80 * dimScale);
 
+        const isPhysicalZone = (zoneKey === 'hole' || zoneKey === 'dealerFelt' || zoneKey === 'seat' || zoneKey === 'playerArc');
+
+        // Leak-proof 2D exterior felt & card-border flood-fill:
+        // Seeds from table felt (green, purple/burgundy, brown/gold trim, blue) and dark card-border
+        // perimeter runs, stopping at white card paper, crimson red ink, AND (when colored felt is present)
+        // pure neutral black ink so edge-touching digits ('1' of '10', '3', '5') are NEVER eroded while
+        // exterior table felt, felt gaps across adjacent cards/text, and 1px AA card borders are 100% masked!
+        const exteriorMask = sharedScratch.u8('ef_ext', area);
+        let extCount = 0;
+        {
+            const blockFlood = sharedScratch.u8('ef_bfl', area);
+            const isFeltPx = sharedScratch.u8('ef_felt', area);
+            const whiteWallLumMin = Math.max(152, Math.round(paperLum - 56));
+            const whiteWallSatMax = Math.max(46, paperSatMax + 6);
+            const pureBlkLumMax = Math.min(118, Math.round(paperLum * 0.56));
+
+            for (let ly = 0; ly < rh; ly++) {
+                const y = y0 + ly;
+                const ro = ly * rw;
+                for (let lx = 0; lx < rw; lx++) {
+                    const p = ro + lx;
+                    const x = x0 + lx;
+                    const idx = (y * lw + x) * 4;
+                    const r = localRgba[idx], g = localRgba[idx + 1], b = localRgba[idx + 2];
+                    const lum = lums[p];
+                    const felt = isTableFeltColor(r, g, b, lum, feltGreenDelta) || isGoldCoinOrSparkle(r, g, b);
+                    if (felt) {
+                        isFeltPx[p] = 1;
+                        continue;
+                    }
+                    const maxGB = g > b ? g : b;
+                    const redness = r - maxGB;
+                    const mx = r > maxGB ? r : maxGB;
+                    const mn = r < g ? (r < b ? r : b) : (g < b ? g : b);
+                    const chr = mx - mn;
+                    const isCrimsonRed = (r >= redMinR && redness >= rednessMin && lum < redLumMax);
+                    const isWhiteWall = whiteMask[p] === 1 || (lum >= whiteWallLumMin && chr <= whiteWallSatMax);
+                    if (isWhiteWall || isCrimsonRed) {
+                        blockFlood[p] = 1;
+                    } else if (lum < pureBlkLumMax && chr <= 14) {
+                        blockFlood[p] = 2;
+                    }
+                }
+            }
+
+            let feltSeedCnt = 0;
+            for (let lx = 0; lx < rw; lx++) {
+                if (isFeltPx[lx]) feltSeedCnt++;
+                if (rh > 1 && isFeltPx[(rh - 1) * rw + lx]) feltSeedCnt++;
+            }
+            for (let ly = 1; ly < rh - 1; ly++) {
+                if (isFeltPx[ly * rw]) feltSeedCnt++;
+                if (rw > 1 && isFeltPx[ly * rw + rw - 1]) feltSeedCnt++;
+            }
+            const hasColoredFeltOnBorder = (feltSeedCnt >= 4);
+
+            const eqx = sharedScratch.i32('ef_eqx', area);
+            const eqy = sharedScratch.i32('ef_eqy', area);
+            let eHead = 0, eTail = 0;
+            const pushExtSeed = (lx, ly) => {
+                const p = ly * rw + lx;
+                if (!exteriorMask[p]) {
+                    exteriorMask[p] = 1;
+                    eqx[eTail] = lx; eqy[eTail] = ly; eTail++;
+                }
+            };
+
+            // Always seed colored table felt pixels on the outer perimeter
+            for (let lx = 0; lx < rw; lx++) {
+                if (isFeltPx[lx]) pushExtSeed(lx, 0);
+                if (rh > 1 && isFeltPx[(rh - 1) * rw + lx]) pushExtSeed(lx, rh - 1);
+            }
+            for (let ly = 1; ly < rh - 1; ly++) {
+                if (isFeltPx[ly * rw]) pushExtSeed(0, ly);
+                if (rw > 1 && isFeltPx[ly * rw + rw - 1]) pushExtSeed(rw - 1, ly);
+            }
+
+            // On physical felt zones (Classic 7 / Hole), also seed contiguous non-card perimeter runs
+            // (handles dark beveled card borders, dark inter-card shadow gaps, and neutral charcoal tables)
+            if (isPhysicalZone) {
+                const seedBorderRun = (coords, isAllowed) => {
+                    const minRun = hasColoredFeltOnBorder ? 4 : Math.max(5, Math.round(Math.min(rw, rh) * 0.14));
+                    let runStart = -1;
+                    for (let i = 0; i <= coords.length; i++) {
+                        const ok = i < coords.length && isAllowed(coords[i][0], coords[i][1]);
+                        if (ok) {
+                            if (runStart < 0) runStart = i;
+                        } else if (runStart >= 0) {
+                            const runLen = i - runStart;
+                            let touchesFelt = false;
+                            if (runLen < minRun && hasColoredFeltOnBorder) {
+                                if (runStart > 0 && isFeltPx[coords[runStart - 1][1] * rw + coords[runStart - 1][0]]) touchesFelt = true;
+                                if (i < coords.length && isFeltPx[coords[i][1] * rw + coords[i][0]]) touchesFelt = true;
+                            }
+                            if (runLen >= minRun || touchesFelt) {
+                                for (let k = runStart; k < i; k++) pushExtSeed(coords[k][0], coords[k][1]);
+                            }
+                            runStart = -1;
+                        }
+                    }
+                };
+                const topEdge = [], botEdge = [], leftEdge = [], rightEdge = [];
+                for (let lx = 0; lx < rw; lx++) { topEdge.push([lx, 0]); botEdge.push([lx, rh - 1]); }
+                for (let ly = 0; ly < rh; ly++) { leftEdge.push([0, ly]); rightEdge.push([rw - 1, ly]); }
+                const allowedFn = hasColoredFeltOnBorder
+                    ? ((lx, ly) => {
+                        const p = ly * rw + lx;
+                        return blockFlood[p] === 0 && (isFeltPx[p] === 1 || lums[p] < paperLum - 28);
+                    })
+                    : ((lx, ly) => {
+                        const p = ly * rw + lx;
+                        return blockFlood[p] !== 1 && lums[p] < 105;
+                    });
+                seedBorderRun(topEdge, allowedFn);
+                seedBorderRun(botEdge, allowedFn);
+                seedBorderRun(leftEdge, allowedFn);
+                seedBorderRun(rightEdge, allowedFn);
+            }
+
+            // 4-connected exterior BFS
+            const edx = [-1, 1, 0, 0];
+            const edy = [0, 0, -1, 1];
+            while (eHead < eTail) {
+                const cx = eqx[eHead], cy = eqy[eHead]; eHead++;
+                for (let d = 0; d < 4; d++) {
+                    const nx = cx + edx[d], ny = cy + edy[d];
+                    if (nx < 0 || nx >= rw || ny < 0 || ny >= rh) continue;
+                    const np = ny * rw + nx;
+                    if (exteriorMask[np]) continue;
+                    if (hasColoredFeltOnBorder) {
+                        if (blockFlood[np] !== 0) continue;
+                    } else {
+                        if (blockFlood[np] === 1 || lums[np] >= 132) continue;
+                    }
+                    exteriorMask[np] = 1;
+                    eqx[eTail] = nx; eqy[eTail] = ny; eTail++;
+                }
+            }
+            extCount = eTail;
+
+            // Absorb 1px anti-aliased card-edge fringe (colored or medium-grey transition pixels)
+            // immediately touching exterior felt/shadow while strictly sparing deep neutral black ink!
+            if (extCount > 0) {
+                const extRing = sharedScratch.u8('ef_ering', area);
+                const aaLumMin = Math.min(105, Math.round(paperLum * 0.48));
+                for (let ly = 0; ly < rh; ly++) {
+                    const ro = ly * rw;
+                    const y = y0 + ly;
+                    for (let lx = 0; lx < rw; lx++) {
+                        const p = ro + lx;
+                        if (exteriorMask[p] || whiteMask[p] || blockFlood[p] === 1) continue;
+                        const touchesExt = (lx > 0 && exteriorMask[p - 1]) ||
+                            (lx + 1 < rw && exteriorMask[p + 1]) ||
+                            (ly > 0 && exteriorMask[p - rw]) ||
+                            (ly + 1 < rh && exteriorMask[p + rw]);
+                        if (!touchesExt) continue;
+                        const idx = (y * lw + (x0 + lx)) * 4;
+                        const r = localRgba[idx], g = localRgba[idx + 1], b = localRgba[idx + 2];
+                        const mx = r > g ? (r > b ? r : b) : (g > b ? g : b);
+                        const mn = r < g ? (r < b ? r : b) : (g < b ? g : b);
+                        const chr = mx - mn;
+                        if (lums[p] >= aaLumMin || chr >= 12) {
+                            extRing[p] = 1;
+                        }
+                    }
+                }
+                for (let p = 0; p < area; p++) {
+                    if (extRing[p]) {
+                        exteriorMask[p] = 1;
+                        extCount++;
+                    }
+                }
+            }
+        }
+
         // O(1) integral-image white-paper enclosure check (replaces O(W*H*span) directional loops!)
         buildIntegralU8(whiteMask, rw, rh, intWhite);
         const cardInterior = sharedScratch.u8('ef_int', area);
@@ -993,6 +1337,7 @@
         for (let ly = 0; ly < rh; ly++) {
             for (let lx = 0; lx < rw; lx++) {
                 const p = ly * rw + lx;
+                if (exteriorMask[p]) continue;
                 if (whiteMask[p]) {
                     cardInterior[p] = 1;
                     interiorCount++;
@@ -1019,7 +1364,6 @@
         // (e.g. sliding a 5♦, 10♦, 3♥, or 9♣ into the center Hole) is NEVER mistaken for red or black card ink,
         // allowing automatic 180° fallback to the unobstructed bottom-right corner — while strictly NEVER firing
         // on clean cards' interior blurred red digits, warm paper, or dark brown table felt!
-        const isPhysicalZone = (zoneKey === 'hole' || zoneKey === 'dealerFelt' || zoneKey === 'seat' || zoneKey === 'playerArc');
         const skinOccluded = sharedScratch.u8('ef_skin', area);
         let skinCount = 0;
         let topLeftSkinCount = 0;
@@ -1139,7 +1483,7 @@
                 const idx = (y * lw + x) * 4;
                 const r = localRgba[idx], g = localRgba[idx + 1], b = localRgba[idx + 2];
                 const lum = lums[p];
-                if (g > r + feltGreenDelta && g > b + 6) continue;
+                if (isTableFeltColor(r, g, b, lum, feltGreenDelta)) continue;
                 if (isGoldCoinOrSparkle(r, g, b)) continue;
 
                 const maxGB = g > b ? g : b;
@@ -1216,8 +1560,9 @@
                 }
                 const idx = (y * lw + x) * 4;
                 const r = localRgba[idx], g = localRgba[idx + 1], b = localRgba[idx + 2];
-                if (isGoldCoinOrSparkle(r, g, b)) continue;
                 const lum = lums[p];
+                if (isTableFeltColor(r, g, b, lum, feltGreenDelta)) continue;
+                if (isGoldCoinOrSparkle(r, g, b)) continue;
                 const redness = r - (g > b ? g : b);
                 if (color === 'R') {
                     if (r >= redMinR && redness >= rednessMin && lum < redLumMax) bin[p] = 1;
@@ -1443,11 +1788,12 @@
                     for (let lx = ex0; lx <= ex1; lx++) {
                         const x = x0 + lx;
                         const p = ly * rw + lx;
+                        if (exteriorMask[p]) continue;
                         const idx = (y * lw + x) * 4;
                         const r = localRgba[idx], g = localRgba[idx + 1], b = localRgba[idx + 2];
-                        if (g > r + feltGreenDelta && g > b + 6) continue;
-                        if (isGoldCoinOrSparkle(r, g, b)) continue;
                         const lum = lums[p];
+                        if (isTableFeltColor(r, g, b, lum, feltGreenDelta)) continue;
+                        if (isGoldCoinOrSparkle(r, g, b)) continue;
                         const maxGB = g > b ? g : b;
                         const redness = r - maxGB;
                         const mx = r > maxGB ? r : maxGB;
@@ -1493,11 +1839,12 @@
         // or when an overlapping neighbor card polluted the whole-patch ink color.
         const sampleExplicitPixel = (lx, ly, allowAnyInk) => {
             const p = ly * rw + lx;
+            if (exteriorMask[p]) return { ink: 0, chr: 0 };
             const x = x0 + lx, y = y0 + ly;
             const idx = (y * lw + x) * 4;
             const r = localRgba[idx], g = localRgba[idx + 1], b = localRgba[idx + 2];
             const lum = lums[p];
-            if (g > r + feltGreenDelta && g > b + 6) return { ink: 0, chr: 0 };
+            if (isTableFeltColor(r, g, b, lum, feltGreenDelta)) return { ink: 0, chr: 0 };
             if (isGoldCoinOrSparkle(r, g, b)) return { ink: 0, chr: 0 };
             const maxGB = g > b ? g : b;
             const redness = r - maxGB;
@@ -1505,7 +1852,10 @@
             const mn = r < g ? (r < b ? r : b) : (g < b ? g : b);
             const sat = mx > 0 ? (mx - mn) / mx : 0;
             const isRedPx = (r >= redMinR && redness >= rednessMin && sat >= redSatMin && lum < redLumMax);
-            const isBlkPx = (lum <= inkLumCutoff && redness < rednessMin);
+            const touchesExt = (lx > 0 && exteriorMask[p - 1]) || (lx + 1 < rw && exteriorMask[p + 1]) ||
+                (ly > 0 && exteriorMask[p - rw]) || (ly + 1 < rh && exteriorMask[p + rw]);
+            const blkCut = touchesExt ? darkInkCutoff : inkLumCutoff;
+            const isBlkPx = (lum <= blkCut && redness < rednessMin);
             if ((explicitTargetColor === 'R' || allowAnyInk) && isRedPx) {
                 return {
                     ink: Math.min(1.0, Math.max(0.65, (redness - (rednessMin - 10)) / redNormDenom)),
@@ -1528,6 +1878,7 @@
         let usedExplicitRankAnchor = false;
         let rankBlobCount = 0;
         let rankHoleCount = 0;
+        let rankBlobs = [];
 
         if (zoneAnchor && Array.isArray(zoneAnchor.rank) && zoneAnchor.rank.length === 4) {
             const ar = zoneAnchor.rank;
@@ -1608,6 +1959,7 @@
             let rx0 = primary.bx0, ry0 = primary.by0, rx1 = primary.bx1, ry1 = primary.by1;
             rankBlobCount = 1;
             rankHoleCount = primary.holes;
+            rankBlobs = [primary];
 
             const primaryInTopHalf = (0.5 * (primary.by0 + primary.by1)) < rh * 0.50 &&
                 (isNarrowStrip || (0.5 * (primary.bx0 + primary.bx1)) < rw * 0.48);
@@ -1640,6 +1992,7 @@
                         if (nW <= Math.max(rw * 0.46, nH * 2.15) && nH <= rh * 0.46) {
                             rx0 = nx0; ry0 = ny0; rx1 = nx1; ry1 = ny1;
                             merged.add(nb);
+                            rankBlobs.push(nb);
                             rankHoleCount += nb.holes;
                             changed = true;
                         }
@@ -1684,6 +2037,7 @@
                         ry0 = Math.min(ry0, nb.by0);
                         rx1 = Math.max(rx1, nb.bx1);
                         ry1 = Math.max(ry1, nb.by1);
+                        rankBlobs.push(nb);
                         rankBlobCount++;
                         rankHoleCount += nb.holes;
                         break;
@@ -1712,15 +2066,56 @@
             const gw = sx1 - sx0 + 1, gh = sy1 - sy0 + 1;
             const sub = new Float32Array(gw * gh);
             let subMass = 0;
+            // Exclude pixels belonging to OTHER neighboring blobs (e.g. adjacent suit pip corner)
+            // intruding into the axis-aligned auto-detected rankBox!
+            let rankForeign = null;
+            if (!usedExplicitRankAnchor && rankBlobs.length > 0 && blobs.length > rankBlobs.length) {
+                const ownM = new Uint8Array(gw * gh);
+                for (const rb of rankBlobs) {
+                    const px = rb.pixels;
+                    for (let k = 0; k < px.length; k += 2) {
+                        const xx = px[k] - sx0, yy = px[k + 1] - sy0;
+                        if (xx >= 0 && xx < gw && yy >= 0 && yy < gh) ownM[yy * gw + xx] = 1;
+                    }
+                }
+                const fM = new Uint8Array(gw * gh);
+                let hasF = false;
+                for (const ob of blobs) {
+                    if (rankBlobs.includes(ob)) continue;
+                    if (ob.bx1 < sx0 - 1 || ob.bx0 > sx1 + 1 || ob.by1 < sy0 - 1 || ob.by0 > sy1 + 1) continue;
+                    // Only mask truly EXTERNAL neighboring glyphs (e.g. adjacent suit pip whose centroid
+                    // sits outside rankBox); never erase internal fragmented strokes of the rank itself!
+                    const obCx = 0.5 * (ob.bx0 + ob.bx1);
+                    const obCy = 0.5 * (ob.by0 + ob.by1);
+                    if (obCx >= rankBox.x0 && obCx <= rankBox.x1 && obCy >= rankBox.y0 && obCy <= rankBox.y1) continue;
+                    const px = ob.pixels;
+                    for (let k = 0; k < px.length; k += 2) {
+                        const bx = px[k] - sx0, by = px[k + 1] - sy0;
+                        for (let dy = -1; dy <= 1; dy++) {
+                            const yy = by + dy;
+                            if (yy < 0 || yy >= gh) continue;
+                            for (let dx = -1; dx <= 1; dx++) {
+                                const xx = bx + dx;
+                                if (xx < 0 || xx >= gw) continue;
+                                const idx = yy * gw + xx;
+                                if (!ownM[idx]) { fM[idx] = 1; hasF = true; }
+                            }
+                        }
+                    }
+                }
+                if (hasF) rankForeign = fM;
+            }
             for (let yy = 0; yy < gh; yy++) {
                 for (let xx = 0; xx < gw; xx++) {
+                    const subIdx = yy * gw + xx;
+                    if (rankForeign && rankForeign[subIdx]) continue;
                     const lx = sx0 + xx, ly = sy0 + yy;
                     const p = ly * rw + lx;
                     const softScale = isPhysicalZone ? 0.68 : 0.40;
                     const val = usedExplicitRankAnchor
                         ? sampleExplicitPixel(lx, ly, false).ink
                         : (bin[p] ? Math.max(0.72, inkMap[p]) : Math.min(0.82, inkMap[p] * softScale));
-                    sub[yy * gw + xx] = val;
+                    sub[subIdx] = val;
                     subMass += val;
                 }
             }
@@ -1730,6 +2125,17 @@
                         sub[yy * gw + xx] = sampleExplicitPixel(sx0 + xx, sy0 + yy, true).ink;
                     }
                 }
+            }
+            if (isPhysicalZone || usedExplicitRankAnchor) {
+                const extSub = extCount > 0 ? new Uint8Array(gw * gh) : null;
+                if (extSub) {
+                    for (let yy = 0; yy < gh; yy++) {
+                        const rOff = (sy0 + yy) * rw + sx0;
+                        const sOff = yy * gw;
+                        for (let xx = 0; xx < gw; xx++) extSub[sOff + xx] = exteriorMask[rOff + xx];
+                    }
+                }
+                cleanSubBoxComponents(sub, gw, gh, false, extSub);
             }
             let resized = cropResizePreserveAspect(sub, gw, gh, RANK_W, RANK_H, 2);
             if (rankInverted) {
@@ -1783,6 +2189,7 @@
         let suitBox = null;
         let usedExplicitSuitAnchor = false;
         let suitInverted = false;
+        let bestPip = null;
         const minPipPx = typeof o.minPipPx === 'number' ? o.minPipPx : 5;
 
         if (zoneAnchor && Array.isArray(zoneAnchor.suit) && zoneAnchor.suit.length === 4) {
@@ -1804,7 +2211,6 @@
         }
 
         if (!suitBox && blobs.length > 0) {
-            let bestPip = null;
             let bestPipScore = -1e9;
             // Scale minimum pip size with patch resolution so tiny 5% border specks on 96x85/90x120
             // crops never outscore real 20% suit pips, and allow wider aspect on perspective-foreshortened
@@ -1907,19 +2313,58 @@
             const sub = new Float32Array(sw * sh);
             const subChr = new Float32Array(sw * sh);
             let suitSubMass = 0;
+            // Exclude pixels belonging to OTHER neighboring blobs intruding into auto-detected suitBox
+            let suitForeign = null;
+            if (!usedExplicitSuitAnchor && bestPip && blobs.length > 1) {
+                const ownM = new Uint8Array(sw * sh);
+                const px = bestPip.pixels;
+                for (let k = 0; k < px.length; k += 2) {
+                    const xx = px[k] - sx0, yy = px[k + 1] - sy0;
+                    if (xx >= 0 && xx < sw && yy >= 0 && yy < sh) ownM[yy * sw + xx] = 1;
+                }
+                const fM = new Uint8Array(sw * sh);
+                let hasF = false;
+                for (const ob of blobs) {
+                    if (ob === bestPip) continue;
+                    if (ob.bx1 < sx0 - 1 || ob.bx0 > sx1 + 1 || ob.by1 < sy0 - 1 || ob.by0 > sy1 + 1) continue;
+                    const obCx = 0.5 * (ob.bx0 + ob.bx1);
+                    const obCy = 0.5 * (ob.by0 + ob.by1);
+                    if (obCx >= suitBox.x0 && obCx <= suitBox.x1 && obCy >= suitBox.y0 && obCy <= suitBox.y1) continue;
+                    const opx = ob.pixels;
+                    for (let k = 0; k < opx.length; k += 2) {
+                        const bx = opx[k] - sx0, by = opx[k + 1] - sy0;
+                        for (let dy = -1; dy <= 1; dy++) {
+                            const yy = by + dy;
+                            if (yy < 0 || yy >= sh) continue;
+                            for (let dx = -1; dx <= 1; dx++) {
+                                const xx = bx + dx;
+                                if (xx < 0 || xx >= sw) continue;
+                                const idx = yy * sw + xx;
+                                if (!ownM[idx]) { fM[idx] = 1; hasF = true; }
+                            }
+                        }
+                    }
+                }
+                if (hasF) suitForeign = fM;
+            }
             for (let yy = 0; yy < sh; yy++) {
                 for (let xx = 0; xx < sw; xx++) {
+                    const subIdx = yy * sw + xx;
                     const lx = sx0 + xx, ly = sy0 + yy;
                     const p = ly * rw + lx;
+                    if (suitForeign && suitForeign[subIdx]) {
+                        subChr[subIdx] = redChromaMap[p];
+                        continue;
+                    }
                     if (usedExplicitSuitAnchor) {
                         const sp = sampleExplicitPixel(lx, ly, false);
-                        sub[yy * sw + xx] = sp.ink;
-                        subChr[yy * sw + xx] = sp.chr;
+                        sub[subIdx] = sp.ink;
+                        subChr[subIdx] = sp.chr;
                         suitSubMass += sp.ink;
                     } else {
                         const val = bin[p] ? Math.max(0.65, inkMap[p]) : (inkMap[p] * 0.45);
-                        sub[yy * sw + xx] = val;
-                        subChr[yy * sw + xx] = redChromaMap[p];
+                        sub[subIdx] = val;
+                        subChr[subIdx] = redChromaMap[p];
                         suitSubMass += val;
                     }
                 }
@@ -1932,6 +2377,17 @@
                         subChr[yy * sw + xx] = sp.chr;
                     }
                 }
+            }
+            if (isPhysicalZone || usedExplicitSuitAnchor) {
+                const extSub = extCount > 0 ? new Uint8Array(sw * sh) : null;
+                if (extSub) {
+                    for (let yy = 0; yy < sh; yy++) {
+                        const rOff = (sy0 + yy) * rw + sx0;
+                        const sOff = yy * sw;
+                        for (let xx = 0; xx < sw; xx++) extSub[sOff + xx] = exteriorMask[rOff + xx];
+                    }
+                }
+                cleanSubBoxComponents(sub, sw, sh, true, extSub);
             }
             if (suitBox && typeof o.suitFlip180 === 'boolean') {
                 suitInverted = o.suitFlip180;
@@ -5662,8 +6118,8 @@
         for (let p = 0; p < n; p++) {
             const i = p * 4;
             const r = rgba[i], g = rgba[i + 1], b = rgba[i + 2];
-            if (g > r + greenDelta && g > b + 6) continue;
             const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+            if (isTableFeltColor(r, g, b, lum, greenDelta)) continue;
             if (r > g + skinDelta && r > b + (skinDelta - 2) && lum < 218) continue;
             const mx = r > g ? (r > b ? r : b) : (g > b ? g : b);
             const mn = r < g ? (r < b ? r : b) : (g < b ? g : b);
@@ -5692,13 +6148,242 @@
         for (let y = 1; y < h - 1; y++) {
             for (let x = 1; x < w - 1; x++) {
                 if (!rawWhite[y * w + x]) continue;
-                if (rectSumIntegral(intRaw, w, h, x - 2, y - 2, x + 2, y + 2) > 0) {
+                // 3x3 reconstruction dilation prevents bridging across narrow 2px card-to-card shadow seams
+                if (rectSumIntegral(intRaw, w, h, x - 1, y - 1, x + 1, y + 1) > 0) {
                     solid[y * w + x] = 1;
                     solidCount++;
                 }
             }
         }
         return { solid, solidCount };
+    }
+
+    // Hole-fills a binary local mask (cw x ch) using padded 4-connected exterior BFS
+    function holeFillLocalMask(mask, cw, ch) {
+        const pw = cw + 2, ph = ch + 2;
+        const pn = pw * ph;
+        const ext = new Uint8Array(pn);
+        const q = new Int32Array(pn);
+        let head = 0, tail = 0;
+        for (let x = 0; x < pw; x++) {
+            ext[x] = 1; q[tail++] = x;
+            const b = (ph - 1) * pw + x;
+            ext[b] = 1; q[tail++] = b;
+        }
+        for (let y = 1; y < ph - 1; y++) {
+            const l = y * pw, r = y * pw + pw - 1;
+            ext[l] = 1; q[tail++] = l;
+            ext[r] = 1; q[tail++] = r;
+        }
+        while (head < tail) {
+            const cur = q[head++];
+            const cx = cur % pw, cy = (cur / pw) | 0;
+            const tryPush = (nx, ny) => {
+                if (nx < 0 || nx >= pw || ny < 0 || ny >= ph) return;
+                const np = ny * pw + nx;
+                if (ext[np]) return;
+                if (nx >= 1 && nx <= cw && ny >= 1 && ny <= ch && mask[(ny - 1) * cw + (nx - 1)]) return;
+                ext[np] = 1;
+                q[tail++] = np;
+            };
+            tryPush(cx - 1, cy);
+            tryPush(cx + 1, cy);
+            tryPush(cx, cy - 1);
+            tryPush(cx, cy + 1);
+        }
+        const filled = new Uint8Array(cw * ch);
+        let filledArea = 0;
+        for (let y = 0; y < ch; y++) {
+            const mOff = y * cw;
+            const eOff = (y + 1) * pw + 1;
+            for (let x = 0; x < cw; x++) {
+                if (!ext[eOff + x]) {
+                    filled[mOff + x] = 1;
+                    filledArea++;
+                }
+            }
+        }
+        return { filled, filledArea };
+    }
+
+    // Estimates a single Classic card's deskew angle (radians, exact sign convention of deskewRgbaPatch)
+    // using 5x5 Gaussian-smoothed Sobel orientation over clean outer card-to-felt boundary pixels:
+    //   - 4-fold cos(4*phi) recovers ±1.5° accuracy on rectangular cards at ANY angle (even wider-than-tall!)
+    //   - 2-fold side-edge cos(2*phi) recovers perspective-sheared Evolution Classic 7 cards where top & side aren't 90°!
+    // When `owner` is supplied (segmented pile), only pixels of `cardId` exposed to exterior felt (and not touching
+    // another card in 3x3) are measured so each card in a multi-angle pile gets its OWN independent deskew angle!
+    function measureClassicCardAngle(filled, cw, ch, owner, cardId, nomAngle, compLabels, compId, gx0, gy0, fullW, fullH) {
+        const wG = [1, 4, 6, 4, 1];
+        const wD = [-1, -2, 0, 2, 1];
+        let c4 = 0, s4 = 0, w4 = 0;
+        let c2 = 0, s2 = 0, w2 = 0;
+
+        for (let y = 0; y < ch; y++) {
+            const ro = y * cw;
+            for (let x = 0; x < cw; x++) {
+                const p = ro + x;
+                if (!filled[p]) continue;
+                if (owner && owner[p] !== cardId) continue;
+
+                // Must lie on an exposed outer card-to-felt boundary
+                const onOuterEdge = (
+                    x === 0 || x === cw - 1 || y === 0 || y === ch - 1 ||
+                    !filled[p - 1] || !filled[p + 1] || !filled[p - cw] || !filled[p + cw]
+                );
+                if (!onOuterEdge) continue;
+
+                // Skip boundary junctions immediately touching a different card in the same pile
+                if (owner) {
+                    let nearOther = false;
+                    for (let dy = -1; dy <= 1 && !nearOther; dy++) {
+                        const ny = y + dy;
+                        if (ny < 0 || ny >= ch) continue;
+                        const nro = ny * cw;
+                        for (let dx = -1; dx <= 1; dx++) {
+                            const nx = x + dx;
+                            if (nx < 0 || nx >= cw) continue;
+                            const ov = owner[nro + nx];
+                            if (ov > 0 && ov !== cardId) { nearOther = true; break; }
+                        }
+                    }
+                    if (nearOther) continue;
+                }
+
+                // Skip occlusion edges immediately bordering a DIFFERENT nearby card component
+                // (e.g. Card #2's edge biting into Card #1 at a different angle!) so only true felt edges vote
+                if (compLabels && compId > 0) {
+                    let nearOtherComp = false;
+                    const gx = gx0 + x, gy = gy0 + y;
+                    for (let dy = -3; dy <= 3 && !nearOtherComp; dy++) {
+                        const ngy = gy + dy;
+                        if (ngy < 0 || ngy >= fullH) continue;
+                        const gro = ngy * fullW;
+                        for (let dx = -3; dx <= 3; dx++) {
+                            const ngx = gx + dx;
+                            if (ngx < 0 || ngx >= fullW) continue;
+                            const lbl = compLabels[gro + ngx];
+                            if (lbl > 0 && lbl !== compId) { nearOtherComp = true; break; }
+                        }
+                    }
+                    if (nearOtherComp) continue;
+                }
+
+                // 5x5 Gaussian-smoothed Sobel gradient on hole-filled card silhouette
+                let gx = 0, gy = 0;
+                for (let dy = -2; dy <= 2; dy++) {
+                    const ny = y + dy;
+                    if (ny < 0 || ny >= ch) continue;
+                    const wgY = wG[dy + 2], wdY = wD[dy + 2];
+                    const nro = ny * cw;
+                    for (let dx = -2; dx <= 2; dx++) {
+                        const nx = x + dx;
+                        if (nx < 0 || nx >= cw) continue;
+                        if (filled[nro + nx]) {
+                            gx += wD[dx + 2] * wgY;
+                            gy += wG[dx + 2] * wdY;
+                        }
+                    }
+                }
+                const mag = Math.hypot(gx, gy);
+                if (mag < 8) continue;
+                const phi = Math.atan2(gy, gx);
+                c4 += mag * Math.cos(4 * phi);
+                s4 += mag * Math.sin(4 * phi);
+                w4 += mag;
+
+                if (Math.abs(gx) >= Math.abs(gy) * 0.85) {
+                    c2 += mag * Math.cos(2 * phi);
+                    s2 += mag * Math.sin(2 * phi);
+                    w2 += mag;
+                }
+            }
+        }
+
+        const nom = typeof nomAngle === 'number' ? nomAngle : 0;
+        const coh4 = w4 > 0 ? Math.hypot(c4, s4) / w4 : 0;
+        const coh2 = w2 > 0 ? Math.hypot(c2, s2) / w2 : 0;
+
+        if (w4 >= 900 && coh4 >= 0.42) {
+            const base = 0.25 * Math.atan2(s4, c4);
+            const cands = [base, base + Math.PI * 0.5, base - Math.PI * 0.5];
+            let best = base;
+            let bestDist = 1e9;
+            for (const a of cands) {
+                if (Math.abs(a) > 0.84) continue;
+                const d = Math.abs(a - nom);
+                if (d < bestDist) { bestDist = d; best = a; }
+            }
+            return { angle: Math.max(-0.785, Math.min(0.785, best)), confident: true, coh4, coh2 };
+        }
+        if (w2 >= 800 && coh2 >= 0.52) {
+            const ang2 = 0.5 * Math.atan2(s2, c2);
+            return { angle: Math.max(-0.785, Math.min(0.785, ang2)), confident: true, coh4, coh2 };
+        }
+        return { angle: nom, confident: false, coh4, coh2 };
+    }
+
+    // Public helper for Trainer Studio manual draws: estimates a Classic card's deskew angle from RGBA + box
+    function estimateClassicCardAngle(rgba, imgW, imgH, box, nomAngle, config) {
+        const nom = typeof nomAngle === 'number' ? nomAngle : 0;
+        if (!rgba || !box || imgW <= 0 || imgH <= 0) return nom;
+        const bx0 = Math.max(0, Math.floor(box.x));
+        const by0 = Math.max(0, Math.floor(box.y));
+        const bx1 = Math.min(imgW - 1, Math.ceil(box.x + box.w) - 1);
+        const by1 = Math.min(imgH - 1, Math.ceil(box.y + box.h) - 1);
+        const cw = bx1 - bx0 + 1, ch = by1 - by0 + 1;
+        if (cw < 12 || ch < 12) return nom;
+
+        const cfg = config || createDefaultConfig('classic');
+        const cc = cfg.colorCalib || {};
+        const lumMin = Math.min(182, typeof cc.paperLumMin === 'number' ? cc.paperLumMin : 186);
+        const satMax = Math.max(40, typeof cc.paperSatMax === 'number' ? cc.paperSatMax : 38);
+        const greenDelta = typeof cc.feltGreenDelta === 'number' ? cc.feltGreenDelta : 10;
+
+        const raw = new Uint8Array(cw * ch);
+        let rawCnt = 0;
+        for (let ly = 0; ly < ch; ly++) {
+            const y = by0 + ly;
+            const ro = ly * cw;
+            for (let lx = 0; lx < cw; lx++) {
+                const idx = (y * imgW + (bx0 + lx)) * 4;
+                const r = rgba[idx], g = rgba[idx + 1], b = rgba[idx + 2];
+                const lum = pixelLum(r, g, b);
+                if (isTableFeltColor(r, g, b, lum, greenDelta)) continue;
+                if (isWhitePaper(r, g, b, lumMin, satMax)) {
+                    raw[ro + lx] = 1;
+                    rawCnt++;
+                }
+            }
+        }
+        if (rawCnt < 45) return nom;
+
+        // Keep only the largest connected white card component inside the drawn box
+        const vis = new Uint8Array(cw * ch);
+        const q = new Int32Array(cw * ch);
+        let bestPx = null;
+        for (let s = 0; s < cw * ch; s++) {
+            if (!raw[s] || vis[s]) continue;
+            let head = 0, tail = 0;
+            q[tail++] = s; vis[s] = 1;
+            const px = [];
+            while (head < tail) {
+                const cur = q[head++];
+                px.push(cur);
+                const cx = cur % cw, cy = (cur / cw) | 0;
+                if (cx > 0 && raw[cur - 1] && !vis[cur - 1]) { vis[cur - 1] = 1; q[tail++] = cur - 1; }
+                if (cx + 1 < cw && raw[cur + 1] && !vis[cur + 1]) { vis[cur + 1] = 1; q[tail++] = cur + 1; }
+                if (cy > 0 && raw[cur - cw] && !vis[cur - cw]) { vis[cur - cw] = 1; q[tail++] = cur - cw; }
+                if (cy + 1 < ch && raw[cur + cw] && !vis[cur + cw]) { vis[cur + cw] = 1; q[tail++] = cur + cw; }
+            }
+            if (!bestPx || px.length > bestPx.length) bestPx = px;
+        }
+        if (!bestPx || bestPx.length < 40) return nom;
+        const mainMask = new Uint8Array(cw * ch);
+        for (let i = 0; i < bestPx.length; i++) mainMask[bestPx[i]] = 1;
+
+        const { filled } = holeFillLocalMask(mainMask, cw, ch);
+        const res = measureClassicCardAngle(filled, cw, ch, null, 0, nom);
+        return res.confident ? res.angle : nom;
     }
 
     function estimateMaskOrientation(mask, w, comp) {
@@ -5746,6 +6431,589 @@
         return (deg * Math.PI) / 180;
     }
 
+    // Seam-aware 2D Chamfer Distance-Transform + Bucket-Dijkstra Watershed pile segmenter for Classic 7:
+    // Cleanly separates 2-5 cards piled horizontally, vertically, diagonally, or at differing angles,
+    // returning tight per-card bounding boxes + pixel owner map + individual deskew angles while
+    // never falsely splitting single upright, tilted, or foreshortened wide cards.
+    function segmentClassicPileComponent(rgba, w, h, compLabels, comp, expCardW, expCardH, singleCardRefArea, minArea, isDealer, nomAngle) {
+        const cw = comp.w, ch = comp.h;
+        const cn = cw * ch;
+        const compMask = new Uint8Array(cn);
+        const lums = new Float32Array(cn);
+        const lumHist = new Uint32Array(256);
+        let whiteCnt = 0;
+
+        for (let ly = 0; ly < ch; ly++) {
+            const gy = comp.y0 + ly;
+            const lOff = ly * cw;
+            const gOff = gy * w + comp.x0;
+            for (let lx = 0; lx < cw; lx++) {
+                const idx = (gOff + lx) * 4;
+                const lum = pixelLum(rgba[idx], rgba[idx + 1], rgba[idx + 2]);
+                lums[lOff + lx] = lum;
+                if (compLabels[gOff + lx] === comp.id) {
+                    compMask[lOff + lx] = 1;
+                    lumHist[Math.max(0, Math.min(255, Math.round(lum)))]++;
+                    whiteCnt++;
+                }
+            }
+        }
+
+        // Local paper luminance (~80th percentile of compMask white pixels)
+        let localPaperLum = 232;
+        if (whiteCnt > 0) {
+            const target = Math.max(1, Math.floor(whiteCnt * 0.80));
+            let acc = 0;
+            for (let b = 0; b < 256; b++) {
+                acc += lumHist[b];
+                if (acc >= target) { localPaperLum = b; break; }
+            }
+        }
+
+        // 1. Hole-fill interior card ink & barcodes to obtain solid silhouette `filled`
+        const { filled, filledArea } = holeFillLocalMask(compMask, cw, ch);
+
+        // 2. PCA Oriented Bounding Box on `filled`
+        let sumX = 0, sumY = 0;
+        for (let ly = 0; ly < ch; ly++) {
+            const ro = ly * cw;
+            for (let lx = 0; lx < cw; lx++) {
+                if (filled[ro + lx]) { sumX += lx; sumY += ly; }
+            }
+        }
+        const mx = sumX / Math.max(1, filledArea);
+        const my = sumY / Math.max(1, filledArea);
+        let u20 = 0, u02 = 0, u11 = 0;
+        for (let ly = 0; ly < ch; ly++) {
+            const ro = ly * cw;
+            const dy = ly - my;
+            for (let lx = 0; lx < cw; lx++) {
+                if (filled[ro + lx]) {
+                    const dx = lx - mx;
+                    u20 += dx * dx; u02 += dy * dy; u11 += dx * dy;
+                }
+            }
+        }
+        const pcaTheta = 0.5 * Math.atan2(2 * u11, u20 - u02);
+        const uX = Math.cos(pcaTheta), uY = Math.sin(pcaTheta);
+        const vX = -uY, vY = uX;
+        let minU = 1e9, maxU = -1e9, minV = 1e9, maxV = -1e9;
+        for (let ly = 0; ly < ch; ly++) {
+            const ro = ly * cw;
+            const dy = ly - my;
+            for (let lx = 0; lx < cw; lx++) {
+                if (!filled[ro + lx]) continue;
+                const dx = lx - mx;
+                const pu = dx * uX + dy * uY;
+                const pv = dx * vX + dy * vY;
+                if (pu < minU) minU = pu;
+                if (pu > maxU) maxU = pu;
+                if (pv < minV) minV = pv;
+                if (pv > maxV) maxV = pv;
+            }
+        }
+        const obbL = Math.max(1, maxU - minU + 1);
+        const obbS = Math.max(1, maxV - minV + 1);
+        const obbFill = filledArea / Math.max(1, obbL * obbS);
+
+        // Quick-exit for unambiguously small single cards (preserves <1.5ms/frame latency!)
+        const minCardDim = Math.min(expCardW, expCardH);
+        const maxCardDim = Math.max(expCardW, expCardH);
+        const compAspect = cw / Math.max(1, ch);
+        const definitelySingleFast = (
+            !isDealer &&
+            filledArea < singleCardRefArea * 1.32 &&
+            obbL < maxCardDim * 1.48 &&
+            obbFill >= 0.78
+        );
+        if (definitelySingleFast) {
+            const meas = measureClassicCardAngle(filled, cw, ch, null, 0, nomAngle, compLabels, comp.id, comp.x0, comp.y0, w, h);
+            return {
+                owner: null,
+                filled,
+                subCards: [{
+                    id: 1,
+                    box: { x: comp.x0, y: comp.y0, w: cw, h: ch },
+                    angle: meas.angle,
+                    angleConfident: meas.confident
+                }]
+            };
+        }
+
+        // 3. Detect long, thin, boundary-connected card-to-card shadow seams inside `filled`
+        //    (covers both dark inter-card gaps and subtle L~203 valleys between L~235 overlapping white cards!)
+        const seamRaw = new Uint8Array(cn);
+        const darkSeamCut = localPaperLum - 20;
+        const valleySeamCut = localPaperLum - 15;
+        const valleySideMin = localPaperLum - 16;
+        const dirs = [[1, 0], [0, 1], [1, 1], [1, -1]];
+        for (let ly = 1; ly < ch - 1; ly++) {
+            const ro = ly * cw;
+            const gy = comp.y0 + ly;
+            for (let lx = 1; lx < cw - 1; lx++) {
+                const p = ro + lx;
+                if (!filled[p]) continue;
+                const lum = lums[p];
+                if (lum > valleySeamCut) continue;
+                const idx = (gy * w + (comp.x0 + lx)) * 4;
+                const r = rgba[idx], g = rgba[idx + 1], b = rgba[idx + 2];
+                const maxGB = g > b ? g : b;
+                // Skip bright crimson red card ink (digits/pips)
+                if (r >= 98 && (r - maxGB) >= 26) continue;
+                if (!compMask[p] && lum < darkSeamCut) {
+                    seamRaw[p] = 1;
+                    continue;
+                }
+                // Subtle luminance valley between two overlapping white card sheets
+                const mxC = r > maxGB ? r : maxGB;
+                const mnC = r < g ? (r < b ? r : b) : (g < b ? g : b);
+                if ((mxC - mnC) <= 30) {
+                    let isValley = false;
+                    for (let d = 0; d < 4; d++) {
+                        const dx = dirs[d][0], dy = dirs[d][1];
+                        const ax = lx - dx * 3, ay = ly - dy * 3;
+                        const bx = lx + dx * 3, by = ly + dy * 3;
+                        if (ax < 0 || ax >= cw || ay < 0 || ay >= ch || bx < 0 || bx >= cw || by < 0 || by >= ch) continue;
+                        const ap = ay * cw + ax, bp = by * cw + bx;
+                        if (!filled[ap] || !filled[bp]) continue;
+                        if (lums[ap] >= valleySideMin && lums[bp] >= valleySideMin &&
+                            (lums[ap] - lum) >= 18 && (lums[bp] - lum) >= 18) {
+                            isValley = true;
+                            break;
+                        }
+                    }
+                    if (isValley) seamRaw[p] = 1;
+                }
+            }
+        }
+
+        // Filter seamRaw connected components using the Jordan Curve property of overlapping cards:
+        // Any true card-over-card edge seam inside `filled` is a thin curve entering & exiting the outer
+        // silhouette of the pile at two boundary points separated by >= minSpan (or a super-thin, straight
+        // grey shadow half-seam starting directly at dist<=1px from exterior felt).
+        // This mathematically rejects printed black digits ('10','K','4'), suit pips, and center barcodes!
+        const seam = new Uint8Array(cn);
+        let seamCount = 0;
+        {
+            const sVis = new Uint8Array(cn);
+            const sQ = new Int32Array(cn);
+            const dx8 = [-1, 0, 1, -1, 1, -1, 0, 1];
+            const dy8 = [-1, -1, -1, 0, 0, 1, 1, 1];
+            const minSpan = Math.max(12, Math.round(minCardDim * 0.42));
+            const minDistToOutside = (px, py) => {
+                // Fast check for dist <= 1 or dist <= 2 to exterior (!filled or box edge)
+                if (px === 0 || px === cw - 1 || py === 0 || py === ch - 1) return 1;
+                if (!filled[py * cw + px - 1] || !filled[py * cw + px + 1] ||
+                    !filled[(py - 1) * cw + px] || !filled[(py + 1) * cw + px]) return 1;
+                for (let oy = -2; oy <= 2; oy++) {
+                    const ny = py + oy;
+                    if (ny < 0 || ny >= ch) return 2;
+                    const nro = ny * cw;
+                    for (let ox = -2; ox <= 2; ox++) {
+                        const nx = px + ox;
+                        if (nx < 0 || nx >= cw || !filled[nro + nx]) return 2;
+                    }
+                }
+                return 9;
+            };
+            for (let s = 0; s < cn; s++) {
+                if (!seamRaw[s] || sVis[s]) continue;
+                let head = 0, tail = 0;
+                sQ[tail++] = s; sVis[s] = 1;
+                let sx0 = cw, sx1 = -1, sy0 = ch, sy1 = -1;
+                let sumX = 0, sumY = 0, sumLum = 0;
+                let touchesExt1 = false;
+                const bndPts = [];
+                const pxList = [];
+                while (head < tail) {
+                    const cur = sQ[head++];
+                    pxList.push(cur);
+                    const cx = cur % cw, cy = (cur / cw) | 0;
+                    sumX += cx; sumY += cy; sumLum += lums[cur];
+                    if (cx < sx0) sx0 = cx;
+                    if (cx > sx1) sx1 = cx;
+                    if (cy < sy0) sy0 = cy;
+                    if (cy > sy1) sy1 = cy;
+                    const dOut = minDistToOutside(cx, cy);
+                    if (dOut <= 2) {
+                        bndPts.push(cx, cy);
+                        if (dOut <= 1) touchesExt1 = true;
+                    }
+                    for (let d = 0; d < 8; d++) {
+                        const nx = cx + dx8[d], ny = cy + dy8[d];
+                        if (nx < 0 || nx >= cw || ny < 0 || ny >= ch) continue;
+                        const ni = ny * cw + nx;
+                        if (seamRaw[ni] && !sVis[ni]) {
+                            sVis[ni] = 1;
+                            sQ[tail++] = ni;
+                        }
+                    }
+                }
+                if (bndPts.length === 0) continue;
+                const span = Math.hypot(sx1 - sx0, sy1 - sy0);
+                if (span < minSpan) continue;
+                const avgThick = pxList.length / Math.max(1, span);
+                if (avgThick > 3.5) continue;
+
+                // Measure max separation between boundary-contact points (Jordan Curve check)
+                let maxBndSpan = 0;
+                for (let i = 0; i < bndPts.length; i += 2) {
+                    const ax = bndPts[i], ay = bndPts[i + 1];
+                    for (let j = i + 2; j < bndPts.length; j += 2) {
+                        const d = Math.hypot(bndPts[j] - ax, bndPts[j + 1] - ay);
+                        if (d > maxBndSpan) maxBndSpan = d;
+                    }
+                }
+                let acceptSeam = (maxBndSpan >= minSpan && avgThick <= 3.4);
+
+                // Also allow a broken half-seam if it is a super-thin straight grey shadow line starting
+                // directly at the outer edge (dist<=1px, meanLum>=78 so jet-black digits NEVER match!)
+                if (!acceptSeam && touchesExt1 && avgThick <= 2.4 && (sumLum / pxList.length) >= 78) {
+                    const pmx = sumX / pxList.length, pmy = sumY / pxList.length;
+                    let s20 = 0, s02 = 0, s11 = 0;
+                    for (let k = 0; k < pxList.length; k++) {
+                        const dx = (pxList[k] % cw) - pmx;
+                        const dy = ((pxList[k] / cw) | 0) - pmy;
+                        s20 += dx * dx; s02 += dy * dy; s11 += dx * dy;
+                    }
+                    const tr = s20 + s02;
+                    const disc = Math.sqrt(Math.max(0, (s20 - s02) * (s20 - s02) + 4 * s11 * s11));
+                    const lam1 = (tr + disc) * 0.5;
+                    const lam2 = Math.max(0.25, (tr - disc) * 0.5);
+                    if (lam1 / lam2 >= 20) acceptSeam = true;
+                }
+
+                if (acceptSeam) {
+                    seamCount++;
+                    for (let k = 0; k < pxList.length; k++) seam[pxList[k]] = 1;
+                }
+            }
+        }
+
+        // 4. 2-pass Chamfer 3-4 Distance Transform on `carved = (filled && !seam)`
+        const INF = 0x3fffffff;
+        const dt = new Int32Array(cn);
+        for (let p = 0; p < cn; p++) {
+            dt[p] = (filled[p] && !seam[p]) ? INF : 0;
+        }
+        // Forward pass
+        for (let y = 0; y < ch; y++) {
+            const ro = y * cw;
+            for (let x = 0; x < cw; x++) {
+                const p = ro + x;
+                if (dt[p] === 0) continue;
+                let v = (x === 0 || y === 0) ? 3 : dt[p];
+                if (x > 0 && dt[p - 1] + 3 < v) v = dt[p - 1] + 3;
+                if (y > 0 && dt[p - cw] + 3 < v) v = dt[p - cw] + 3;
+                if (x > 0 && y > 0 && dt[p - cw - 1] + 4 < v) v = dt[p - cw - 1] + 4;
+                if (x + 1 < cw && y > 0 && dt[p - cw + 1] + 4 < v) v = dt[p - cw + 1] + 4;
+                dt[p] = v;
+            }
+        }
+        // Backward pass
+        for (let y = ch - 1; y >= 0; y--) {
+            const ro = y * cw;
+            for (let x = cw - 1; x >= 0; x--) {
+                const p = ro + x;
+                if (dt[p] === 0) continue;
+                let v = (x === cw - 1 || y === ch - 1) ? Math.min(dt[p], 3) : dt[p];
+                if (x + 1 < cw && dt[p + 1] + 3 < v) v = dt[p + 1] + 3;
+                if (y + 1 < ch && dt[p + cw] + 3 < v) v = dt[p + cw] + 3;
+                if (x + 1 < cw && y + 1 < ch && dt[p + cw + 1] + 4 < v) v = dt[p + cw + 1] + 4;
+                if (x > 0 && y + 1 < ch && dt[p + cw - 1] + 4 < v) v = dt[p + cw - 1] + 4;
+                dt[p] = v;
+            }
+        }
+
+        // 5. Find local maxima of `dt` with non-max suppression + saddle-depth check
+        const minPeakDt = Math.max(15, Math.round(minCardDim * 0.24 * 3));
+        const rawPeaks = [];
+        for (let y = 2; y < ch - 2; y++) {
+            const ro = y * cw;
+            for (let x = 2; x < cw - 2; x++) {
+                const v = dt[ro + x];
+                if (v < minPeakDt) continue;
+                let isMax = true;
+                for (let dy = -2; dy <= 2 && isMax; dy++) {
+                    const nro = (y + dy) * cw;
+                    for (let dx = -2; dx <= 2; dx++) {
+                        if (dt[nro + x + dx] > v) { isMax = false; break; }
+                    }
+                }
+                if (isMax) rawPeaks.push({ x, y, dt: v });
+            }
+        }
+        rawPeaks.sort((a, b) => b.dt - a.dt);
+
+        const minPeakDist = Math.max(12, Math.round(minCardDim * 0.58));
+        const peaks = [];
+        const lineMinDt = (ax, ay, bx, by) => {
+            const steps = Math.max(1, Math.ceil(Math.hypot(bx - ax, by - ay)));
+            let m = INF;
+            for (let i = 0; i <= steps; i++) {
+                const t = i / steps;
+                const ix = Math.round(ax + (bx - ax) * t);
+                const iy = Math.round(ay + (by - ay) * t);
+                const dv = dt[iy * cw + ix];
+                if (dv < m) m = dv;
+                if (m === 0) break;
+            }
+            return m;
+        };
+        for (const cand of rawPeaks) {
+            let ok = true;
+            for (const pk of peaks) {
+                const dist = Math.hypot(cand.x - pk.x, cand.y - pk.y);
+                if (dist < minPeakDist) { ok = false; break; }
+                const sad = lineMinDt(cand.x, cand.y, pk.x, pk.y);
+                if (sad > 0 && sad > Math.min(cand.dt, pk.dt) * 0.86) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok) {
+                peaks.push(cand);
+                if (peaks.length >= 5) break;
+            }
+        }
+
+        // 6. Select watershed seeds (or confirm single card)
+        let seeds = [];
+        if (peaks.length >= 2) {
+            seeds = peaks;
+        } else if (seamCount >= 1) {
+            // Check if carved seams cleanly disconnected `filled && !seam` into >= 2 card-sized regions
+            const cVis = new Uint8Array(cn);
+            const cQ = new Int32Array(cn);
+            const carvedSeeds = [];
+            for (let s = 0; s < cn; s++) {
+                if (!filled[s] || seam[s] || cVis[s]) continue;
+                let head = 0, tail = 0;
+                cQ[tail++] = s; cVis[s] = 1;
+                let cArea = 0, bestP = s, bestD = -1;
+                while (head < tail) {
+                    const cur = cQ[head++];
+                    cArea++;
+                    if (dt[cur] > bestD) { bestD = dt[cur]; bestP = cur; }
+                    const cx = cur % cw, cy = (cur / cw) | 0;
+                    if (cx > 0 && filled[cur - 1] && !seam[cur - 1] && !cVis[cur - 1]) { cVis[cur - 1] = 1; cQ[tail++] = cur - 1; }
+                    if (cx + 1 < cw && filled[cur + 1] && !seam[cur + 1] && !cVis[cur + 1]) { cVis[cur + 1] = 1; cQ[tail++] = cur + 1; }
+                    if (cy > 0 && filled[cur - cw] && !seam[cur - cw] && !cVis[cur - cw]) { cVis[cur - cw] = 1; cQ[tail++] = cur - cw; }
+                    if (cy + 1 < ch && filled[cur + cw] && !seam[cur + cw] && !cVis[cur + cw]) { cVis[cur + cw] = 1; cQ[tail++] = cur + cw; }
+                }
+                if (cArea >= minArea && bestD >= Math.max(9, Math.round(minPeakDt * 0.6))) {
+                    carvedSeeds.push({ x: bestP % cw, y: (bestP / cw) | 0, dt: bestD, area: cArea });
+                }
+            }
+            if (carvedSeeds.length >= 2) {
+                carvedSeeds.sort((a, b) => b.area - a.area);
+                seeds = carvedSeeds.slice(0, 5);
+            }
+        }
+
+        // Single-card guard & flush-fan fallback when neither DT peaks nor carved components split
+        if (seeds.length < 2) {
+            const obbAspect = obbL / Math.max(1, obbS);
+            // A solid un-seamed single-peak rectangle with card-like aspect (<= 1.72) is ALWAYS a single card
+            // regardless of camera zoom level; true flush multi-card piles have obbAspect > 1.72, notches (obbFill < 0.84),
+            // a shadow seam (seamCount >= 1), or >= 2 DT peaks!
+            const isPureSingleCardRect = (seamCount === 0 && obbFill >= 0.84 && obbAspect <= 1.72);
+            const looksSingleSeat = !isDealer && seamCount === 0 && (
+                isPureSingleCardRect ||
+                (obbFill >= 0.78 && obbAspect <= 1.85 && filledArea <= singleCardRefArea * 3.6) ||
+                (filledArea < singleCardRefArea * 1.38 && obbL < maxCardDim * 1.55)
+            );
+            const looksSingleDealer = isDealer && seamCount === 0 && (
+                isPureSingleCardRect || cw < expCardW * 1.90 || compAspect < 1.80
+            );
+            if (!looksSingleSeat && !looksSingleDealer) {
+                const isFlushDealerFan = isDealer && cw >= expCardW * 1.90 && compAspect >= 1.80;
+                // Only treat a 0-seam, 1-peak component as a flush multi-card pile when it is genuinely
+                // elongated (obbL >= 1.58*maxCardDim && obbAspect >= 1.72); a compact L-shaped component
+                // with low obbFill is a single card partially covered by a separate adjacent card!
+                const isFlushPile = !isDealer && filledArea >= singleCardRefArea * 1.55 && (
+                    (obbL >= maxCardDim * 1.58 && obbAspect >= 1.72) ||
+                    (seamCount >= 1 && obbL >= maxCardDim * 1.38)
+                );
+                if (isFlushDealerFan) {
+                    const nEst = Math.max(2, Math.min(5, Math.round(cw / Math.max(16, expCardW * 0.95))));
+                    for (let k = 0; k < nEst; k++) {
+                        const bx0 = Math.floor((k / nEst) * cw);
+                        const bx1 = Math.min(cw - 1, Math.floor(((k + 1) / nEst) * cw) - 1);
+                        let bestP = -1, bestD = -1;
+                        for (let ly = 0; ly < ch; ly++) {
+                            const ro = ly * cw;
+                            for (let lx = bx0; lx <= bx1; lx++) {
+                                if (filled[ro + lx] && dt[ro + lx] > bestD) {
+                                    bestD = dt[ro + lx];
+                                    bestP = ro + lx;
+                                }
+                            }
+                        }
+                        if (bestP >= 0) seeds.push({ x: bestP % cw, y: (bestP / cw) | 0, dt: bestD });
+                    }
+                } else if (isFlushPile) {
+                    const nEst = Math.max(2, Math.min(5, Math.round(Math.max(
+                        filledArea / Math.max(1, singleCardRefArea * 1.15),
+                        obbL / Math.max(16, maxCardDim * 0.85)
+                    ))));
+                    const spanU = Math.max(1, maxU - minU);
+                    for (let k = 0; k < nEst; k++) {
+                        const loU = minU + (k / nEst) * spanU;
+                        const hiU = minU + ((k + 1) / nEst) * spanU;
+                        let bestP = -1, bestD = -1;
+                        for (let ly = 0; ly < ch; ly++) {
+                            const ro = ly * cw;
+                            const dy = ly - my;
+                            for (let lx = 0; lx < cw; lx++) {
+                                if (!filled[ro + lx]) continue;
+                                const pu = (lx - mx) * uX + dy * uY;
+                                if (pu >= loU && pu <= hiU && dt[ro + lx] > bestD) {
+                                    bestD = dt[ro + lx];
+                                    bestP = ro + lx;
+                                }
+                            }
+                        }
+                        if (bestP >= 0) seeds.push({ x: bestP % cw, y: (bestP / cw) | 0, dt: bestD });
+                    }
+                }
+            }
+        }
+
+        // Single card result
+        if (seeds.length < 2) {
+            const meas = isDealer
+                ? { angle: 0, confident: true }
+                : measureClassicCardAngle(filled, cw, ch, null, 0, nomAngle, compLabels, comp.id, comp.x0, comp.y0, w, h);
+            return {
+                owner: null,
+                filled,
+                subCards: [{
+                    id: 1,
+                    box: { x: comp.x0, y: comp.y0, w: cw, h: ch },
+                    angle: meas.angle,
+                    angleConfident: meas.confident
+                }]
+            };
+        }
+
+        // 7. Linear-time O(cw * ch) Bucket-Dijkstra Watershed over `filled` (high cost across `seam`)
+        const dist = new Int32Array(cn);
+        dist.fill(INF);
+        const owner = new Uint8Array(cn);
+        const BUCKETS = 32;
+        const buckets = new Array(BUCKETS);
+        for (let b = 0; b < BUCKETS; b++) buckets[b] = [];
+        let activeCnt = 0;
+
+        for (let k = 0; k < seeds.length; k++) {
+            const sp = seeds[k].y * cw + seeds[k].x;
+            dist[sp] = 0;
+            owner[sp] = k + 1;
+            buckets[0].push(sp);
+            activeCnt++;
+        }
+
+        const dx4 = [-1, 1, 0, 0];
+        const dy4 = [0, 0, -1, 1];
+        let curD = 0;
+        const valleyCostCut = localPaperLum - 26;
+        while (activeCnt > 0) {
+            const bIdx = curD & 31;
+            const bucket = buckets[bIdx];
+            if (bucket.length === 0) {
+                curD++;
+                continue;
+            }
+            for (let bi = 0; bi < bucket.length; bi++) {
+                const p = bucket[bi];
+                activeCnt--;
+                if (dist[p] < curD) continue;
+                const ow = owner[p];
+                const cx = p % cw, cy = (p / cw) | 0;
+                const fromSeam = seam[p];
+                for (let d = 0; d < 4; d++) {
+                    const nx = cx + dx4[d], ny = cy + dy4[d];
+                    if (nx < 0 || nx >= cw || ny < 0 || ny >= ch) continue;
+                    const np = ny * cw + nx;
+                    if (!filled[np]) continue;
+                    const step = (seam[np] || fromSeam) ? 18 : (lums[np] < valleyCostCut ? 4 : 1);
+                    const nd = curD + step;
+                    if (nd < dist[np]) {
+                        dist[np] = nd;
+                        owner[np] = ow;
+                        buckets[nd & 31].push(np);
+                        activeCnt++;
+                    }
+                }
+            }
+            bucket.length = 0;
+            curD++;
+        }
+
+        // 8. Compute tight per-card bounding boxes + individual card angles
+        const numCards = seeds.length;
+        const x0s = new Int32Array(numCards + 1).fill(cw);
+        const y0s = new Int32Array(numCards + 1).fill(ch);
+        const x1s = new Int32Array(numCards + 1).fill(-1);
+        const y1s = new Int32Array(numCards + 1).fill(-1);
+        const areas = new Int32Array(numCards + 1);
+
+        for (let ly = 0; ly < ch; ly++) {
+            const ro = ly * cw;
+            for (let lx = 0; lx < cw; lx++) {
+                const ow = owner[ro + lx];
+                if (ow <= 0) continue;
+                areas[ow]++;
+                if (lx < x0s[ow]) x0s[ow] = lx;
+                if (lx > x1s[ow]) x1s[ow] = lx;
+                if (ly < y0s[ow]) y0s[ow] = ly;
+                if (ly > y1s[ow]) y1s[ow] = ly;
+            }
+        }
+
+        const subCards = [];
+        for (let k = 1; k <= numCards; k++) {
+            if (areas[k] < minArea || x1s[k] < x0s[k] || y1s[k] < y0s[k]) continue;
+            const kw = x1s[k] - x0s[k] + 1;
+            const kh = y1s[k] - y0s[k] + 1;
+            if (kw < 11 || kh < 12) continue;
+            const bx0 = Math.max(0, comp.x0 + x0s[k] - 1);
+            const by0 = Math.max(0, comp.y0 + y0s[k] - 1);
+            const bx1 = Math.min(w - 1, comp.x0 + x1s[k] + 1);
+            const by1 = Math.min(h - 1, comp.y0 + y1s[k] + 1);
+            const meas = isDealer
+                ? { angle: 0, confident: true }
+                : measureClassicCardAngle(filled, cw, ch, owner, k, nomAngle, compLabels, comp.id, comp.x0, comp.y0, w, h);
+            subCards.push({
+                id: k,
+                box: { x: bx0, y: by0, w: bx1 - bx0 + 1, h: by1 - by0 + 1 },
+                angle: meas.angle,
+                angleConfident: meas.confident
+            });
+        }
+
+        // Fallback if all shards were rejected
+        if (subCards.length === 0) {
+            const meas = isDealer
+                ? { angle: 0, confident: true }
+                : measureClassicCardAngle(filled, cw, ch, null, 0, nomAngle, compLabels, comp.id, comp.x0, comp.y0, w, h);
+            return {
+                owner: null,
+                filled,
+                subCards: [{
+                    id: 1,
+                    box: { x: comp.x0, y: comp.y0, w: cw, h: ch },
+                    angle: meas.angle,
+                    angleConfident: meas.confident
+                }]
+            };
+        }
+
+        subCards.sort((a, b) => (a.box.x - b.box.x) || ((b.box.y + b.box.h) - (a.box.y + a.box.h)));
+        return { owner, filled, subCards };
+    }
+
     // Resolution-invariant Classic Felt card detector
     function detectClassicFeltZone(rgba, w, h, refGameW, refGameH, solidMask, model, config, opts) {
         const cfg = config || createDefaultConfig('classic');
@@ -5759,16 +7027,18 @@
         const minArea = Math.max(90, Math.round(singleCardRefArea * 0.18));
 
         const n = w * h;
-        const vis = sharedScratch.u8('dcf_vis', n);
+        const compLabels = sharedScratch.i32('dcf_lbl', n);
         const q = sharedScratch.i32('dcf_q', n);
         const rawComps = [];
+        let nextCompId = 1;
 
         for (let sy = 0; sy < h; sy++) {
             for (let sx = 0; sx < w; sx++) {
                 const s = sy * w + sx;
-                if (!solidMask[s] || vis[s]) continue;
+                if (!solidMask[s] || compLabels[s]) continue;
+                const cid = nextCompId++;
                 let head = 0, tail = 0;
-                q[tail++] = s; vis[s] = 1;
+                q[tail++] = s; compLabels[s] = cid;
                 let x0 = sx, x1 = sx, y0 = sy, y1 = sy, area = 0;
                 while (head < tail) {
                     const cur = q[head++];
@@ -5778,14 +7048,14 @@
                     if (cx > x1) x1 = cx;
                     if (cy < y0) y0 = cy;
                     if (cy > y1) y1 = cy;
-                    if (cx > 0 && solidMask[cur - 1] && !vis[cur - 1]) { vis[cur - 1] = 1; q[tail++] = cur - 1; }
-                    if (cx < w - 1 && solidMask[cur + 1] && !vis[cur + 1]) { vis[cur + 1] = 1; q[tail++] = cur + 1; }
-                    if (cy > 0 && solidMask[cur - w] && !vis[cur - w]) { vis[cur - w] = 1; q[tail++] = cur - w; }
-                    if (cy < h - 1 && solidMask[cur + w] && !vis[cur + w]) { vis[cur + w] = 1; q[tail++] = cur + w; }
+                    if (cx > 0 && solidMask[cur - 1] && !compLabels[cur - 1]) { compLabels[cur - 1] = cid; q[tail++] = cur - 1; }
+                    if (cx < w - 1 && solidMask[cur + 1] && !compLabels[cur + 1]) { compLabels[cur + 1] = cid; q[tail++] = cur + 1; }
+                    if (cy > 0 && solidMask[cur - w] && !compLabels[cur - w]) { compLabels[cur - w] = cid; q[tail++] = cur - w; }
+                    if (cy < h - 1 && solidMask[cur + w] && !compLabels[cur + w]) { compLabels[cur + w] = cid; q[tail++] = cur + w; }
                 }
                 const cw = x1 - x0 + 1, ch = y1 - y0 + 1;
                 if (area >= minArea && cw >= 11 && ch >= 12) {
-                    rawComps.push({ x0, y0, x1, y1, w: cw, h: ch, area });
+                    rawComps.push({ id: cid, x0, y0, x1, y1, w: cw, h: ch, area });
                 }
             }
         }
@@ -5794,11 +7064,17 @@
         const zoneKey = isDealer ? 'dealerFelt' : 'seat';
         const cards = [];
 
-        const evalSub = (box, pcaAngle, seatEst) => {
+        const evalSub = (box, measuredAngle, angleConfident, seatEst, srcRgba, srcW, srcH, srcBox) => {
             const nomAngle = isDealer ? 0 : (typeof o.fixedAngleRad === 'number' ? o.fixedAngleRad : seatNominalAngleRad(seatEst, cfg));
-            const usePca = !isDealer && Math.abs(pcaAngle) > 0.06 && Math.abs(pcaAngle - nomAngle) <= 0.30;
-            const deskewAngle = usePca ? pcaAngle : nomAngle;
-            const feats = extractCardFeatures(rgba, w, h, box, Object.assign({}, o, {
+            let deskewAngle = nomAngle;
+            if (!isDealer && typeof o.fixedAngleRad !== 'number') {
+                if (angleConfident) {
+                    deskewAngle = Math.abs(measuredAngle) >= 0.055 ? measuredAngle : 0;
+                } else if (Math.abs(measuredAngle) > 0.06 && Math.abs(measuredAngle - nomAngle) <= 0.35) {
+                    deskewAngle = measuredAngle;
+                }
+            }
+            const feats = extractCardFeatures(srcRgba || rgba, srcW || w, srcH || h, srcBox || box, Object.assign({}, o, {
                 config: cfg,
                 modelType: 'classic',
                 zoneKey,
@@ -5820,45 +7096,89 @@
             }
         };
 
+        // Helper: isolate a sub-card from neighboring piled cards (>2px inside another card -> green felt)
+        // so overlapping cards at different angles never pollute each other's color, rank, or deskew trim!
+        const buildIsolatedSubRgba = (subBox, comp, owner, cardId) => {
+            const sw = subBox.w, sh = subBox.h;
+            const out = new Uint8ClampedArray(sw * sh * 4);
+            const cw = comp.w, ch = comp.h;
+            for (let sy = 0; sy < sh; sy++) {
+                const gy = subBox.y + sy;
+                const ly = gy - comp.y0;
+                const dstRow = sy * sw;
+                const srcRow = gy * w;
+                for (let sx = 0; sx < sw; sx++) {
+                    const gx = subBox.x + sx;
+                    const lx = gx - comp.x0;
+                    const di = (dstRow + sx) * 4;
+                    let maskForeign = false;
+                    if (owner && lx >= 0 && lx < cw && ly >= 0 && ly < ch) {
+                        const ow = owner[ly * cw + lx];
+                        if (ow > 0 && ow !== cardId) {
+                            // Keep a 2px grace margin along the shared seam so card's own edge strokes aren't clipped
+                            let nearOwn = false;
+                            for (let dy = -2; dy <= 2 && !nearOwn; dy++) {
+                                const ny = ly + dy;
+                                if (ny < 0 || ny >= ch) continue;
+                                const nro = ny * cw;
+                                for (let dx = -2; dx <= 2; dx++) {
+                                    const nx = lx + dx;
+                                    if (nx >= 0 && nx < cw && owner[nro + nx] === cardId) {
+                                        nearOwn = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (!nearOwn) maskForeign = true;
+                        }
+                    } else if (!owner) {
+                        const lbl = compLabels[srcRow + gx];
+                        if (lbl > 0 && lbl !== comp.id) maskForeign = true;
+                    }
+                    if (maskForeign) {
+                        out[di] = 20; out[di + 1] = 90; out[di + 2] = 40; out[di + 3] = 255;
+                    } else {
+                        const si = (srcRow + gx) * 4;
+                        out[di] = rgba[si]; out[di + 1] = rgba[si + 1]; out[di + 2] = rgba[si + 2]; out[di + 3] = rgba[si + 3];
+                    }
+                }
+            }
+            return out;
+        };
+
         for (const comp of rawComps) {
             const seatEst = o.fixedSeat || mapArcXToSeat((comp.x0 + comp.x1) * 0.5 / w);
-            const estCards = Math.max(1, Math.min(5, Math.round(comp.area / singleCardRefArea)));
-            const compAspect = comp.w / Math.max(1, comp.h);
-            const rectFill = comp.area / Math.max(1, comp.w * comp.h);
-            const looksLikeSingleCardRect = (compAspect >= 0.56 && compAspect <= 0.96 && rectFill >= 0.74 && comp.area <= singleCardRefArea * 3.4);
-            const isWideDealerFan = isDealer && comp.w >= expCardW * 1.65 && compAspect >= 1.18;
-            const allowSplit = !looksLikeSingleCardRect && (
-                isWideDealerFan ||
-                (estCards >= 2 && comp.area >= singleCardRefArea * 1.55 &&
-                 (comp.w >= expCardW * 1.55 || comp.h >= expCardH * 1.55))
+            const nomAngle = isDealer ? 0 : (typeof o.fixedAngleRad === 'number' ? o.fixedAngleRad : seatNominalAngleRad(seatEst, cfg));
+            const seg = segmentClassicPileComponent(
+                rgba, w, h, compLabels, comp,
+                expCardW, expCardH, singleCardRefArea, minArea, isDealer, nomAngle
             );
 
-            if (!allowSplit) {
-                const angle = estimateMaskOrientation(solidMask, w, comp);
-                evalSub({ x: comp.x0, y: comp.y0, w: comp.w, h: comp.h }, angle, seatEst);
-                continue;
-            }
-
-            const splitHorizontal = isDealer || (comp.w >= comp.h * 1.15);
-            if (splitHorizontal) {
-                const nSlices = Math.max(2, Math.min(5, Math.round(comp.w / Math.max(14, expCardW * 0.85))));
-                for (let k = 0; k < nSlices; k++) {
-                    const sx0 = comp.x0 + Math.round((k / nSlices) * comp.w);
-                    const sx1 = comp.x0 + Math.round(((k + 1) / nSlices) * comp.w);
-                    const sSeat = o.fixedSeat || mapArcXToSeat((sx0 + sx1) * 0.5 / w);
-                    evalSub({ x: sx0, y: comp.y0, w: Math.max(12, sx1 - sx0), h: comp.h }, 0, sSeat);
+            if (seg.subCards.length === 1 && !seg.owner) {
+                const sc = seg.subCards[0];
+                // Check if another disconnected card intrudes into this single card's axis-aligned bbox
+                let hasForeignComp = false;
+                if (rawComps.length > 1) {
+                    for (const other of rawComps) {
+                        if (other === comp) continue;
+                        if (other.x0 <= sc.box.x + sc.box.w - 1 && other.x1 >= sc.box.x &&
+                            other.y0 <= sc.box.y + sc.box.h - 1 && other.y1 >= sc.box.y) {
+                            hasForeignComp = true;
+                            break;
+                        }
+                    }
+                }
+                if (hasForeignComp) {
+                    const iso = buildIsolatedSubRgba(sc.box, comp, null, 1);
+                    evalSub(sc.box, sc.angle, sc.angleConfident, seatEst, iso, sc.box.w, sc.box.h, { x: 0, y: 0, w: sc.box.w, h: sc.box.h });
+                } else {
+                    evalSub(sc.box, sc.angle, sc.angleConfident, seatEst);
                 }
             } else {
-                const nSlices = Math.max(2, Math.min(4, estCards));
-                for (let k = 0; k < nSlices; k++) {
-                    const invK = nSlices - 1 - k;
-                    const sy0 = comp.y0 + Math.round((invK / nSlices) * comp.h);
-                    const sy1 = comp.y0 + Math.round(((invK + 1) / nSlices) * comp.h);
-                    const subBox = { x: comp.x0, y: sy0, w: comp.w, h: Math.max(14, sy1 - sy0) };
-                    const angle = estimateMaskOrientation(solidMask, w, {
-                        x0: subBox.x, y0: subBox.y, x1: subBox.x + subBox.w - 1, y1: subBox.y + subBox.h - 1
-                    });
-                    evalSub(subBox, angle, seatEst);
+                for (const sc of seg.subCards) {
+                    const sSeat = o.fixedSeat || mapArcXToSeat((sc.box.x + sc.box.w * 0.5) / w);
+                    const iso = buildIsolatedSubRgba(sc.box, comp, seg.owner, sc.id);
+                    evalSub(sc.box, sc.angle, sc.angleConfident, sSeat, iso, sc.box.w, sc.box.h, { x: 0, y: 0, w: sc.box.w, h: sc.box.h });
                 }
             }
         }
@@ -7825,6 +9145,7 @@
         rectSumIntegral,
         measureFastMotion,
         isGoldCoinOrSparkle,
+        isTableFeltColor,
         isDealerFingerSkin,
         hasPhysicalCardBarcode,
         normalizeVec,
@@ -7843,6 +9164,7 @@
         detectInfiniteHoleZone,
         detectInfiniteBettingPhase,
         buildClassicFeltSolidMask,
+        estimateClassicCardAngle,
         detectClassicFeltZone,
         createInfiniteSlotTracker,
         createClassicSeatTracker,

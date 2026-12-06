@@ -2,7 +2,7 @@
 /* global importScripts, BJScannerModel */
 'use strict';
 
-importScripts('scanner_model.js?v=80');
+importScripts('scanner_model.js?v=83');
 
 self.onmessage = function (e) {
     const msg = e.data || {};

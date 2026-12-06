@@ -435,6 +435,7 @@
                         <option value="D">♦ Diamonds</option>
                     </select>
                     <button type="button" class="act-btn" id="btnDedupDataset" title="Remove exact duplicate samples saved from the same frozen card">Remove Duplicates</button>
+                    <button type="button" class="act-btn" id="btnReextractAllSamples" title="Re-extract rank &amp; suit features for all saved patches using the latest border cleanup &amp; 4:2:0 red-ink extractor (keeps all labels &amp; custom boxes)">Re-Extract All Patches</button>
                     <button type="button" class="act-btn act-primary" id="btnGoTrainFromDataset" style="margin-left:auto;">Go to Train Model →</button>
                 </div>
 
@@ -472,6 +473,14 @@
                                 <button type="button" class="act-btn" id="btnEditFlipRank180">Flip Rank 180°</button>
                                 <button type="button" class="act-btn" id="btnEditFlipSuit180">Flip Suit 180°</button>
                                 <button type="button" class="act-btn" id="btnEditAutoExtract" title="Re-run smart auto-extraction on this saved patch PNG">Auto Re-Extract</button>
+                            </div>
+                            <div class="tr-toolbar" style="margin-bottom:8px;">
+                                <span style="font-size:0.76rem; color:var(--muted);">Straighten Patch:</span>
+                                <button type="button" class="act-btn" id="btnEditRotMinus" title="Rotate patch -5°">↺ -5°</button>
+                                <button type="button" class="act-btn" id="btnEditAutoStraighten" title="Auto-estimate and straighten tilted card patch">Auto Straighten</button>
+                                <button type="button" class="act-btn" id="btnEditRotPlus" title="Rotate patch +5°">↻ +5°</button>
+                                <button type="button" class="act-btn" id="btnEditRotReset" title="Reset rotation to 0°">0°</button>
+                                <span id="lblEditRotDeg" style="font-size:0.76rem; color:var(--accent); font-weight:700; min-width:34px;">0°</span>
                             </div>
                             <div class="tr-toolbar" style="margin-bottom:10px;">
                                 <label style="display:flex; align-items:center; gap:5px; font-size:0.8rem;">
@@ -646,7 +655,7 @@
         </div>
     </div>
 
-    <script src="scanner_model.js?v=80"></script>
-    <script src="trainer.js?v=74"></script>
+    <script src="scanner_model.js?v=83"></script>
+    <script src="trainer.js?v=77"></script>
 </body>
 </html>

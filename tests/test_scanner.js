@@ -3799,6 +3799,588 @@ function testClassic7BorderCleanupAndMultiAnglePiles() {
     console.log('  [PASS] Classic 7-Seat border/purple-felt cleanup & multi-angle piled-card watershed segmentation verified');
 }
 
+function testClassic7Chroma420RedInkAndTiltTraining() {
+    const clsCfg = M.createDefaultConfig('classic');
+    clsCfg.tracker.suitConfMin = 0.0;
+    clsCfg.tracker.rankConfMin = 0.0;
+    clsCfg.tracker.minBoxConf = 0.0;
+
+    const setPx = (buf, w, h, x, y, rgb) => {
+        if (x < 0 || x >= w || y < 0 || y >= h) return;
+        const i = (y * w + x) * 4;
+        buf[i] = rgb[0]; buf[i + 1] = rgb[1]; buf[i + 2] = rgb[2]; buf[i + 3] = 255;
+    };
+
+    // --- 1. 4:2:0 Chroma-subsampled red heart (♥): bright-paper pink bleed MUST NOT fill cleft or grow tip tail ---
+    {
+        const W = 72, H = 84;
+        const makeCard = (withBleed) => {
+            const buf = createRgba(W, H, [58, 28, 41]);
+            fillRect(buf, W, H, 6, 6, 60, 72, [232, 232, 234]);
+            stampRank(buf, W, H, 12, 11, '7', 2, [188, 36, 44]);
+            stampSuitPip(buf, W, H, 20, 40, 7.0, 'H', [188, 36, 44]);
+            if (withBleed) {
+                // Inject 4:2:0 bright-paper pink chroma bleed (lum≈210, red≈52) into the top heart cleft
+                // AND 3px below the bottom tip (exact artifact from real Evolution Classic 7 sample #53 7♥)
+                for (let y = 32; y <= 37; y++) {
+                    for (let x = 18; x <= 22; x++) {
+                        const i = (y * W + x) * 4;
+                        if (buf[i] > 210 && buf[i + 1] > 210) setPx(buf, W, H, x, y, [246, 193, 196]);
+                    }
+                }
+                for (let y = 47; y <= 50; y++) {
+                    for (let x = 18; x <= 22; x++) {
+                        const i = (y * W + x) * 4;
+                        if (buf[i] > 210 && buf[i + 1] > 210) setPx(buf, W, H, x, y, [246, 194, 196]);
+                    }
+                }
+            }
+            return buf;
+        };
+        const cleanF = M.extractCardFeatures(makeCard(false), W, H, { x: 6, y: 6, w: 60, h: 72 }, {
+            config: clsCfg, modelType: 'classic', zoneKey: 'seat', forceExtract: true
+        });
+        const bleedF = M.extractCardFeatures(makeCard(true), W, H, { x: 6, y: 6, w: 60, h: 72 }, {
+            config: clsCfg, modelType: 'classic', zoneKey: 'seat', forceExtract: true
+        });
+        assert(cleanF && bleedF && cleanF.suitBox && bleedF.suitBox, '4:2:0 heart features extracted');
+        assert.strictEqual(bleedF.color, 'R', '4:2:0 heart card detected as Red');
+        // Heart cleft must remain clearly recessed (lobes stronger than center cleft valley)
+        let midTop = 0, lobeTop = 0;
+        for (let y = 0; y < 3; y++) {
+            midTop += (bleedF.suit16x16[y * 16 + 7] + bleedF.suit16x16[y * 16 + 8]) * 0.5;
+            lobeTop += (bleedF.suit16x16[y * 16 + 3] + bleedF.suit16x16[y * 16 + 4] +
+                        bleedF.suit16x16[y * 16 + 11] + bleedF.suit16x16[y * 16 + 12]) * 0.25;
+        }
+        assert(
+            lobeTop > midTop + 0.15,
+            `4:2:0 pink bleed must NOT fill heart cleft (lobeTop=${lobeTop.toFixed(2)}, midTop=${midTop.toFixed(2)})`
+        );
+        // Bottom bleed tail must NOT inflate suitBox height
+        assert(
+            Math.abs(bleedF.suitBox.h - cleanF.suitBox.h) <= 0.03,
+            `4:2:0 bottom pink tail must NOT inflate suitBox.h (clean=${cleanF.suitBox.h.toFixed(3)}, bleed=${bleedF.suitBox.h.toFixed(3)})`
+        );
+    }
+
+    // --- 2. 4:2:0 Chroma-weak dark-red '3' arch rescue + neutral-black smudge/barcode rejection ---
+    {
+        const W = 72, H = 84;
+        const make3Card = (chromaWeakTopArch, withBlackBarcode) => {
+            const buf = createRgba(W, H, [58, 28, 41]);
+            fillRect(buf, W, H, 6, 6, 60, 72, [232, 232, 234]);
+            stampRank(buf, W, H, 12, 11, '3', 2, [186, 34, 42]);
+            stampSuitPip(buf, W, H, 20, 40, 6.5, 'H', [186, 34, 42]);
+            if (chromaWeakTopArch) {
+                // Weaken chroma on the top-left arch of '3' (lum≈77, red≈21 < 28) while keeping dark red core
+                for (let y = 11; y <= 14; y++) {
+                    for (let x = 12; x <= 19; x++) {
+                        const i = (y * W + x) * 4;
+                        if (buf[i] > 140 && buf[i + 1] < 80) setPx(buf, W, H, x, y, [94, 72, 74]);
+                    }
+                }
+            }
+            if (withBlackBarcode) {
+                // Place a neutral-black barcode/smudge bar right beside the rank inside the custom box
+                fillRect(buf, W, H, 25, 13, 4, 10, [42, 42, 42]);
+            }
+            return buf;
+        };
+        const ref3 = M.extractCardFeatures(make3Card(false, false), W, H, { x: 6, y: 6, w: 60, h: 72 }, {
+            config: clsCfg, modelType: 'classic', zoneKey: 'seat',
+            customAnchors: { rank: [0.06, 0.05, 0.42, 0.28], suit: [0.08, 0.34, 0.34, 0.28] },
+            forceExtract: true
+        });
+        const weak3 = M.extractCardFeatures(make3Card(true, true), W, H, { x: 6, y: 6, w: 60, h: 72 }, {
+            config: clsCfg, modelType: 'classic', zoneKey: 'seat',
+            customAnchors: { rank: [0.06, 0.05, 0.42, 0.28], suit: [0.08, 0.34, 0.34, 0.28] },
+            forceExtract: true
+        });
+        assert(ref3 && weak3, '4:2:0 chroma-weak 3♥ extracted');
+        assert.strictEqual(weak3.color, 'R', 'Chroma-weak 3♥ stays Red');
+        let dot = 0, na = 0, nb = 0;
+        for (let i = 0; i < ref3.rank20x24.length; i++) {
+            dot += ref3.rank20x24[i] * weak3.rank20x24[i];
+            na += ref3.rank20x24[i] * ref3.rank20x24[i];
+            nb += weak3.rank20x24[i] * weak3.rank20x24[i];
+        }
+        const cosSim = dot / (Math.sqrt(na * nb) + 1e-9);
+        assert(
+            cosSim >= 0.85,
+            `Chroma-weak dark-red '3' arch must be rescued while rejecting adjacent black barcode (cos=${cosSim.toFixed(3)})`
+        );
+    }
+
+    // --- 3. 3D Table-Plane Canonical Alignment: biased-angle Classic 7 training generalizes to opposite seat tilts ---
+    // Render foreshortened table-plane cards (s=0.58) rotated on the flat felt at angleDeg!
+    const renderForeshortenedClassicCard = (rank, suit, angleDeg) => {
+        const cw = 48, ch = 64, tmpW = 76, tmpH = 88;
+        const cardBuf = createRgba(tmpW, tmpH, [58, 28, 41]);
+        fillRect(cardBuf, tmpW, tmpH, 14, 12, cw, ch, [234, 235, 237]);
+        const isRed = (suit === 'H' || suit === 'D');
+        const ink = isRed ? [196, 34, 42] : [26, 28, 32];
+        stampRank(cardBuf, tmpW, tmpH, 18, 16, rank, 2, ink);
+        stampSuitPip(cardBuf, tmpW, tmpH, 24, 42, 6.4, suit, ink);
+
+        const W = 96, H = 80, s = 0.58;
+        const scene = createRgba(W, H, [58, 28, 41]);
+        const rad = (angleDeg * Math.PI) / 180;
+        const c = Math.cos(rad), sn = Math.sin(rad);
+        let bx0 = W, by0 = H, bx1 = 0, by1 = 0;
+        for (let y = 0; y < H; y++) {
+            const ry = (y - H * 0.5) / s;
+            for (let x = 0; x < W; x++) {
+                const rx = x - W * 0.5;
+                const sx = tmpW * 0.5 + rx * c + ry * sn;
+                const sy = tmpH * 0.5 - rx * sn + ry * c;
+                if (sx >= 0 && sx <= tmpW - 1 && sy >= 0 && sy <= tmpH - 1) {
+                    const ix = Math.floor(sx), iy = Math.floor(sy);
+                    const ix1 = Math.min(tmpW - 1, ix + 1), iy1 = Math.min(tmpH - 1, iy + 1);
+                    const fx = sx - ix, fy = sy - iy;
+                    const i00 = (iy * tmpW + ix) * 4, i10 = i00 + 4, i01 = i00 + tmpW * 4, i11 = i01 + 4;
+                    const di = (y * W + x) * 4;
+                    for (let chI = 0; chI < 3; chI++) {
+                        scene[di + chI] = Math.round(
+                            (cardBuf[i00 + chI] * (1 - fx) + cardBuf[i10 + chI] * fx) * (1 - fy) +
+                            (cardBuf[i01 + chI] * (1 - fx) + cardBuf[i11 + chI] * fx) * fy
+                        );
+                    }
+                    if (scene[di] > 180 && scene[di + 1] > 180) {
+                        if (x < bx0) bx0 = x; if (x > bx1) bx1 = x;
+                        if (y < by0) by0 = y; if (y > by1) by1 = y;
+                    }
+                }
+            }
+        }
+        return M.extractCardFeatures(scene, W, H, { x: bx0, y: by0, w: bx1 - bx0 + 1, h: by1 - by0 + 1 }, {
+            config: clsCfg, modelType: 'classic', zoneKey: 'seat', forceExtract: true
+        });
+    };
+
+    const samples = [];
+    let sid = 1;
+    // Deliberately bias training seat angles: ALL '3's tilted CCW (-28°..-8°), ALL 'J's tilted CW (+10°..+30°)!
+    for (const [rank, angles] of [
+        ['3', [-28, -22, -16, -10, -8]],
+        ['J', [10, 14, 18, 24, 30]],
+        ['7', [-18, -8, 0, 10, 18]]
+    ]) {
+        for (const suit of ['H', 'D']) {
+            for (const ang of angles) {
+                const f = renderForeshortenedClassicCard(rank, suit, ang);
+                assert(f && f.rankBox && f.suitBox, `Rendered training ${rank}${suit} @ ${ang}°`);
+                samples.push({
+                    id: `tilt_${sid++}`,
+                    isNegative: false,
+                    rank,
+                    suit,
+                    zone: 'seat',
+                    rank20x24: Array.from(f.rank20x24),
+                    suit16x16: Array.from(f.suit16x16),
+                    rankFeat: Array.from(f.rankFeat),
+                    suitFeat: Array.from(f.suitFeat),
+                    validFeat: Array.from(f.validFeat)
+                });
+            }
+        }
+    }
+    const rawModel = M.trainScannerModel(samples, { modelType: 'classic', preset: 'fast', seed: 20261202 });
+    assert.strictEqual(rawModel.rankCanonical3D, true, 'Classic model enables 3D-canonical rank alignment');
+    const hydrated = M.hydrateModel(rawModel);
+
+    // Evaluate on completely UNSEEN opposite-angle 3D-foreshortened cards!
+    const unseenCases = [
+        { rank: '3', suit: 'H', ang: 24 },   // Opposite of ALL training '3's (matches 'J' seat tilt!)
+        { rank: 'J', suit: 'D', ang: -24 },  // Opposite of ALL training 'J's (matches '3' seat tilt!)
+        { rank: '7', suit: 'H', ang: 22 }    // Tilted 7♥ must stay 7♥ (not 7♦!)
+    ];
+    for (const tc of unseenCases) {
+        const f = renderForeshortenedClassicCard(tc.rank, tc.suit, tc.ang);
+        assert(f, `Rendered unseen ${tc.rank}${tc.suit} @ ${tc.ang}°`);
+        const pred = M.classifyCardFeatures(f, hydrated, clsCfg, { ignoreValidator: true, keepLowConf: true, rawRank: true });
+        assert.strictEqual(
+            pred.rank, tc.rank,
+            `Opposite-seat unseen ${tc.rank}${tc.suit} @ ${tc.ang}° must predict rank=${tc.rank} (got ${pred.rank} conf=${pred.rankConf.toFixed(2)})`
+        );
+        assert.strictEqual(
+            pred.suit, tc.suit,
+            `Opposite-seat unseen ${tc.rank}${tc.suit} @ ${tc.ang}° must predict suit=${tc.suit} (got ${pred.suit} conf=${pred.suitConf.toFixed(2)})`
+        );
+    }
+
+    console.log('  [PASS] Classic 7-Seat 4:2:0 red-ink extraction (♥ cleft/tip + dark-red 3 rescue) & 3D-canonical cross-seat 3/J + ♥/♦ generalization verified');
+}
+
+function testClassic7TightPilesAndDealerShadowRecognition(ctx) {
+    const clsCfg = M.createDefaultConfig('classic');
+    clsCfg.tracker.suitConfMin = 0.0;
+    clsCfg.tracker.rankConfMin = 0.0;
+    clsCfg.tracker.minBoxConf = 0.0;
+
+    // Render a realistic 4-corner Classic 7 card (top-left rank + below/top-right pip, plus optional
+    // 180°-inverted bottom-right rank & bottom-left pip, thin 1px bevel edge, and full/half dealer shadow)
+    const stampRealisticCard = (scene, W, H, cx, cy, cw, ch, rank, suit, deg, opts = {}) => {
+        const lp = opts.paperLum || 234;
+        const bl = opts.bevelLum || 0;
+        const shadowHalf = opts.shadowHalf || 0;
+        const isRed = (suit === 'H' || suit === 'D');
+        const local = createRgba(cw, ch, [lp, lp, lp + 2]);
+        const scL = lp / 234;
+        const ink = isRed
+            ? [Math.round(205 * scL), Math.round(34 * scL), Math.round(42 * scL)]
+            : [Math.round(24 * scL), Math.round(26 * scL), Math.round(30 * scL)];
+
+        if (opts.fourCorner) {
+            // Evolution 4-corner Classic layout (rank top-left & 180° bottom-right; suit top-right & 180° bottom-left)
+            stampRank(local, cw, ch, 4, 4, rank, 2, ink);
+            stampSuitPip(local, cw, ch, cw - 9, 9, 4.8, suit, ink);
+            // 180°-inverted bottom-right rank + bottom-left suit pip via temporary flipped buffer
+            const inv = createRgba(cw, ch, [lp, lp, lp + 2]);
+            stampRank(inv, cw, ch, 4, 4, rank, 2, ink);
+            stampSuitPip(inv, cw, ch, cw - 9, 9, 4.8, suit, ink);
+            for (let y = Math.floor(ch * 0.55); y < ch; y++) {
+                for (let x = 0; x < cw; x++) {
+                    const si = ((ch - 1 - y) * cw + (cw - 1 - x)) * 4;
+                    if (inv[si] < lp - 25 || inv[si + 1] < lp - 25) {
+                        const di = (y * cw + x) * 4;
+                        local[di] = inv[si]; local[di + 1] = inv[si + 1]; local[di + 2] = inv[si + 2];
+                    }
+                }
+            }
+        } else {
+            // Standard Classic index corner matching ctx.hydratedCls training layout (rank top-left, pip below rank)
+            stampRank(local, cw, ch, 4, 4, rank, 2, ink);
+            stampSuitPip(local, cw, ch, 10, 28, 6.2, suit, ink);
+        }
+
+        if (shadowHalf > 0) {
+            // Smooth dealer hand shadow across top half (covering rank & suit!) with 5px soft penumbra
+            for (let y = 0; y < ch; y++) {
+                const t = Math.max(0, Math.min(1, (y - ch * 0.54) / 5));
+                const f = (shadowHalf / lp) * (1 - t) + 1.0 * t;
+                for (let x = 0; x < cw; x++) {
+                    const i = (y * cw + x) * 4;
+                    local[i] = Math.round(local[i] * f);
+                    local[i + 1] = Math.round(local[i + 1] * f);
+                    local[i + 2] = Math.round(local[i + 2] * f);
+                }
+            }
+        }
+        if (bl > 0) {
+            for (let x = 0; x < cw; x++) {
+                for (const y of [0, ch - 2, ch - 1]) {
+                    const i = (y * cw + x) * 4;
+                    local[i] = bl; local[i + 1] = bl; local[i + 2] = bl;
+                }
+            }
+            for (let y = 0; y < ch; y++) {
+                for (const x of [0, cw - 2, cw - 1]) {
+                    const i = (y * cw + x) * 4;
+                    local[i] = bl; local[i + 1] = bl; local[i + 2] = bl;
+                }
+            }
+        }
+
+        const rad = (deg * Math.PI) / 180;
+        const c = Math.cos(rad), s = Math.sin(rad);
+        const R = Math.ceil(Math.hypot(cw, ch) * 0.55) + 2;
+        for (let dy = -R; dy <= R; dy++) {
+            const gy = Math.round(cy + dy);
+            if (gy < 0 || gy >= H) continue;
+            for (let dx = -R; dx <= R; dx++) {
+                const gx = Math.round(cx + dx);
+                if (gx < 0 || gx >= W) continue;
+                const lx = dx * c + dy * s + cw * 0.5;
+                const ly = -dx * s + dy * c + ch * 0.5;
+                if (lx >= 0 && lx <= cw - 1.001 && ly >= 0 && ly <= ch - 1.001) {
+                    const ix = Math.floor(lx), iy = Math.floor(ly), fx = lx - ix, fy = ly - iy;
+                    const i00 = (iy * cw + ix) * 4, i10 = i00 + 4, i01 = i00 + cw * 4, i11 = i01 + 4;
+                    const di = (gy * W + gx) * 4;
+                    for (let chI = 0; chI < 3; chI++) {
+                        scene[di + chI] = Math.round(
+                            (local[i00 + chI] * (1 - fx) + local[i10 + chI] * fx) * (1 - fy) +
+                            (local[i01 + chI] * (1 - fx) + local[i11 + chI] * fx) * fy
+                        );
+                    }
+                    scene[di + 3] = 255;
+                }
+            }
+        }
+    };
+
+    // --- 1. Full dealer hand shadow (paperLum=128 < paperLumMin=186) + nearby 2px white felt text ---
+    for (const tc of [
+        { rank: '9', suit: 'S', isDealer: true, deg: 0 },
+        { rank: '3', suit: 'H', isDealer: false, deg: 14 }
+    ]) {
+        const W = 200, H = 120;
+        const sc = createRgba(W, H, [22, 62, 42]);
+        // Draw thin 2px felt lettering ("PRAGA") nearby to prove shadow recovery NEVER triggers on felt text
+        for (let k = 0; k < 5; k++) fillRect(sc, W, H, 16 + k * 11, 96, 8, 2, [166, 168, 166]);
+        stampRealisticCard(sc, W, H, 108, 54, 44, 58, tc.rank, tc.suit, tc.deg, { paperLum: 128 });
+        const { solid } = M.buildClassicFeltSolidMask(sc, W, H, null, clsCfg);
+        const dets = M.detectClassicFeltZone(sc, W, H, 960, 720, solid, ctx.hydratedCls, clsCfg, {
+            isDealerFelt: tc.isDealer, keepLowConf: true, rawRank: true
+        });
+        assert.strictEqual(dets.length, 1, `Full dealer shadow ${tc.rank}${tc.suit} must yield 1 exact card (0 felt text), got ${dets.length}`);
+        assert.strictEqual(dets[0].rank, tc.rank, `Full dealer shadow rank must be ${tc.rank} (got ${dets[0].rank})`);
+        assert.strictEqual(dets[0].suit, tc.suit, `Full dealer shadow suit must be ${tc.suit} (got ${dets[0].suit})`);
+    }
+
+    // --- 2. Half-shadowed single tilted card (top half over rank+suit lum=132, bottom half lum=234 @ -16°) ---
+    {
+        const W = 180, H = 140;
+        const sc = createRgba(W, H, [28, 86, 56]);
+        stampRealisticCard(sc, W, H, 90, 70, 46, 60, 'K', 'D', -16, { paperLum: 234, shadowHalf: 132 });
+        const { solid } = M.buildClassicFeltSolidMask(sc, W, H, null, clsCfg);
+        const dets = M.detectClassicFeltZone(sc, W, H, 960, 720, solid, ctx.hydratedCls, clsCfg, {
+            keepLowConf: true, rawRank: true
+        });
+        assert.strictEqual(dets.length, 1, `Half-shadowed single K♦ must NEVER false-split (got ${dets.length})`);
+        assert(dets[0].box.h >= 54, `Half-shadowed K♦ must preserve full card height including shadowed half (got ${dets[0].box.h})`);
+        assert.strictEqual(dets[0].rank, 'K', `Half-shadowed K♦ rank must be K (got ${dets[0].rank})`);
+        assert.strictEqual(dets[0].suit, 'D', `Half-shadowed K♦ suit must be D (got ${dets[0].suit})`);
+    }
+
+    // --- 3. Dealer 9♠ touching grey-lavender face-down hole card (0px gap!) ---
+    {
+        const W = 220, H = 90;
+        const sc = createRgba(W, H, [28, 86, 56]);
+        fillRect(sc, W, H, 114, 18, 40, 52, [176, 178, 196]); // grey-lavender face-down card back
+        stampRealisticCard(sc, W, H, 94, 44, 40, 52, '9', 'S', 0, { paperLum: 234 });
+        const { solid } = M.buildClassicFeltSolidMask(sc, W, H, null, clsCfg);
+        const dets = M.detectClassicFeltZone(sc, W, H, 960, 720, solid, ctx.hydratedCls, clsCfg, {
+            isDealerFelt: true, keepLowConf: true, rawRank: true
+        });
+        assert.strictEqual(dets.length, 1, `Dealer 9♠ + touching face-down hole card must emit only 9♠ (got ${dets.length})`);
+        assert(dets[0].box.w <= 46, `Dealer 9♠ box must NOT swallow face-down hole card (got w=${dets[0].box.w})`);
+        assert.strictEqual(dets[0].rank, '9', `Dealer card rank must be 9 (got ${dets[0].rank})`);
+        assert.strictEqual(dets[0].suit, 'S', `Dealer card suit must be S (got ${dets[0].suit})`);
+    }
+
+    // --- 4. Tight 2-card angled stack (Seat 6 J♠ + K♦ @ +24°, 18px offset, subtle bevel L=204) ---
+    {
+        const W = 200, H = 160;
+        const sc = createRgba(W, H, [28, 86, 56]);
+        stampRealisticCard(sc, W, H, 100, 96, 52, 42, 'J', 'S', 24, { paperLum: 224, bevelLum: 204, fourCorner: true });
+        stampRealisticCard(sc, W, H, 106, 79, 52, 42, 'K', 'D', 24, { paperLum: 236, bevelLum: 204, fourCorner: true });
+        const { solid } = M.buildClassicFeltSolidMask(sc, W, H, null, clsCfg);
+        const dets = M.detectClassicFeltZone(sc, W, H, 1280, 720, solid, null, clsCfg, { keepLowConf: true });
+        assert.strictEqual(dets.length, 2, `Tight angled Seat 6 J♠+K♦ pile must split into 2 cards (got ${dets.length})`);
+        const cols = dets.map(d => d.color).sort();
+        assert.deepStrictEqual(cols, ['B', 'R'], `Seat 6 J♠+K♦ must cleanly separate Black & Red without ink bleed (${JSON.stringify(cols)})`);
+    }
+
+    // --- 5. Tight 4-card vertical stack (Seat 4 3♥ + 2♥ + 4♠ + 10♥, 17px offset each, subtle bevel L=204) ---
+    {
+        const W = 200, H = 180;
+        const sc = createRgba(W, H, [28, 86, 56]);
+        stampRealisticCard(sc, W, H, 100, 124, 52, 42, '3', 'H', 0,  { paperLum: 226, bevelLum: 204, fourCorner: true });
+        stampRealisticCard(sc, W, H, 103, 107, 52, 42, '2', 'H', 2,  { paperLum: 230, bevelLum: 204, fourCorner: true });
+        stampRealisticCard(sc, W, H, 101, 90,  52, 42, '4', 'S', -2, { paperLum: 232, bevelLum: 204, fourCorner: true });
+        stampRealisticCard(sc, W, H, 100, 73,  52, 42, '10','H', 0,  { paperLum: 236, bevelLum: 204, fourCorner: true });
+        const { solid } = M.buildClassicFeltSolidMask(sc, W, H, null, clsCfg);
+        const dets = M.detectClassicFeltZone(sc, W, H, 1280, 720, solid, null, clsCfg, { keepLowConf: true });
+        assert.strictEqual(dets.length, 4, `Tight 4-card vertical pile [3♥,2♥,4♠,10♥] must split into 4 cards (got ${dets.length})`);
+        const byY = dets.slice().sort((a, b) => b.box.y - a.box.y);
+        assert.deepStrictEqual(byY.map(d => d.color), ['R', 'R', 'B', 'R'], '4-card pile colors bottom->top must be [R, R, B, R]');
+        // Lower exposed strips (3♥, 2♥, 4♠) have top-left occluded -> automatically extract 180°-inverted bottom corner!
+        assert.strictEqual(byY[0].feats.rankInverted, true, 'Exposed bottom strip 3♥ must auto-flip 180° inverted rank');
+        assert.strictEqual(byY[0].feats.suitInverted, true, 'Exposed bottom strip 3♥ must auto-flip 180° inverted suit');
+    }
+
+    // --- 6. Zero-bevel pure brightness-step 2-card pile (Seat 5 9♠ lum=210 + J♠ lum=236, 0 bevel) ---
+    {
+        const W = 200, H = 160;
+        const sc = createRgba(W, H, [28, 86, 56]);
+        stampRealisticCard(sc, W, H, 100, 96, 52, 42, '9', 'S', 0, { paperLum: 210, bevelLum: 0, fourCorner: true });
+        stampRealisticCard(sc, W, H, 100, 76, 52, 42, 'J', 'S', 0, { paperLum: 236, bevelLum: 0, fourCorner: true });
+        const { solid } = M.buildClassicFeltSolidMask(sc, W, H, null, clsCfg);
+        const dets = M.detectClassicFeltZone(sc, W, H, 1280, 720, solid, null, clsCfg, { keepLowConf: true });
+        assert.strictEqual(dets.length, 2, `Zero-bevel brightness-step 2-card pile (9♠+J♠) must split into 2 cards (got ${dets.length})`);
+        const byY = dets.slice().sort((a, b) => b.box.y - a.box.y);
+        assert.strictEqual(byY[0].feats.rankInverted, true, 'Zero-bevel bottom strip 9♠ must auto-flip 180° inverted rank');
+    }
+
+    console.log('  [PASS] Classic 7-Seat tight 2/4-card pile Radon+T-junction splitting, dealer hole-card separation & full/half shadow recognition verified');
+}
+
+function testClassic7ZeroShadowPilesAndFlushDealerFans(ctx) {
+    const clsCfg = M.createDefaultConfig('classic');
+    clsCfg.colorCalib.paperLumMin = 186;
+    clsCfg.colorCalib.paperSatMax = 38;
+    clsCfg.geometry.dealerCardRelH = 0.056;
+    clsCfg.geometry.seatCardRelH = 0.068;
+    clsCfg.geometry.cardAspect = 0.70;
+
+    // Realistic overexposed zero-shadow Play Lounge Blackjack Praga card stamper (uniform lum=242, bevel=0,
+    // 180°-mirrored bottom-right indices, and realistic grey horizontal center barcode!)
+    const stampZeroShadowCard = (rgba, W, H, cx, cy, cw, ch, rank, suit, angDeg, opts = {}) => {
+        const card = createRgba(cw, ch, [242, 242, 242]);
+        drawInfiniteCard(card, cw, ch, 0, 0, cw, ch, rank, suit, 242);
+        for (let y = 0; y < Math.floor(ch * 0.48); y++) {
+            for (let x = 0; x < Math.floor(cw * 0.48); x++) {
+                const si = (y * cw + x) * 4;
+                if (0.299 * card[si] + 0.587 * card[si + 1] + 0.114 * card[si + 2] < 210) {
+                    const di = ((ch - 1 - y) * cw + (cw - 1 - x)) * 4;
+                    card[di] = card[si]; card[di + 1] = card[si + 1]; card[di + 2] = card[si + 2]; card[di + 3] = 255;
+                }
+            }
+        }
+        if (opts.barcode !== false) {
+            const by0 = Math.floor(ch * 0.44), by1 = Math.ceil(ch * 0.56);
+            const bx0 = Math.floor(cw * 0.26), bx1 = Math.ceil(cw * 0.74);
+            for (let y = by0; y <= by1; y++) {
+                for (let x = bx0; x <= bx1; x++) {
+                    const st = ((x + y) % 3 === 0) ? 132 : 168;
+                    const di = (y * cw + x) * 4;
+                    card[di] = st; card[di + 1] = st; card[di + 2] = st; card[di + 3] = 255;
+                }
+            }
+        }
+        const rad = (angDeg * Math.PI) / 180;
+        const cosA = Math.cos(rad), sinA = Math.sin(rad);
+        const radMax = Math.ceil(Math.hypot(cw, ch) * 0.65);
+        for (let y = Math.max(0, Math.floor(cy - radMax)); y <= Math.min(H - 1, Math.ceil(cy + radMax)); y++) {
+            for (let x = Math.max(0, Math.floor(cx - radMax)); x <= Math.min(W - 1, Math.ceil(cx + radMax)); x++) {
+                const dx = x - cx, dy = y - cy;
+                const lx = dx * cosA + dy * sinA + cw * 0.5;
+                const ly = -dx * sinA + dy * cosA + ch * 0.5;
+                if (lx >= 0 && lx < cw && ly >= 0 && ly < ch) {
+                    const si = (Math.floor(ly) * cw + Math.floor(lx)) * 4;
+                    const di = (y * W + x) * 4;
+                    rgba[di] = card[si]; rgba[di + 1] = card[si + 1]; rgba[di + 2] = card[si + 2]; rgba[di + 3] = 255;
+                }
+            }
+        }
+    };
+
+    const runZeroShadow = (label, W, H, refW, refH, isDealer, cards, extraCheck) => {
+        const sc = createRgba(W, H, [28, 72, 46]);
+        for (const c of cards) stampZeroShadowCard(sc, W, H, c.cx, c.cy, c.cw, c.ch, c.r, c.s, c.ang || 0, c);
+        const { solid } = M.buildClassicFeltSolidMask(sc, W, H, null, clsCfg);
+        const dets = M.detectClassicFeltZone(sc, W, H, refW, refH, solid, null, clsCfg, {
+            isDealerFelt: isDealer, keepLowConf: true
+        });
+        assert.strictEqual(
+            dets.length, cards.length,
+            `${label}: expected ${cards.length} tight boxes, got ${dets.length} (${JSON.stringify(dets.map(d => d.box))})`
+        );
+        if (extraCheck) extraCheck(dets);
+    };
+
+    // 1. Seat 6 zero-shadow mixed-color staircase (K♠ + 5♥ @ +30°, dw=640 live scale)
+    runZeroShadow('Seat 6 K♠+5♥ (0-shadow, +30°)', 180, 120, 825, 462, false, [
+        { cx: 102, cy: 68, cw: 34, ch: 28, r: 'K', s: 'S', ang: 30 },
+        { cx: 82,  cy: 52, cw: 34, ch: 28, r: '5', s: 'H', ang: 30 }
+    ], (dets) => {
+        assert.deepStrictEqual(dets.map(d => d.color).sort(), ['B', 'R'], 'Seat 6 K♠+5♥ must cleanly split into [B, R]');
+    });
+
+    // 2. Seat 7 zero-shadow flush-shifted 3-card pile (2♠ + J♥ + 4♦ @ +36°)
+    runZeroShadow('Seat 7 2♠+J♥+4♦ (0-shadow, +36°)', 200, 130, 825, 462, false, [
+        { cx: 120, cy: 76, cw: 34, ch: 28, r: '2', s: 'S', ang: 36 },
+        { cx: 100, cy: 60, cw: 34, ch: 28, r: 'J', s: 'H', ang: 36 },
+        { cx: 80,  cy: 45, cw: 34, ch: 28, r: '4', s: 'D', ang: 36 }
+    ], (dets) => {
+        assert.deepStrictEqual(dets.map(d => d.color).sort(), ['B', 'R', 'R'], 'Seat 7 2♠+J♥+4♦ must yield [B, R, R]');
+    });
+
+    // 3. Seat 5 zero-shadow 3-card pile with heavy center barcodes (2♦ + 3♥ + J♠ @ +12°): NO barcode shards!
+    runZeroShadow('Seat 5 2♦+3♥+J♠ (0-shadow, heavy barcode)', 180, 125, 825, 462, false, [
+        { cx: 92, cy: 82, cw: 36, ch: 28, r: '2', s: 'D', ang: 12 },
+        { cx: 86, cy: 64, cw: 36, ch: 28, r: '3', s: 'H', ang: 12 },
+        { cx: 79, cy: 46, cw: 36, ch: 28, r: 'J', s: 'S', ang: 12 }
+    ], (dets) => {
+        const byY = dets.slice().sort((a, b) => a.box.y - b.box.y);
+        assert.deepStrictEqual(byY.map(d => d.color), ['B', 'R', 'R'], 'Seat 5 top->bottom must be [B(J♠), R(3♥), R(2♦)]');
+        for (const d of byY) assert(d.box.w >= 32, `Seat 5 sub-card must remain full-width (got w=${d.box.w})`);
+    });
+
+    // 4. Same-color zero-shadow 2-card & 3-card piles (Seat 1 10♠+J♠, Seat 6 K♦+8♦, Seat 5 4♥+Q♦+3♦)
+    runZeroShadow('Seat 1 10♠+J♠ (0-shadow flush B+B)', 180, 120, 825, 462, false, [
+        { cx: 76, cy: 68, cw: 34, ch: 28, r: '10', s: 'S', ang: -34 },
+        { cx: 96, cy: 52, cw: 34, ch: 28, r: 'J',  s: 'S', ang: -34 }
+    ]);
+    runZeroShadow('Seat 6 K♦+8♦ (0-shadow staircase R+R)', 180, 120, 825, 462, false, [
+        { cx: 102, cy: 68, cw: 34, ch: 28, r: 'K', s: 'D', ang: 28 },
+        { cx: 83,  cy: 52, cw: 34, ch: 28, r: '8', s: 'D', ang: 28 }
+    ]);
+    runZeroShadow('Seat 5 4♥+Q♦+3♦ (0-shadow 3x RED staircase)', 180, 130, 825, 462, false, [
+        { cx: 96, cy: 84, cw: 36, ch: 28, r: '4', s: 'H', ang: 12 },
+        { cx: 88, cy: 66, cw: 36, ch: 28, r: 'Q', s: 'D', ang: 12 },
+        { cx: 80, cy: 48, cw: 36, ch: 28, r: '3', s: 'D', ang: 12 }
+    ], (dets) => {
+        for (const d of dets) assert(d.box.w >= 32, `Seat 5 3xRed card must remain full-width (got w=${d.box.w})`);
+    });
+
+    // 5. 4-card staircase (Seat 2 7♦+3♠+4♠+4♠) & 3-card R-B-R sandwich (Seat 3 9♦+6♠+2♥) & 0-notch flush R+B
+    runZeroShadow('Seat 2 7♦+3♠+4♠+4♠ (0-shadow 4-card)', 220, 140, 825, 462, false, [
+        { cx: 66,  cy: 92, cw: 34, ch: 28, r: '7', s: 'D', ang: -24 },
+        { cx: 86,  cy: 76, cw: 34, ch: 28, r: '3', s: 'S', ang: -24 },
+        { cx: 106, cy: 60, cw: 34, ch: 28, r: '4', s: 'S', ang: -24 },
+        { cx: 126, cy: 44, cw: 34, ch: 28, r: '4', s: 'S', ang: -24 }
+    ], (dets) => {
+        assert.deepStrictEqual(dets.map(d => d.color).sort(), ['B', 'B', 'B', 'R'], 'Seat 2 4-card must yield [B,B,B,R]');
+    });
+    runZeroShadow('Seat 3 9♦+6♠+2♥ (0-shadow R-B-R)', 200, 130, 825, 462, false, [
+        { cx: 82,  cy: 86, cw: 36, ch: 28, r: '9', s: 'D', ang: -14 },
+        { cx: 92,  cy: 66, cw: 36, ch: 28, r: '6', s: 'S', ang: -14 },
+        { cx: 102, cy: 46, cw: 36, ch: 28, r: '2', s: 'H', ang: -14 }
+    ]);
+    runZeroShadow('Pure 0-notch 0-shadow flush K♠+5♥ (Step 3D)', 180, 120, 825, 462, false, [
+        { cx: 96, cy: 68, cw: 34, ch: 28, r: 'K', s: 'S', ang: 0 },
+        { cx: 96, cy: 46, cw: 34, ch: 28, r: '5', s: 'H', ang: 0 }
+    ], (dets) => {
+        assert.deepStrictEqual(dets.map(d => d.color).sort(), ['B', 'R'], 'Flush 0-notch R+B must separate cleanly');
+    });
+
+    // 6. Zero-shadow flush Dealer fans (8♦|2♦|4♦ and 8♦|2♦) split at ink-free white column valleys!
+    runZeroShadow('Dealer flush 3-card 8♦|2♦|4♦ (0-shadow)', 180, 60, 800, 565, true, [
+        { cx: 52, cy: 30, cw: 26, ch: 28, r: '8', s: 'D', ang: 0, barcode: false },
+        { cx: 68, cy: 30, cw: 26, ch: 28, r: '2', s: 'D', ang: 0, barcode: false },
+        { cx: 84, cy: 30, cw: 26, ch: 28, r: '4', s: 'D', ang: 0, barcode: false }
+    ], (dets) => {
+        const byX = dets.slice().sort((a, b) => a.box.x - b.box.x);
+        assert(byX[2].box.w >= 22, `Rightmost full dealer card 4♦ must stay intact (got w=${byX[2].box.w})`);
+    });
+    runZeroShadow('Dealer flush 2-card 8♦|2♦ (0-shadow)', 180, 60, 800, 565, true, [
+        { cx: 52, cy: 30, cw: 26, ch: 28, r: '8', s: 'D', ang: 0, barcode: false },
+        { cx: 68, cy: 30, cw: 26, ch: 28, r: '2', s: 'D', ang: 0, barcode: false }
+    ]);
+
+    // 7. Single-card barcode + white-felt-text immunity (NEVER false split!)
+    runZeroShadow('Single 2♦ with heavy barcode (+12°)', 140, 100, 825, 462, false, [
+        { cx: 70, cy: 50, cw: 36, ch: 28, r: '2', s: 'D', ang: 12 }
+    ]);
+    runZeroShadow('Single wide 3♥ with heavy barcode (+26°)', 140, 100, 825, 462, false, [
+        { cx: 70, cy: 50, cw: 44, ch: 32, r: '3', s: 'H', ang: 26 }
+    ]);
+    runZeroShadow('Single Dealer 10♠ (0°)', 140, 60, 800, 565, true, [
+        { cx: 70, cy: 30, cw: 26, ch: 28, r: '10', s: 'S', ang: 0, barcode: false }
+    ]);
+    {
+        const W = 160, H = 110;
+        const sc = createRgba(W, H, [28, 72, 46]);
+        for (let x = 10; x < 150; x++) {
+            if ((x % 9) < 6) {
+                for (let dy = 0; dy < 2; dy++) {
+                    const i1 = ((50 + dy) * W + x) * 4, i2 = ((60 + dy) * W + x) * 4;
+                    sc[i1] = 230; sc[i1 + 1] = 232; sc[i1 + 2] = 230; sc[i1 + 3] = 255;
+                    sc[i2] = 230; sc[i2 + 1] = 232; sc[i2 + 2] = 230; sc[i2 + 3] = 255;
+                }
+            }
+        }
+        drawInfiniteCard(sc, W, H, 62, 40, 36, 28, '2', 'D', 240);
+        const { solid } = M.buildClassicFeltSolidMask(sc, W, H, null, clsCfg);
+        const dets = M.detectClassicFeltZone(sc, W, H, 825, 462, solid, null, clsCfg, { keepLowConf: true });
+        assert.strictEqual(dets.length, 1, `White 2px felt text touching single card must not false-split (got ${dets.length})`);
+        assert(dets[0].box.w <= 40 && dets[0].box.h <= 32, `White felt text must not expand card box (got ${dets[0].box.w}x${dets[0].box.h})`);
+    }
+
+    console.log('  [PASS] Classic 7-Seat zero-shadow concave-notch/mixed-color/flush-pile splitting, ink-valley dealer fans & barcode/felt-text immunity verified');
+}
+
 async function main() {
     console.log('=== Running Scanner Vision, ML, Anti-Duplicate & Persistence Suite ===');
     testExportsAndFeatureExtraction();
@@ -3811,6 +4393,9 @@ async function main() {
     testHalfEnteredHoleSuitAndSameRankRefinement(ctx);
     testClassic7LabelingPatchAlignmentAndDeskew();
     testClassic7BorderCleanupAndMultiAnglePiles();
+    testClassic7Chroma420RedInkAndTiltTraining();
+    testClassic7TightPilesAndDealerShadowRecognition(ctx);
+    testClassic7ZeroShadowPilesAndFlushDealerFans(ctx);
     await testBackgroundLiveFrameBridge();
 
     const srvArgIdx = process.argv.indexOf('--server-url');

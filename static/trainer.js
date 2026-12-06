@@ -2275,20 +2275,31 @@
     let editCustomFlip = null;
     let editPreviewBoxes = null;
     let editReextractedFeats = null;
+    let editDeskewAngle = 0;
+    let editPatchCacheBust = 0;
 
     function classifySavedSample(sm) {
         if (!sm || !trainedModelHydrated || !sm.rankFeat || !sm.suitFeat || !sm.validFeat) return null;
         const redRatio = (sm.validFeat && sm.validFeat.length > 259) ? sm.validFeat[259] : 0;
-        const col = redRatio >= 0.35 ? 'R' : 'B';
+        const col = (sm.suit === 'H' || sm.suit === 'D')
+            ? 'R'
+            : ((sm.suit === 'S' || sm.suit === 'C') ? 'B' : (redRatio >= 0.35 ? 'R' : 'B'));
         const pseudoFeats = {
             color: col,
-            colorConf: (redRatio >= 0.65 || redRatio <= 0.15) ? 0.92 : 0.65,
+            colorConf: (redRatio >= 0.65 || redRatio <= 0.15) ? 0.92 : 0.72,
+            rankBox: sm.rankBox || { x: 0, y: 0, w: 1, h: 1 },
+            suitBox: sm.suitBox || { x: 0, y: 0, w: 1, h: 1 },
+            rank20x24: sm.rank20x24 ? new Float32Array(sm.rank20x24) : new Float32Array(M.RANK_W * M.RANK_H),
             suit16x16: sm.suit16x16 ? new Float32Array(sm.suit16x16) : new Float32Array(M.SUIT_PIXELS),
             rankFeat: new Float32Array(sm.rankFeat),
             suitFeat: new Float32Array(sm.suitFeat),
             validFeat: new Float32Array(sm.validFeat)
         };
-        return M.classifyCardFeatures(pseudoFeats, trainedModelHydrated, config, { ignoreValidator: true, keepLowConf: true });
+        return M.classifyCardFeatures(pseudoFeats, trainedModelHydrated, config, {
+            ignoreValidator: true,
+            keepLowConf: true,
+            rawRank: true
+        });
     }
 
     function closeSampleEditor() {
@@ -2299,6 +2310,7 @@
         editCustomFlip = null;
         editPreviewBoxes = null;
         editReextractedFeats = null;
+        editDeskewAngle = 0;
         const p = $('sampleEditorPanel');
         if (p) p.style.display = 'none';
         document.querySelectorAll('#sampleGallery .sample-card.editing').forEach(el => el.classList.remove('editing'));
@@ -2322,16 +2334,30 @@
             $('btnMarkSampleReviewed').style.display = isUnreviewedLiveSample(sm) ? 'inline-block' : 'none';
         }
 
+        const activeFeats = editReextractedFeats;
         const cv = $('cvEditPatch');
         const ctx = cv.getContext('2d');
         ctx.fillStyle = '#0c0f15';
         ctx.fillRect(0, 0, cv.width, cv.height);
-        if (editPatchLoaded && editPatchCanvas.width > 0) {
+        if (activeFeats && activeFeats.patchRgba && activeFeats.rw > 0 && activeFeats.rh > 0 && Math.abs(editDeskewAngle) >= 0.01) {
+            const tmp = document.createElement('canvas');
+            tmp.width = activeFeats.rw;
+            tmp.height = activeFeats.rh;
+            const tctx = tmp.getContext('2d');
+            const imgD = tctx.createImageData(activeFeats.rw, activeFeats.rh);
+            imgD.data.set(activeFeats.patchRgba);
+            tctx.putImageData(imgD, 0, 0);
+            ctx.imageSmoothingEnabled = false;
+            ctx.drawImage(tmp, 0, 0, activeFeats.rw, activeFeats.rh, 4, 4, 104, 132);
+        } else if (editPatchLoaded && editPatchCanvas.width > 0) {
             ctx.imageSmoothingEnabled = false;
             ctx.drawImage(editPatchCanvas, 0, 0, editPatchCanvas.width, editPatchCanvas.height, 4, 4, 104, 132);
         }
+        if ($('lblEditRotDeg')) {
+            const deg = Math.round((editDeskewAngle * 180) / Math.PI);
+            $('lblEditRotDeg').textContent = `${deg > 0 ? '+' : ''}${deg}°`;
+        }
 
-        const activeFeats = editReextractedFeats;
         const boxes = activeFeats ? { rankBox: activeFeats.rankBox, suitBox: activeFeats.suitBox } : editPreviewBoxes;
         if (boxes && boxes.rankBox) {
             ctx.strokeStyle = '#38bdf8';
@@ -2359,11 +2385,12 @@
         drawFloatGridToCanvas(sGrid, M.SUIT_N, M.SUIT_N, 'cvEditSuit', col);
 
         const pred = activeFeats
-            ? M.classifyCardFeatures(activeFeats, trainedModelHydrated, config, { ignoreValidator: true, keepLowConf: true })
+            ? M.classifyCardFeatures(activeFeats, trainedModelHydrated, config, { ignoreValidator: true, keepLowConf: true, rawRank: true })
             : classifySavedSample(sm);
         if (pred) {
             const pSuit = M.SUITS.includes(pred.suit) ? pred.suit : (pred.rawSuitGuess || '?');
-            $('lblEditSamplePred').textContent = `${pred.rank || '?'} (${Math.round((pred.rankConf || 0) * 100)}%) · ${GLYPHS[pSuit] || pSuit} (${Math.round((pred.pipConf || pred.suitConf || 0) * 100)}%)${activeFeats ? ' [re-extracted]' : ''}`;
+            const pRank = pred.rank || pred.rawRankGuess || '?';
+            $('lblEditSamplePred').textContent = `${pRank} (${Math.round((pred.rankConf || 0) * 100)}%) · ${GLYPHS[pSuit] || pSuit} (${Math.round((pred.pipConf || pred.suitConf || 0) * 100)}%)${activeFeats ? ' [re-extracted]' : ''}`;
         } else {
             $('lblEditSamplePred').textContent = activeFeats ? 'Re-extracted (train model to score)' : '—';
         }
@@ -2403,8 +2430,10 @@
             config,
             modelType: activeModelType,
             zoneKey: normalizeZoneKeyForModel(sm.zone),
+            deskewAngle: editDeskewAngle || 0,
             customAnchors: editCustomAnchors || null,
-            forceExtract: true
+            forceExtract: true,
+            includePatchRgba: Math.abs(editDeskewAngle) >= 0.01
         };
         if (editCustomFlip && typeof editCustomFlip.rank === 'boolean') opts.rankFlip180 = editCustomFlip.rank;
         if (editCustomFlip && typeof editCustomFlip.suit === 'boolean') opts.suitFlip180 = editCustomFlip.suit;
@@ -2431,6 +2460,7 @@
             ? { rankBox: sm.rankBox ? Object.assign({}, sm.rankBox) : null, suitBox: sm.suitBox ? Object.assign({}, sm.suitBox) : null }
             : null;
         editReextractedFeats = null;
+        editDeskewAngle = 0;
 
         const rSel = $('selEditRank');
         if (rSel && rSel.options.length === 0) {
@@ -2471,7 +2501,8 @@
                 }
                 renderSampleEditor();
             };
-            img.src = `/api/scanner/${activeModelType}/patches/${encodeURIComponent(sm.patchFile)}`;
+            const bust = editPatchCacheBust ? `?t=${editPatchCacheBust}` : '';
+            img.src = `/api/scanner/${activeModelType}/patches/${encodeURIComponent(sm.patchFile)}${bust}`;
         }
     }
 
@@ -2512,7 +2543,8 @@
             const isLiveNew = isUnreviewedLiveSample(sm) && !isFixed;
             const isErr = errSet.has(sm.id) && !isFixed;
             const isEd = sm.id === editingSampleId;
-            const imgUrl = sm.patchFile ? `/api/scanner/${activeModelType}/patches/${encodeURIComponent(sm.patchFile)}` : '';
+            const bust = editPatchCacheBust ? `?t=${editPatchCacheBust}` : '';
+            const imgUrl = sm.patchFile ? `/api/scanner/${activeModelType}/patches/${encodeURIComponent(sm.patchFile)}${bust}` : '';
             const rankOpts = '<option value="">-</option>' + RANKS.map(r => `<option value="${r}" ${sm.rank === r ? 'selected' : ''}>${r}</option>`).join('');
             const suitOpts = '<option value="">-</option>' + SUITS.map(s => `<option value="${s}" ${sm.suit === s ? 'selected' : ''}>${GLYPHS[s]}</option>`).join('');
             let statusBadgeHtml = '';
@@ -2527,7 +2559,8 @@
                 const pr = classifySavedSample(sm);
                 if (pr) {
                     const ps = M.SUITS.includes(pr.suit) ? pr.suit : (pr.rawSuitGuess || '?');
-                    statusBadgeHtml = `<div class="sample-err-pred">Pred: ${pr.rank || '?'}${GLYPHS[ps] || ps}</div>`;
+                    const pRank = pr.rank || pr.rawRankGuess || '?';
+                    statusBadgeHtml = `<div class="sample-err-pred">Pred: ${pRank}${GLYPHS[ps] || ps}</div>`;
                 }
             }
             const stateCls = isFixed ? 'is-fixed' : (isLiveNew ? 'is-live-new' : (isErr ? 'is-err' : ''));
@@ -2625,7 +2658,7 @@
         }
 
         if (trainWorker) { trainWorker.terminate(); trainWorker = null; }
-        trainWorker = new Worker('scanner_trainer_worker.js?v=72');
+        trainWorker = new Worker('scanner_trainer_worker.js?v=75');
         $('btnRunTraining').disabled = true;
         $('btnPublishModel').disabled = true;
         $('trainProgFill').style.width = '3%';
@@ -3780,6 +3813,106 @@
                 reextractEditingSample();
             });
         }
+        const applyEditRotation = (newRad) => {
+            if (!editingSampleId || !editPatchLoaded) return;
+            editDeskewAngle = Math.max(-0.785, Math.min(0.785, newRad));
+            editCustomAnchors = null;
+            editCustomFlip = null;
+            reextractEditingSample();
+        };
+        if ($('btnEditRotMinus')) {
+            $('btnEditRotMinus').addEventListener('click', () => applyEditRotation(editDeskewAngle - (5 * Math.PI) / 180));
+        }
+        if ($('btnEditRotPlus')) {
+            $('btnEditRotPlus').addEventListener('click', () => applyEditRotation(editDeskewAngle + (5 * Math.PI) / 180));
+        }
+        if ($('btnEditRotReset')) {
+            $('btnEditRotReset').addEventListener('click', () => applyEditRotation(0));
+        }
+        if ($('btnEditAutoStraighten')) {
+            $('btnEditAutoStraighten').addEventListener('click', () => {
+                if (!editingSampleId || !editPatchLoaded || typeof M.estimateClassicCardAngle !== 'function') return;
+                const w = editPatchCanvas.width, h = editPatchCanvas.height;
+                const imgData = editPatchCtx.getImageData(0, 0, w, h);
+                const est = M.estimateClassicCardAngle(imgData.data, w, h, { x: 0, y: 0, w, h }, 0, config);
+                applyEditRotation(typeof est === 'number' && isFinite(est) ? est : 0);
+            });
+        }
+        if ($('btnReextractAllSamples')) {
+            $('btnReextractAllSamples').addEventListener('click', async () => {
+                const samples = (dataset.samples || []).filter(s => s && !s.isNegative && s.patchFile);
+                if (samples.length === 0) return;
+                const btn = $('btnReextractAllSamples');
+                btn.disabled = true;
+                const origTxt = btn.textContent;
+                btn.textContent = `Re-extracting 0/${samples.length}…`;
+                const tmpCv = document.createElement('canvas');
+                const tmpCtx = tmpCv.getContext('2d', { willReadFrequently: true });
+                const round4 = (arr) => Array.from(arr, v => Math.round(v * 10000) / 10000);
+                const roundBox = (bx) => bx ? {
+                    x: Math.round(bx.x * 1000) / 1000,
+                    y: Math.round(bx.y * 1000) / 1000,
+                    w: Math.round(bx.w * 1000) / 1000,
+                    h: Math.round(bx.h * 1000) / 1000
+                } : null;
+                let updated = 0;
+                for (let i = 0; i < samples.length; i++) {
+                    const sm = samples[i];
+                    try {
+                        const img = await new Promise((resolve, reject) => {
+                            const im = new Image();
+                            im.onload = () => resolve(im);
+                            im.onerror = reject;
+                            const bust = editPatchCacheBust ? `?t=${editPatchCacheBust}` : '';
+                            im.src = `/api/scanner/${activeModelType}/patches/${encodeURIComponent(sm.patchFile)}${bust}`;
+                        });
+                        const w = img.naturalWidth || img.width;
+                        const h = img.naturalHeight || img.height;
+                        if (w >= 6 && h >= 8) {
+                            tmpCv.width = w; tmpCv.height = h;
+                            tmpCtx.clearRect(0, 0, w, h);
+                            tmpCtx.drawImage(img, 0, 0);
+                            const imgData = tmpCtx.getImageData(0, 0, w, h);
+                            const opts = {
+                                config,
+                                modelType: activeModelType,
+                                zoneKey: normalizeZoneKeyForModel(sm.zone),
+                                customAnchors: sm.customAnchors || null,
+                                forceExtract: true
+                            };
+                            if (sm.customFlip && typeof sm.customFlip.rank === 'boolean') opts.rankFlip180 = sm.customFlip.rank;
+                            else if (typeof sm.rankInverted === 'boolean') opts.rankFlip180 = sm.rankInverted;
+                            if (sm.customFlip && typeof sm.customFlip.suit === 'boolean') opts.suitFlip180 = sm.customFlip.suit;
+                            else if (typeof sm.suitInverted === 'boolean') opts.suitFlip180 = sm.suitInverted;
+                            const f = M.extractCardFeatures(imgData.data, w, h, { x: 0, y: 0, w, h }, opts);
+                            if (f) {
+                                if (f.rank20x24) sm.rank20x24 = round4(f.rank20x24);
+                                if (f.suit16x16) sm.suit16x16 = round4(f.suit16x16);
+                                if (f.rankFeat) sm.rankFeat = round4(f.rankFeat);
+                                if (f.suitFeat) sm.suitFeat = round4(f.suitFeat);
+                                if (f.validFeat) sm.validFeat = round4(f.validFeat);
+                                if (f.rankBox) sm.rankBox = roundBox(f.rankBox);
+                                if (f.suitBox) sm.suitBox = roundBox(f.suitBox);
+                                sm.rankInverted = !!f.rankInverted;
+                                sm.suitInverted = !!f.suitInverted;
+                                updated++;
+                            }
+                        }
+                    } catch (_) {}
+                    if ((i + 1) % 10 === 0 || i + 1 === samples.length) {
+                        btn.textContent = `Re-extracting ${i + 1}/${samples.length}…`;
+                    }
+                }
+                btn.disabled = false;
+                btn.textContent = origTxt;
+                if (updated > 0) {
+                    await saveDatasetToDisk();
+                    renderCoverageAndGallery();
+                    if (editingSampleId) renderSampleEditor();
+                    setDiskBadge(`Re-extracted ${updated} patches ✓ (Retrain Needed)`, true);
+                }
+            });
+        }
         if ($('selEditSuit')) $('selEditSuit').addEventListener('change', renderSampleEditor);
         if ($('chkEditNegative')) {
             $('chkEditNegative').addEventListener('change', () => {
@@ -3813,6 +3946,22 @@
                         h: Math.round(bx.h * 1000) / 1000
                     } : null;
                     const f = editReextractedFeats;
+                    if (Math.abs(editDeskewAngle) >= 0.01 && f.patchRgba && f.rw > 0 && f.rh > 0 && sm.patchFile) {
+                        const pCv = document.createElement('canvas');
+                        pCv.width = f.rw;
+                        pCv.height = f.rh;
+                        const pCtx = pCv.getContext('2d');
+                        const pImg = pCtx.createImageData(f.rw, f.rh);
+                        pImg.data.set(f.patchRgba);
+                        pCtx.putImageData(pImg, 0, 0);
+                        await uploadPatchPng(sm.patchFile, pCv.toDataURL('image/png'));
+                        editPatchCanvas.width = f.rw;
+                        editPatchCanvas.height = f.rh;
+                        editPatchCtx.clearRect(0, 0, f.rw, f.rh);
+                        editPatchCtx.drawImage(pCv, 0, 0);
+                        editDeskewAngle = 0;
+                        editPatchCacheBust = Date.now();
+                    }
                     sm.rank20x24 = f.rank20x24 ? round4(f.rank20x24) : sm.rank20x24;
                     sm.suit16x16 = f.suit16x16 ? round4(f.suit16x16) : sm.suit16x16;
                     sm.rankFeat = f.rankFeat ? round4(f.rankFeat) : sm.rankFeat;

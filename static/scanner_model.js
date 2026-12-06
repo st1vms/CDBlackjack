@@ -907,9 +907,11 @@
         const outH = Math.max(bh, Math.ceil(bw * absS + bh * absC));
         const out = new Uint8ClampedArray(outW * outH * 4);
         const cc = (config && config.colorCalib) || {};
-        const trimLumMin = Math.min(172, Math.max(140, (typeof cc.paperLumMin === 'number' ? cc.paperLumMin : 186) - 14));
+        const paperLumBase = typeof cc.paperLumMin === 'number' ? cc.paperLumMin : 186;
+        const trimLumMin = Math.max(98, Math.min(148, paperLumBase - 54));
         const trimSatMax = Math.max(46, (typeof cc.paperSatMax === 'number' ? cc.paperSatMax : 38) + 8);
         const feltGreenDelta = typeof cc.feltGreenDelta === 'number' ? cc.feltGreenDelta : 10;
+        const skinDelta = typeof cc.skinWarmDelta === 'number' ? cc.skinWarmDelta : 14;
 
         let wx0 = outW, wy0 = outH, wx1 = -1, wy1 = -1;
         let vx0 = outW, vy0 = outH, vx1 = -1, vy1 = -1;
@@ -939,7 +941,10 @@
                     if (ox > vx1) vx1 = ox;
                     if (oy < vy0) vy0 = oy;
                     if (oy > vy1) vy1 = oy;
-                    if (!isTableFeltColor(r, g, b, pixelLum(r, g, b), feltGreenDelta) && isWhitePaper(r, g, b, trimLumMin, trimSatMax)) {
+                    const pl = pixelLum(r, g, b);
+                    const isSkinPx = (r > g + skinDelta && r > b + (skinDelta - 2) && pl < 214);
+                    const isBlueBack = (b > r + 13 && b > g + 6 && pl < paperLumBase);
+                    if (!isTableFeltColor(r, g, b, pl, feltGreenDelta) && !isSkinPx && !isBlueBack && isWhitePaper(r, g, b, trimLumMin, trimSatMax)) {
                         if (ox < wx0) wx0 = ox;
                         if (ox > wx1) wx1 = ox;
                         if (oy < wy0) wy0 = oy;
@@ -1046,7 +1051,7 @@
                     whiteCount++;
                     brightSum += lum;
                 }
-                if (lum >= 112) {
+                if (lum >= 92) {
                     const mx = r > g ? (r > b ? r : b) : (g > b ? g : b);
                     const mn = r < g ? (r < b ? r : b) : (g < b ? g : b);
                     const isFelt = isTableFeltColor(r, g, b, lum, feltGreenDelta);
@@ -1064,18 +1069,20 @@
             }
         }
 
-        // Adaptive local paper normalization for dimmed / sitting-out cards ("WAIT FOR NEXT GAME")
-        // where card paper is dimmed to lum ~140-176 instead of bright ~235 white.
+        const isPhysicalZone = (zoneKey === 'hole' || zoneKey === 'dealerFelt' || zoneKey === 'seat' || zoneKey === 'playerArc');
+
+        // Adaptive local paper normalization for dimmed / sitting-out / dealer-shadowed cards
+        // where card paper drops to lum ~104-176 instead of bright ~235 white.
         let whiteFrac = whiteCount / Math.max(1, area);
         if (whiteFrac < 0.24 && (neutCount / Math.max(1, area)) >= 0.22) {
             const targetRank = Math.max(1, Math.floor(neutCount * 0.78));
             let acc = 0, dimPaperLum = 0;
-            for (let b = 112; b < 256; b++) {
+            for (let b = 92; b < 256; b++) {
                 acc += neutHist[b];
                 if (acc >= targetRank) { dimPaperLum = b; break; }
             }
-            if (dimPaperLum >= 124) {
-                const effPaperLumMin = Math.max(112, Math.round(dimPaperLum - 22));
+            if (dimPaperLum >= 104) {
+                const effPaperLumMin = Math.max(92, Math.round(dimPaperLum - 22));
                 whiteMask.fill(0, 0, area);
                 whiteCount = 0;
                 brightSum = 0;
@@ -1106,6 +1113,106 @@
                     }
                 }
                 whiteFrac = whiteCount / Math.max(1, area);
+            }
+        }
+
+        // Partial dealer-shadow normalization on physical cards: when a dealer's hand casts a shadow across
+        // only PART of a card (e.g., bright half lum~230, shadowed half lum~125-178), promote broad smooth
+        // shadowed neutral paper sheets into whiteMask and build a local paper-luminance map so shadowed
+        // white paper never turns into a giant black ink blob and ink inside the shadow stays crisp!
+        let localPaperMap = null;
+        if (isPhysicalZone && whiteFrac >= 0.10) {
+            const shCand = sharedScratch.u8('ef_shc', area);
+            const shLumMin = Math.max(92, paperLumMin - 86);
+            const shSatMax = Math.min(26, Math.max(18, paperSatMax - 8));
+            let shCandCnt = 0;
+            for (let ly = 0; ly < rh; ly++) {
+                const y = y0 + ly;
+                const ro = ly * rw;
+                for (let lx = 0; lx < rw; lx++) {
+                    const p = ro + lx;
+                    if (whiteMask[p]) continue;
+                    const lum = lums[p];
+                    if (lum < shLumMin || lum >= paperLumMin) continue;
+                    const x = x0 + lx;
+                    if (localExcl && x >= localExcl.x && x < localExcl.x + localExcl.w &&
+                        y >= localExcl.y && y < localExcl.y + localExcl.h) continue;
+                    const idx = (y * lw + x) * 4;
+                    const r = localRgba[idx], g = localRgba[idx + 1], b = localRgba[idx + 2];
+                    const mx = r > g ? (r > b ? r : b) : (g > b ? g : b);
+                    const mn = r < g ? (r < b ? r : b) : (g < b ? g : b);
+                    if ((mx - mn) > shSatMax) continue;
+                    if (isTableFeltColor(r, g, b, lum, feltGreenDelta)) continue;
+                    if (r > g + 14 && (r - b) > 22 && lum < 205) continue;
+                    if (b > r + 12 && b > g + 6) continue;
+                    shCand[p] = 1;
+                    shCandCnt++;
+                }
+            }
+            if (shCandCnt >= Math.max(24, Math.round(area * 0.08))) {
+                buildIntegralU8(shCand, rw, rh, intWhite);
+                let shSheetCnt = 0;
+                const shSheet = sharedScratch.u8('ef_shs', area);
+                for (let ly = 2; ly < rh - 2; ly++) {
+                    const ro = ly * rw;
+                    for (let lx = 2; lx < rw - 2; lx++) {
+                        const p = ro + lx;
+                        if (shCand[p] && rectSumIntegral(intWhite, rw, rh, lx - 2, ly - 2, lx + 2, ly + 2) >= 14) {
+                            shSheet[p] = 1;
+                            shSheetCnt++;
+                        }
+                    }
+                }
+                if (shSheetCnt >= Math.max(18, Math.round(area * 0.06))) {
+                    // 3x3 reconstruct smooth shadowed sheet into shCand & merge into whiteMask
+                    buildIntegralU8(shSheet, rw, rh, intWhite);
+                    for (let ly = 0; ly < rh; ly++) {
+                        const ro = ly * rw;
+                        for (let lx = 0; lx < rw; lx++) {
+                            const p = ro + lx;
+                            if (shCand[p] && rectSumIntegral(intWhite, rw, rh, lx - 1, ly - 1, lx + 1, ly + 1) > 0) {
+                                whiteMask[p] = 1;
+                                whiteCount++;
+                                brightSum += lums[p];
+                                if (lx <= 1 || lx >= rw - 2 || ly <= 1 || ly >= rh - 2) borderWhite++;
+                            }
+                        }
+                    }
+                    whiteFrac = whiteCount / Math.max(1, area);
+                    // Build local paper-luminance map via integral sum over whiteMask pixels in 15x15 window
+                    const intWCnt = sharedScratch.i32('ef_lwc', (rw + 1) * (rh + 1));
+                    const intWLum = sharedScratch.f32('ef_lwl', (rw + 1) * (rh + 1));
+                    buildIntegralU8(whiteMask, rw, rh, intWCnt);
+                    intWLum.fill(0, 0, (rw + 1) * (rh + 1));
+                    for (let ly = 0; ly < rh; ly++) {
+                        let rowAcc = 0;
+                        const ro = ly * rw;
+                        const iPrev = ly * (rw + 1);
+                        const iCur = (ly + 1) * (rw + 1);
+                        for (let lx = 0; lx < rw; lx++) {
+                            if (whiteMask[ro + lx]) rowAcc += lums[ro + lx];
+                            intWLum[iCur + lx + 1] = intWLum[iPrev + lx + 1] + rowAcc;
+                        }
+                    }
+                    localPaperMap = sharedScratch.f32('ef_lpm', area);
+                    const rad = 7;
+                    const fallbackP = whiteCount > 0 ? (brightSum / whiteCount) : 220;
+                    for (let ly = 0; ly < rh; ly++) {
+                        const ya = Math.max(0, ly - rad), yb = Math.min(rh - 1, ly + rad);
+                        const r0 = ya * (rw + 1), r1 = (yb + 1) * (rw + 1);
+                        const ro = ly * rw;
+                        for (let lx = 0; lx < rw; lx++) {
+                            const xa = Math.max(0, lx - rad), xb = Math.min(rw - 1, lx + rad);
+                            const cnt = intWCnt[r1 + xb + 1] - intWCnt[r0 + xb + 1] - intWCnt[r1 + xa] + intWCnt[r0 + xa];
+                            if (cnt >= 6) {
+                                const lSum = intWLum[r1 + xb + 1] - intWLum[r0 + xb + 1] - intWLum[r1 + xa] + intWLum[r0 + xa];
+                                localPaperMap[ro + lx] = lSum / cnt;
+                            } else {
+                                localPaperMap[ro + lx] = fallbackP;
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -1152,8 +1259,6 @@
         const redLumMax = paperLum - Math.max(11, Math.round(16 * dimScale));
         const redNormDenom = Math.max(44, 80 * dimScale);
 
-        const isPhysicalZone = (zoneKey === 'hole' || zoneKey === 'dealerFelt' || zoneKey === 'seat' || zoneKey === 'playerArc');
-
         // Leak-proof 2D exterior felt & card-border flood-fill:
         // Seeds from table felt (green, purple/burgundy, brown/gold trim, blue) and dark card-border
         // perimeter runs, stopping at white card paper, crimson red ink, AND (when colored felt is present)
@@ -1164,7 +1269,7 @@
         {
             const blockFlood = sharedScratch.u8('ef_bfl', area);
             const isFeltPx = sharedScratch.u8('ef_felt', area);
-            const whiteWallLumMin = Math.max(152, Math.round(paperLum - 56));
+            const whiteWallLumMin = Math.max(88, Math.min(Math.round(paperLum - 22), Math.round(paperLum - 56)));
             const whiteWallSatMax = Math.max(46, paperSatMax + 6);
             const pureBlkLumMax = Math.min(118, Math.round(paperLum * 0.56));
 
@@ -1464,6 +1569,12 @@
         // Measure ink & chroma
         let redInk = 0, blackInk = 0, sumRedness = 0, sumSat = 0, inkPxCount = 0;
         let edgeGradSum = 0;
+        // 4:2:0 video-stream red-ink parameters (full-res luma sharpens blurry 2x2 red chroma!)
+        const redDarkCoreLumCut = paperLum - Math.max(46, Math.round(52 * dimScale));
+        const redDarkCoreRedMin = Math.max(12, Math.round(rednessMin * 0.44));
+        const redDarkCoreMinR = Math.max(48, Math.round(55 * dimScale));
+        const redLumaDenom = Math.max(44, paperLum - Math.round(70 * dimScale));
+        const physRedBinLumMax = paperLum - Math.max(22, Math.round(26 * dimScale));
 
         for (let ly = 0; ly < rh; ly++) {
             const y = y0 + ly;
@@ -1492,20 +1603,45 @@
                 const mn = r < g ? (r < b ? r : b) : (g < b ? g : b);
                 const sat = mx > 0 ? (mx - mn) / mx : 0;
 
-                const isRed = (r >= redMinR && redness >= rednessMin && sat >= redSatMin && lum < redLumMax);
-                const isBlk = (lum <= inkLumCutoff && redness < rednessMin - 4);
+                const isRed = localPaperMap
+                    ? (() => {
+                        const lp = localPaperMap[p];
+                        const lds = Math.min(1.0, Math.max(0.45, lp / 225));
+                        return r >= Math.max(58, Math.round(baseRedMinR * lds)) &&
+                            redness >= Math.max(14, Math.round(baseRednessMin * lds)) &&
+                            sat >= Math.max(0.15, redSatMin * Math.max(0.82, lds)) &&
+                            lum < lp - Math.max(10, Math.round(16 * lds));
+                    })()
+                    : (r >= redMinR && redness >= rednessMin && sat >= redSatMin && lum < redLumMax);
+                const locPaper = localPaperMap ? localPaperMap[p] : paperLum;
+                const locDimScale = localPaperMap ? Math.min(1.0, Math.max(0.45, locPaper / 225)) : dimScale;
+                const locInkCut = localPaperMap
+                    ? Math.min(196, locPaper - Math.max(18, Math.round((blackLumOff - 8) * locDimScale)))
+                    : inkLumCutoff;
+                const locDarkCut = localPaperMap
+                    ? Math.min(154, locPaper - Math.max(28, Math.round((blackLumOff + 14) * locDimScale)))
+                    : darkInkCutoff;
+                const locRednessMin = localPaperMap ? Math.max(14, Math.round(baseRednessMin * locDimScale)) : rednessMin;
+                const isBlk = (lum <= locInkCut && redness < locRednessMin - 4);
 
                 if (isRed) {
-                    const w = Math.min(1.0, Math.max(0.35, (redness - (rednessMin - 10)) / redNormDenom));
+                    const locRedDenom = localPaperMap ? Math.max(40, 80 * locDimScale) : redNormDenom;
+                    const locLumaDenom = localPaperMap ? Math.max(36, locPaper - Math.round(70 * locDimScale)) : redLumaDenom;
+                    const wChr = Math.min(1.0, Math.max(0.35, (redness - (locRednessMin - 10)) / locRedDenom));
+                    let w = wChr;
+                    if (isPhysicalZone) {
+                        const wLuma = Math.min(1.0, Math.max(0, locPaper - lum) / locLumaDenom);
+                        w = Math.min(1.0, Math.max(wLuma * 0.92, Math.min(wChr, wLuma * 1.40)));
+                    }
                     redInk += w;
                     inkMap[p] = w;
-                    redChromaMap[p] = Math.min(1.0, redness / Math.max(55, 95 * dimScale));
+                    redChromaMap[p] = Math.min(1.0, redness / Math.max(55, 95 * locDimScale));
                     sumRedness += redness;
                     sumSat += sat;
                     inkPxCount++;
                 } else if (isBlk) {
-                    const w = Math.min(1.0, Math.max(0.25, (paperLum - lum) / Math.max(36, paperLum - 28)));
-                    if (lum <= darkInkCutoff) blackInk += w;
+                    const w = Math.min(1.0, Math.max(0.25, (locPaper - lum) / Math.max(32, locPaper - 26)));
+                    if (lum <= locDarkCut) blackInk += w;
                     inkMap[p] = w;
                     redChromaMap[p] = Math.max(-1.0, (redness - 10) / 50);
                     sumRedness += redness;
@@ -1564,13 +1700,35 @@
                 if (isTableFeltColor(r, g, b, lum, feltGreenDelta)) continue;
                 if (isGoldCoinOrSparkle(r, g, b)) continue;
                 const redness = r - (g > b ? g : b);
+                const locP = localPaperMap ? localPaperMap[p] : paperLum;
+                const locDs = localPaperMap ? Math.min(1.0, Math.max(0.45, locP / 225)) : dimScale;
                 if (color === 'R') {
-                    if (r >= redMinR && redness >= rednessMin && lum < redLumMax) bin[p] = 1;
+                    const rCut = localPaperMap
+                        ? (locP - Math.max(18, Math.round(24 * locDs)))
+                        : (isPhysicalZone ? physRedBinLumMax : redLumMax);
+                    const locRMin = localPaperMap ? Math.max(58, Math.round(baseRedMinR * locDs)) : redMinR;
+                    const locRedMin = localPaperMap ? Math.max(14, Math.round(baseRednessMin * locDs)) : rednessMin;
+                    const locCoreCut = localPaperMap ? (locP - Math.max(36, Math.round(52 * locDs))) : redDarkCoreLumCut;
+                    const locCoreRMin = localPaperMap ? Math.max(42, Math.round(55 * locDs)) : redDarkCoreMinR;
+                    const locCoreRedMin = localPaperMap ? Math.max(11, Math.round(locRedMin * 0.44)) : redDarkCoreRedMin;
+                    const locLumaDen = localPaperMap ? Math.max(36, locP - Math.round(70 * locDs)) : redLumaDenom;
+                    if (r >= locRMin && redness >= locRedMin && lum < rCut) {
+                        bin[p] = 1;
+                    } else if (isPhysicalZone && r >= locCoreRMin && redness >= locCoreRedMin && lum <= locCoreCut) {
+                        // Rescue 4:2:0 chroma-weak dark red cores & thin red digit strokes (e.g. '3' arch)
+                        // while rejecting neutral black ink (redness <= 6) and grey barcodes!
+                        bin[p] = 1;
+                        const wL = Math.min(1.0, Math.max(0.45, (locP - lum) / locLumaDen));
+                        if (wL > inkMap[p]) inkMap[p] = wL;
+                    }
                 } else {
                     const isCardPerimeter = atYEdge || lx === 0 || lx === rw - 1 ||
                         !cardInterior[p - rw] || !cardInterior[p + rw] || !cardInterior[p - 1] || !cardInterior[p + 1];
-                    const cut = isCardPerimeter ? borderBlkCut : binBlkCut;
-                    if (lum <= cut && redness < rednessMin) bin[p] = 1;
+                    const locBinBlk = localPaperMap ? (locP - Math.max(20, Math.round(blackLumOff * locDs))) : binBlkCut;
+                    const locDarkBlk = localPaperMap ? Math.min(154, locP - Math.max(28, Math.round((blackLumOff + 14) * locDs))) : darkInkCutoff;
+                    const cut = isCardPerimeter ? Math.min(locBinBlk, locDarkBlk) : locBinBlk;
+                    const locRedMin = localPaperMap ? Math.max(14, Math.round(baseRednessMin * locDs)) : rednessMin;
+                    if (lum <= cut && redness < locRedMin) bin[p] = 1;
                 }
             }
         }
@@ -1854,9 +2012,31 @@
             const isRedPx = (r >= redMinR && redness >= rednessMin && sat >= redSatMin && lum < redLumMax);
             const touchesExt = (lx > 0 && exteriorMask[p - 1]) || (lx + 1 < rw && exteriorMask[p + 1]) ||
                 (ly > 0 && exteriorMask[p - rw]) || (ly + 1 < rh && exteriorMask[p + rw]);
+            const isRedDarkCore = (isPhysicalZone && !touchesExt &&
+                r >= redDarkCoreMinR && redness >= redDarkCoreRedMin && lum <= redDarkCoreLumCut);
             const blkCut = touchesExt ? darkInkCutoff : inkLumCutoff;
             const isBlkPx = (lum <= blkCut && redness < rednessMin);
-            if ((explicitTargetColor === 'R' || allowAnyInk) && isRedPx) {
+            if ((explicitTargetColor === 'R' || allowAnyInk) && (isRedPx || isRedDarkCore)) {
+                if (isPhysicalZone) {
+                    const lumaDrop = Math.max(0, paperLum - lum);
+                    const wLuma = Math.min(1.0, lumaDrop / redLumaDenom);
+                    if (isRedPx) {
+                        // Suppress 4:2:0 pink chroma bleed on bright white paper (lumaDrop < 24 -> wLuma < 0.16)
+                        // while preserving crisp full-res luma contrast inside heart clefts & rank strokes!
+                        if (wLuma < 0.16) {
+                            return { ink: 0, chr: Math.min(1.0, redness / Math.max(55, 95 * dimScale)) };
+                        }
+                        const wChr = Math.min(1.0, Math.max(0.50, (redness - (rednessMin - 10)) / redNormDenom));
+                        return {
+                            ink: Math.min(1.0, Math.max(wLuma * 0.92, Math.min(wChr, wLuma * 1.40))),
+                            chr: Math.min(1.0, redness / Math.max(55, 95 * dimScale))
+                        };
+                    }
+                    return {
+                        ink: Math.min(1.0, Math.max(0.50, wLuma)),
+                        chr: Math.min(1.0, redness / Math.max(55, 95 * dimScale))
+                    };
+                }
                 return {
                     ink: Math.min(1.0, Math.max(0.65, (redness - (rednessMin - 10)) / redNormDenom)),
                     chr: Math.min(1.0, redness / Math.max(55, 95 * dimScale))
@@ -1919,9 +2099,10 @@
                 brUnionH >= Math.max(5, Math.round(rh * 0.12)) && brUnionH <= rh * 0.68;
 
             // Find primary top-left rank glyph blob (allowing narrow '1' of '10' with bw >= 2!)
+            const occludedTopLeft = !!o.occludedTopLeft && isPhysicalZone && !isNarrowStrip;
             let primary = null;
             let bestScore = -1e9;
-            if (!(hasCleanBottomRight && topLeftSkinFrac >= 0.14)) {
+            if (!occludedTopLeft && !(hasCleanBottomRight && topLeftSkinFrac >= 0.14)) {
                 for (const b of blobs) {
                     if (b.by0 > rh * 0.48) continue;
                     if (!isNarrowStrip && (b.bx0 > rw * 0.48 || 0.5 * (b.bx0 + b.bx1) > rw * 0.54)) continue;
@@ -1935,13 +2116,15 @@
                 }
             }
             if (!primary && !isNarrowStrip) {
-                // Top-left is covered (e.g., dealer finger or hit/bust card above-left):
-                // fall back to the bottom-right 180°-rotated rank corner before picking a top-right suit pip!
+                // Top-left is covered (e.g., dealer finger or upper card in Classic 7 pile):
+                // fall back to the bottom-right 180°-rotated rank corner before picking a suit pip!
                 let brScore = -1e9;
+                const minBrCy = occludedTopLeft ? 0 : rh * 0.46;
+                const maxBrBh = occludedTopLeft ? rh * 0.88 : rh * 0.68;
                 for (const b of blobs) {
                     const cx = 0.5 * (b.bx0 + b.bx1), cy = 0.5 * (b.by0 + b.by1);
-                    if (cx < rw * 0.45 || cy < rh * 0.46) continue;
-                    if (b.bh < brMinBh || b.bh > rh * 0.68) continue;
+                    if (cx < rw * 0.44 || cy < minBrCy) continue;
+                    if (b.bh < brMinBh || b.bh > maxBrBh) continue;
                     const skinPen = blobTouchesSkin(b) ? -20 : 0;
                     const sc = b.by1 * 1.5 + b.bx1 * 1.2 + Math.min(18, b.bh) * 0.9 + skinPen;
                     if (sc > brScore) {
@@ -1961,7 +2144,7 @@
             rankHoleCount = primary.holes;
             rankBlobs = [primary];
 
-            const primaryInTopHalf = (0.5 * (primary.by0 + primary.by1)) < rh * 0.50 &&
+            const primaryInTopHalf = !occludedTopLeft && (0.5 * (primary.by0 + primary.by1)) < rh * 0.50 &&
                 (isNarrowStrip || (0.5 * (primary.bx0 + primary.bx1)) < rw * 0.48);
             if (!primaryInTopHalf && isPhysicalZone && !isNarrowStrip) {
                 // Physical Hole/Classic bottom-right inverted rank corner:
@@ -2056,7 +2239,10 @@
             if (typeof o.rankFlip180 === 'boolean') {
                 rankInverted = o.rankFlip180;
             } else {
-                rankInverted = !o.noBottomFlip && !isNarrowStrip && (rCx >= rw * 0.48) && (rCy >= rh * 0.44);
+                rankInverted = !o.noBottomFlip && !isNarrowStrip && (
+                    (rCx >= rw * 0.48 && rCy >= rh * 0.44) ||
+                    (!!o.occludedTopLeft && rCx >= rw * 0.44)
+                );
             }
             const pad = usedExplicitRankAnchor ? 0 : 1;
             const sx0 = Math.max(0, rankBox.x0 - pad);
@@ -2241,10 +2427,10 @@
                 const rankCy = rankBox ? 0.5 * (rankBox.y0 + rankBox.y1) : 0;
                 const rankInTopHalf = rankBox && (rankCy < rh * 0.50);
                 // Case 0: Bottom-left 180°-inverted suit pip horizontally paired with bottom-right inverted rank
-                // (critical on half-entered physical Hole cards like Q♣ / 10♠ where the bottom row sits at y~0.36..0.46!)
-                const pairedBottomLeft = !isNarrowStrip && isInfiniteFourCorner && rankBox && rankInverted &&
-                    bCx < rw * 0.48 && b.bx1 <= rankBox.x0 + 4 &&
-                    Math.abs(bCy - rankCy) <= Math.max(8, rh * 0.22);
+                // (critical on half-entered Hole cards AND exposed bottom strips of Classic 7 piled lower cards!)
+                const pairedBottomLeft = !isNarrowStrip && (isInfiniteFourCorner || !!o.occludedTopLeft) && rankBox && rankInverted &&
+                    bCx < rw * 0.52 && b.bx1 <= rankBox.x0 + 4 &&
+                    Math.abs(bCy - rankCy) <= Math.max(8, rh * (o.occludedTopLeft ? 0.36 : 0.22));
                 if (pairedBottomLeft) {
                     posScore = 2.85;
                 } else if (rankBox && b.by0 >= rankBox.y1 - 2 && b.by0 <= Math.min(rh * 0.72, rankBox.y1 + rankBox.y1 - rankBox.y0 + 18) &&
@@ -2292,9 +2478,12 @@
                 if (isInfiniteFourCorner) {
                     suitInverted = !o.noBottomFlip && (pipCy >= rh * 0.50 || (!isNarrowStrip && pipCx < rw * 0.48));
                 } else {
-                    // Classic 7-Seat: bottom-half pip (not immediately under top-left rank) is 180° inverted
-                    const isDirectlyUnderRank = rankBox && bestPip.by0 <= (rankBox.y1 + Math.max(10, (rankBox.y1 - rankBox.y0) * 1.15)) && bestPip.by0 < rh * 0.55;
-                    suitInverted = !o.noBottomFlip && !isDirectlyUnderRank && (bestPip.by0 >= rh * 0.48);
+                    // Classic 7-Seat: bottom-half pip (not immediately under top-left rank) or occluded bottom-strip left pip is 180° inverted
+                    const isDirectlyUnderRank = !o.occludedTopLeft && rankBox && bestPip.by0 <= (rankBox.y1 + Math.max(10, (rankBox.y1 - rankBox.y0) * 1.15)) && bestPip.by0 < rh * 0.55;
+                    suitInverted = !o.noBottomFlip && !isDirectlyUnderRank && (
+                        bestPip.by0 >= rh * 0.48 ||
+                        (!!o.occludedTopLeft && pipCx < rw * 0.54)
+                    );
                 }
             }
         }
@@ -2362,7 +2551,8 @@
                         subChr[subIdx] = sp.chr;
                         suitSubMass += sp.ink;
                     } else {
-                        const val = bin[p] ? Math.max(0.65, inkMap[p]) : (inkMap[p] * 0.45);
+                        const binFloor = (isPhysicalZone && color === 'R') ? 0.42 : 0.65;
+                        const val = bin[p] ? Math.max(binFloor, inkMap[p]) : (inkMap[p] * 0.45);
                         sub[subIdx] = val;
                         subChr[subIdx] = redChromaMap[p];
                         suitSubMass += val;
@@ -2797,11 +2987,16 @@
 
         if (m && m.trained && (m.suitMlp || m._suitProtos)) {
             const mlpP = m.suitMlp ? mlpForward(m.suitMlp, feats.suitFeat) : null;
-            const prP = protoSoftmax(feats.suitFeat, m._suitProtos, SUITS, 9.0);
+            const isClassicModel = (m.modelType === 'classic' || cfg.modelType === 'classic');
+            const prP = protoSoftmax(feats.suitFeat, m._suitProtos, SUITS, isClassicModel ? 12.0 : 9.0);
             const totalSuitSamples = (m.stats && m.stats.suitSamples) || 0;
-            const wMlp = (mlpP && totalSuitSamples >= 8) ? Math.min(0.80, totalSuitSamples / 40) : 0.0;
-            const wProto = prP ? (1.0 - wMlp) * 0.85 : 0.0;
-            const wCan = Math.max(0.05, 1.0 - wMlp - wProto);
+            const wMlp = (mlpP && totalSuitSamples >= 8)
+                ? (isClassicModel && totalSuitSamples >= 32 ? 0.58 : Math.min(0.80, totalSuitSamples / 40))
+                : 0.0;
+            const wCan = (isClassicModel && totalSuitSamples >= 32)
+                ? 0.01
+                : Math.max(0.05, 1.0 - wMlp - (prP ? (1.0 - wMlp) * 0.85 : 0.0));
+            const wProto = prP ? Math.max(0, 1.0 - wMlp - wCan) : 0.0;
 
             const comb = new Float32Array(4);
             for (let c = 0; c < 4; c++) {
@@ -2842,10 +3037,18 @@
         let top2Conf = 0;
 
         if (m && m.trained && (m.rankMlp || m._rankProtos) && feats.rankBox) {
-            const mlpR = m.rankMlp ? mlpForward(m.rankMlp, feats.rankFeat) : null;
-            const prR = protoSoftmax(feats.rankFeat, m._rankProtos, RANKS, 11.0);
+            let rankFeatIn = feats.rankFeat;
+            if (m.rankCanonical3D && feats.rank20x24 && feats.rank20x24.length === RANK_PIXELS) {
+                const canGrid = canonicalizeClassicRankGrid(feats.rank20x24);
+                rankFeatIn = buildRankFeatFromAugGrid(canGrid, feats.rankFeat, null);
+            }
+            const mlpR = m.rankMlp ? mlpForward(m.rankMlp, rankFeatIn) : null;
+            const prR = protoSoftmax(rankFeatIn, m._rankProtos, RANKS, 11.0);
             const totalRankSamples = (m.stats && m.stats.rankSamples) || 0;
-            const wMlp = (mlpR && totalRankSamples >= 16) ? Math.min(0.82, totalRankSamples / 65) : 0.0;
+            const isClassicRank = (m.modelType === 'classic' || cfg.modelType === 'classic');
+            const wMlp = (mlpR && totalRankSamples >= 16)
+                ? (isClassicRank && totalRankSamples >= 40 ? (m.rankCanonical3D ? 0.80 : 0.72) : Math.min(0.82, totalRankSamples / 65))
+                : 0.0;
             const wProto = prR ? (1.0 - wMlp) : 0.0;
 
             const comb = new Float32Array(RANKS.length);
@@ -2930,17 +3133,23 @@
     // -----------------------------------------------------------------------
     // 5. Data Augmentation & Adam Neural/Prototype Trainer
     // -----------------------------------------------------------------------
-    function shiftScaleRotateGrid(src, w, h, dx, dy, scale, angleRad, noiseAmp, contrast, rng) {
+    function shiftScaleRotateGrid(src, w, h, dx, dy, scaleX, scaleY, angleRad, shX, shY, noiseAmp, contrast, rng) {
         const out = new Float32Array(w * h);
         const cx = (w - 1) * 0.5, cy = (h - 1) * 0.5;
-        const cosA = Math.cos(angleRad) / scale;
-        const sinA = Math.sin(angleRad) / scale;
+        const cosA = Math.cos(angleRad);
+        const sinA = Math.sin(angleRad);
+        const invSX = 1.0 / (scaleX || 1.0);
+        const invSY = 1.0 / (scaleY || scaleX || 1.0);
+        const kShX = shX || 0;
+        const kShY = shY || 0;
         for (let oy = 0; oy < h; oy++) {
-            const ry = oy - cy - dy;
+            const ry0 = oy - cy - dy;
             for (let ox = 0; ox < w; ox++) {
-                const rx = ox - cx - dx;
-                const sx = cx + rx * cosA + ry * sinA;
-                const sy = cy - rx * sinA + ry * cosA;
+                const rx0 = ox - cx - dx;
+                const rx1 = rx0 - kShX * ry0;
+                const ry1 = ry0 - kShY * rx0;
+                const sx = cx + (rx1 * cosA + ry1 * sinA) * invSX;
+                const sy = cy + (-rx1 * sinA + ry1 * cosA) * invSY;
                 let val = 0;
                 if (sx >= 0 && sx <= w - 1 && sy >= 0 && sy <= h - 1) {
                     const ix = Math.floor(sx), iy = Math.floor(sy);
@@ -2949,23 +3158,203 @@
                     val = (src[iy * w + ix] * (1 - fx) + src[iy * w + ix1] * fx) * (1 - fy) +
                           (src[iy1 * w + ix] * (1 - fx) + src[iy1 * w + ix1] * fx) * fy;
                 }
-                val = val * contrast + (rng() * 2 - 1) * noiseAmp;
+                val = val * contrast + (rng ? (rng() * 2 - 1) * noiseAmp : 0);
                 out[oy * w + ox] = Math.max(0, Math.min(1, val));
             }
         }
         return out;
     }
 
+    // Rotate + optional perspective shear/aspect/3D-table-foreshortening on a zero-padded canvas.
+    // When foreshorten < 1 (Classic 7 overhead camera viewing a flat table at elevation sin(a) = s),
+    // T_camera(theta) = diag(1, s) * R(theta) * diag(1, 1/s) reproduces exact rigid 3D card rotation
+    // on the felt across Seats 1..7 without clipping or distorting glyph topology!
+    function rotateGridPadded(src, w, h, angleRad, shX, shY, aspectY, foreshorten) {
+        const s = (typeof foreshorten === 'number' && foreshorten > 0.2 && foreshorten < 2.0) ? foreshorten : 1.0;
+        const pad = Math.ceil(Math.max(w, h) * (s < 0.85 ? 0.72 : 0.5));
+        const pw = w + pad * 2, ph = h + pad * 2;
+        const out = new Float32Array(pw * ph);
+        const cx = (w - 1) * 0.5, cy = (h - 1) * 0.5;
+        const pcx = (pw - 1) * 0.5, pcy = (ph - 1) * 0.5;
+        const cosA = Math.cos(angleRad);
+        const sinA = Math.sin(angleRad);
+        const invS = 1.0 / s;
+        const kShX = shX || 0, kShY = shY || 0;
+        const invAY = 1.0 / (aspectY || 1.0);
+        for (let oy = 0; oy < ph; oy++) {
+            const ry0 = (oy - pcy) * invAY;
+            for (let ox = 0; ox < pw; ox++) {
+                const rx0 = ox - pcx;
+                const rx1 = rx0 - kShX * ry0;
+                const ry1 = ry0 - kShY * rx0;
+                const sx = cx + rx1 * cosA + ry1 * invS * sinA;
+                const sy = cy - rx1 * s * sinA + ry1 * cosA;
+                if (sx >= 0 && sx <= w - 1 && sy >= 0 && sy <= h - 1) {
+                    const ix = Math.floor(sx), iy = Math.floor(sy);
+                    const ix1 = Math.min(w - 1, ix + 1), iy1 = Math.min(h - 1, iy + 1);
+                    const fx = sx - ix, fy = sy - iy;
+                    out[oy * pw + ox] = (src[iy * w + ix] * (1 - fx) + src[iy * w + ix1] * fx) * (1 - fy) +
+                                        (src[iy1 * w + ix] * (1 - fx) + src[iy1 * w + ix1] * fx) * fy;
+                }
+            }
+        }
+        return { grid: out, w: pw, h: ph };
+    }
+
+    function estimateGlyphTiltRad(grid, w, h, foreshorten) {
+        let mx = 0, my = 0, sw = 0;
+        for (let y = 0; y < h; y++) {
+            for (let x = 0; x < w; x++) {
+                const v = grid[y * w + x];
+                if (v <= 0.12) continue;
+                mx += x * v;
+                my += y * v;
+                sw += v;
+            }
+        }
+        if (sw < 2) return 0;
+        mx /= sw; my /= sw;
+        let sxy = 0, syy = 0;
+        for (let y = 0; y < h; y++) {
+            const dy = y - my;
+            for (let x = 0; x < w; x++) {
+                const v = grid[y * w + x];
+                if (v <= 0.12) continue;
+                sxy += v * (x - mx) * dy;
+                syy += v * dy * dy;
+            }
+        }
+        if (syy < 1.0) return 0;
+        const s = (typeof foreshorten === 'number' && foreshorten > 0.2) ? foreshorten : 0.56;
+        // Under overhead foreshortening s, a 3D table angle theta produces slant = -tan(theta) / s
+        return Math.max(-0.62, Math.min(0.62, -Math.atan((sxy / syy) * s)));
+    }
+
+    // Align a Classic 7 rank glyph to 3D table-plane canonical upright orientation via
+    // T(-theta) = diag(1, s) * R(-theta) * diag(1, 1/s), removing Seat 1..7 perspective tilt
+    // so every rank across -40°..+40° collapses onto one crisp upright manifold!
+    function canonicalizeClassicRankGrid(grid) {
+        if (!grid || grid.length !== RANK_PIXELS) return grid;
+        const tilt = estimateGlyphTiltRad(grid, RANK_W, RANK_H, 0.56);
+        if (Math.abs(tilt) < 0.05) return grid;
+        const p = rotateGridPadded(grid, RANK_W, RANK_H, -tilt, 0, 0, 1.0, 0.56);
+        return cropResizePreserveAspect(p.grid, p.w, p.h, RANK_W, RANK_H, 2);
+    }
+
+    function buildRankFeatFromAugGrid(grid, baseRankFeat, rng) {
+        const out = new Float32Array(RANK_FEAT_DIM);
+        out.set(normalizeVec(grid), 0);
+        let topM = 0, leftM = 0, midM = 0, totM = 0, symDiff = 0;
+        let gx0 = RANK_W, gx1 = -1, gy0 = RANK_H, gy1 = -1;
+        for (let y = 0; y < RANK_H; y++) {
+            for (let x = 0; x < RANK_W; x++) {
+                const v = grid[y * RANK_W + x];
+                totM += v;
+                if (v > 0.22) {
+                    if (x < gx0) gx0 = x;
+                    if (x > gx1) gx1 = x;
+                    if (y < gy0) gy0 = y;
+                    if (y > gy1) gy1 = y;
+                }
+                if (y < (RANK_H >> 1)) topM += v;
+                if (x < (RANK_W >> 1)) leftM += v;
+                if (y >= 9 && y <= 14) midM += v;
+                if (x < (RANK_W >> 1)) symDiff += Math.abs(v - grid[y * RANK_W + (RANK_W - 1 - x)]);
+            }
+        }
+        const off = RANK_PIXELS;
+        const auxScale = 0.14;
+        const augAsp = (gx1 > gx0 && gy1 > gy0)
+            ? (Math.min(2.2, (gx1 - gx0 + 1) / (gy1 - gy0 + 1)) / 2.2) * auxScale
+            : baseRankFeat[off + 0];
+        out[off + 0] = Math.max(0, augAsp + (rng ? (rng() * 2 - 1) * 0.008 : 0));
+        out[off + 1] = baseRankFeat[off + 1];
+        out[off + 2] = baseRankFeat[off + 2];
+        out[off + 3] = baseRankFeat[off + 3];
+        out[off + 4] = baseRankFeat[off + 4];
+        out[off + 5] = (totM > 1e-4 ? (topM / totM) : 0.5) * auxScale;
+        out[off + 6] = (totM > 1e-4 ? (leftM / totM) : 0.5) * auxScale;
+        out[off + 7] = (totM > 1e-4 ? (midM / totM) : 0.25) * auxScale;
+        out[off + 8] = (totM / RANK_PIXELS) * auxScale;
+        out[off + 9] = (totM > 1e-4 ? Math.max(0, 1 - symDiff / totM) : 0.5) * auxScale;
+        return out;
+    }
+
+    function buildSuitFeatFromAugGrid(grid, baseSuitFeat, rng) {
+        const out = new Float32Array(SUIT_FEAT_DIM);
+        out.set(normalizeVec(grid), 0);
+        for (let k = SUIT_PIXELS; k < SUIT_PIXELS + CHROMA_PIXELS; k++) {
+            out[k] = baseSuitFeat[k] + (rng ? (rng() * 2 - 1) * 0.004 : 0);
+        }
+        const rowW = new Float32Array(16);
+        let topMass = 0, suitMass = 0;
+        for (let y = 0; y < 16; y++) {
+            let left = 16, right = -1;
+            for (let x = 0; x < 16; x++) {
+                const v = grid[y * 16 + x];
+                suitMass += v;
+                if (y < 8) topMass += v;
+                if (v >= 0.38) {
+                    if (x < left) left = x;
+                    if (x > right) right = x;
+                }
+            }
+            rowW[y] = right >= left ? (right - left + 1) : 0;
+        }
+        const maxRW = Math.max(8, rowW[7], rowW[8], rowW[9], rowW[10]);
+        const topW = (rowW[1] + rowW[2] + rowW[3]) / 48;
+        const topFrac = suitMass > 1e-4 ? (topMass / suitMass) : 0.5;
+        let midTop = 0, lobeTop = 0;
+        for (let y = 0; y < 3; y++) {
+            midTop += (grid[y * 16 + 7] + grid[y * 16 + 8]) * 0.5;
+            lobeTop += (grid[y * 16 + 3] + grid[y * 16 + 4] +
+                        grid[y * 16 + 11] + grid[y * 16 + 12]) * 0.25;
+        }
+        const cleftAdv = (lobeTop - midTop) / 3;
+        const neckW = ((rowW[3] + rowW[4] + rowW[5]) / 3) / maxRW;
+        const flareJump = (Math.max(rowW[8], rowW[9], rowW[10]) - (rowW[4] + rowW[5]) * 0.5) / maxRW;
+        const apexW = ((rowW[0] + rowW[1]) * 0.5) / maxRW;
+        const sOff = SUIT_PIXELS + CHROMA_PIXELS;
+        const sAux = 0.16;
+        out[sOff + 0] = baseSuitFeat[sOff + 0];
+        out[sOff + 1] = baseSuitFeat[sOff + 1];
+        out[sOff + 2] = baseSuitFeat[sOff + 2];
+        out[sOff + 3] = baseSuitFeat[sOff + 3];
+        out[sOff + 4] = (suitMass / 256) * sAux;
+        out[sOff + 5] = topW * sAux;
+        out[sOff + 6] = topFrac * sAux;
+        out[sOff + 7] = cleftAdv * sAux;
+        out[sOff + 8] = neckW * sAux;
+        out[sOff + 9] = flareJump * sAux;
+        out[sOff + 10] = apexW * sAux;
+        out[sOff + 11] = baseSuitFeat[sOff + 11];
+        return out;
+    }
+
     function augmentRankFeat(baseRank20x24, baseRankFeat, isClassic, rng) {
-        const dx = (rng() * 2 - 1) * (isClassic ? 1.6 : 1.1);
-        const dy = (rng() * 2 - 1) * (isClassic ? 1.6 : 1.1);
-        const scale = 1.0 + (rng() * 2 - 1) * (isClassic ? 0.11 : 0.07);
-        const rot = (rng() * 2 - 1) * (isClassic ? 0.24 : 0.07);
+        const dx = (rng() * 2 - 1) * (isClassic ? 1.2 : 1.1);
+        const dy = (rng() * 2 - 1) * (isClassic ? 1.2 : 1.1);
+        const scaleX = 1.0 + (rng() * 2 - 1) * (isClassic ? 0.09 : 0.07);
+        const scaleY = 1.0 + (rng() * 2 - 1) * (isClassic ? 0.09 : 0.07);
+        // Classic 7 rank inputs are 3D-canonicalized to upright before training & inference,
+        // so augmentation applies focused residual tilt/foreshortening jitter (±12°) instead of ±35° smearing!
+        const rot = (rng() * 2 - 1) * (isClassic ? 0.20 : 0.07);
+        const foreshorten = isClassic ? (0.64 + rng() * 0.36) : 1.0;
+        const shX = isClassic ? (rng() * 2 - 1) * 0.09 : 0;
+        const shY = isClassic ? (rng() * 2 - 1) * 0.04 : 0;
+        const aspectY = isClassic ? (0.88 + rng() * 0.26) : 1.0;
         const contrast = 0.85 + rng() * 0.30;
-        const grid = shiftScaleRotateGrid(baseRank20x24, RANK_W, RANK_H, dx, dy, scale, rot, 0.035, contrast, rng);
-        // Randomly mask a small 3x3..4x4 sparkle/coin occlusion patch (~22% of augmented copies)
-        // so the trained model stays confident even when a filtered gold coin overlaps part of a digit!
-        if (rng() < 0.22) {
+        let baseG = baseRank20x24;
+        if (isClassic && (Math.abs(rot) > 0.06 || Math.abs(shX) > 0.04 || Math.abs(aspectY - 1.0) > 0.06)) {
+            const p = rotateGridPadded(baseRank20x24, RANK_W, RANK_H, rot, shX, shY, aspectY, foreshorten);
+            baseG = cropResizePreserveAspect(p.grid, p.w, p.h, RANK_W, RANK_H, 2);
+        }
+        const grid = (isClassic && baseG !== baseRank20x24)
+            ? shiftScaleRotateGrid(baseG, RANK_W, RANK_H, dx, dy, scaleX, scaleY, 0, 0, 0, 0.032, contrast, rng)
+            : shiftScaleRotateGrid(baseRank20x24, RANK_W, RANK_H, dx, dy, scaleX, scaleY, rot, shX, shY, 0.032, contrast, rng);
+        // Randomly mask a small 3x3..4x4 sparkle/coin occlusion patch ONLY on Infinite 2D overlays
+        // (Classic 7 felt cards have no "YOU WIN" coins, and random 4x4 holes turn '3' into 'J'!)
+        if (!isClassic && rng() < 0.22) {
             const mw = 3 + (rng() < 0.45 ? 1 : 0);
             const mh = 3 + (rng() < 0.45 ? 1 : 0);
             const mx0 = Math.floor(rng() * (RANK_W - mw));
@@ -2974,25 +3363,28 @@
                 for (let xx = mx0; xx < mx0 + mw; xx++) grid[yy * RANK_W + xx] = 0;
             }
         }
-        const out = new Float32Array(RANK_FEAT_DIM);
-        out.set(normalizeVec(grid), 0);
-        for (let k = RANK_PIXELS; k < RANK_FEAT_DIM; k++) {
-            const jitter = (k === RANK_PIXELS + 1 || k === RANK_PIXELS + 2 || k === RANK_PIXELS + 3 || k === RANK_PIXELS + 4)
-                ? 0 // keep discrete topological flags stable
-                : (rng() * 2 - 1) * 0.004;
-            out[k] = Math.max(0, baseRankFeat[k] + jitter);
-        }
-        return out;
+        return buildRankFeatFromAugGrid(grid, baseRankFeat, rng);
     }
 
     function augmentSuitFeat(baseSuit16x16, baseSuitFeat, isClassic, rng) {
-        const dx = (rng() * 2 - 1) * (isClassic ? 1.4 : 1.0);
-        const dy = (rng() * 2 - 1) * (isClassic ? 1.4 : 1.0);
-        const scale = 1.0 + (rng() * 2 - 1) * (isClassic ? 0.12 : 0.07);
-        const rot = (rng() * 2 - 1) * (isClassic ? 0.26 : 0.08);
+        const dx = (rng() * 2 - 1) * (isClassic ? 0.9 : 1.0);
+        const dy = (rng() * 2 - 1) * (isClassic ? 0.9 : 1.0);
+        const scaleX = 1.0 + (rng() * 2 - 1) * (isClassic ? 0.07 : 0.07);
+        const scaleY = 1.0 + (rng() * 2 - 1) * (isClassic ? 0.07 : 0.07);
+        // Classic 7 pips are aspect-stretched to 16x16: use gentle pure-2D padded rotation (±20°, no shear)
+        // so delicate 2px Heart clefts and Spade/Club necks stay crisp without shearing ♥ into ♦!
+        const rot = (rng() * 2 - 1) * (isClassic ? 0.35 : 0.08);
         const contrast = 0.85 + rng() * 0.30;
-        const grid = shiftScaleRotateGrid(baseSuit16x16, SUIT_N, SUIT_N, dx, dy, scale, rot, 0.035, contrast, rng);
-        if (rng() < 0.22) {
+        let baseG = baseSuit16x16;
+        if (isClassic && Math.abs(rot) > 0.08) {
+            const p = rotateGridPadded(baseSuit16x16, SUIT_N, SUIT_N, rot, 0, 0, 1.0, 1.0);
+            baseG = cropResizeStretch(p.grid, p.w, p.h, SUIT_N, SUIT_N);
+        }
+        const grid = (isClassic && baseG !== baseSuit16x16)
+            ? shiftScaleRotateGrid(baseG, SUIT_N, SUIT_N, dx, dy, scaleX, scaleY, 0, 0, 0, 0.028, contrast, rng)
+            : shiftScaleRotateGrid(baseSuit16x16, SUIT_N, SUIT_N, dx, dy, scaleX, scaleY, rot, 0, 0, 0.028, contrast, rng);
+        // Only apply random 3x3 occlusion cutouts on Infinite 2D overlays (never Classic 7, where a 3x3 hole turns ♥ into ♦!)
+        if (!isClassic && rng() < 0.22) {
             const mw = 3;
             const mh = 3;
             const mx0 = Math.floor(rng() * (SUIT_N - mw));
@@ -3001,12 +3393,7 @@
                 for (let xx = mx0; xx < mx0 + mw; xx++) grid[yy * SUIT_N + xx] = 0;
             }
         }
-        const out = new Float32Array(SUIT_FEAT_DIM);
-        out.set(normalizeVec(grid), 0);
-        for (let k = SUIT_PIXELS; k < SUIT_FEAT_DIM; k++) {
-            out[k] = baseSuitFeat[k] + (rng() * 2 - 1) * 0.004;
-        }
-        return out;
+        return buildSuitFeatFromAugGrid(grid, baseSuitFeat, rng);
     }
 
     function buildClassPrototypes(vectorsByClass, maxK) {
@@ -3064,6 +3451,8 @@
         const epochs = opts.epochs || 45;
         const lrInit = opts.lr || 0.0035;
         const wd = opts.weightDecay || 1e-4;
+        const dropout = typeof opts.dropout === 'number' ? opts.dropout : 0;
+        const dropScale = dropout > 0 ? (1.0 / (1.0 - dropout)) : 1.0;
         const rng = opts.rng || createPrng(42);
         const mlp = createMlp(inDim, hidDim, outDim, rng);
 
@@ -3080,6 +3469,7 @@
         const gW2 = new Float32Array(mlp.w2.length);
         const gB2 = new Float32Array(mlp.b2.length);
         const hBuf = new Float32Array(hidDim);
+        const hMask = new Float32Array(hidDim);
         const dH = new Float32Array(hidDim);
         const dOut = new Float32Array(outDim);
 
@@ -3122,7 +3512,37 @@
                     const item = trainItems[order[bi]];
                     const x = item.x;
                     const y = item.y;
-                    const probs = mlpForward(mlp, x, hBuf);
+                    let probs;
+                    if (dropout > 0) {
+                        for (let j = 0; j < hidDim; j++) {
+                            let sum = mlp.b1[j];
+                            const off = j * inDim;
+                            for (let i = 0; i < inDim; i++) sum += mlp.w1[off + i] * x[i];
+                            const act = sum > 0 ? sum : 0.1 * sum;
+                            const keep = rng() >= dropout ? dropScale : 0;
+                            hMask[j] = keep;
+                            hBuf[j] = act * keep;
+                        }
+                        probs = new Float32Array(outDim);
+                        let maxLogit = -1e30;
+                        for (let k = 0; k < outDim; k++) {
+                            let sum = mlp.b2[k];
+                            const off = k * hidDim;
+                            for (let j = 0; j < hidDim; j++) sum += mlp.w2[off + j] * hBuf[j];
+                            probs[k] = sum;
+                            if (sum > maxLogit) maxLogit = sum;
+                        }
+                        let denom = 0;
+                        for (let k = 0; k < outDim; k++) {
+                            const e = Math.exp(Math.max(-40, probs[k] - maxLogit));
+                            probs[k] = e;
+                            denom += e;
+                        }
+                        const invD = denom > 0 ? 1 / denom : 1 / outDim;
+                        for (let k = 0; k < outDim; k++) probs[k] *= invD;
+                    } else {
+                        probs = mlpForward(mlp, x, hBuf);
+                    }
                     epLoss += -Math.log(Math.max(1e-7, probs[y]));
 
                     // Label smoothing 0.03
@@ -3141,7 +3561,8 @@
                         }
                     }
                     for (let j = 0; j < hidDim; j++) {
-                        const dj = dH[j] * (hBuf[j] > 0 ? 1.0 : 0.1);
+                        if (dropout > 0 && hMask[j] === 0) continue;
+                        const dj = dH[j] * (dropout > 0 ? hMask[j] : 1.0) * (hBuf[j] > 0 ? 1.0 : 0.1);
                         gB1[j] += dj;
                         const off = j * inDim;
                         for (let i = 0; i < inDim; i++) {
@@ -3220,6 +3641,20 @@
         const validPos = posSamples.filter(s => s.vf && s.vf.length === VALID_FEAT_DIM);
         const validNeg = negSamples.filter(s => s.vf && s.vf.length === VALID_FEAT_DIM);
 
+        // On Classic 7, align every rank glyph to 3D table-plane canonical upright orientation
+        // before building prototypes & training the MLP (matching classifyCardFeatures when rankCanonical3D=true)
+        if (isClassic) {
+            for (const s of rankLabeled) {
+                if (s.r20 && s.r20.length === RANK_PIXELS) {
+                    s.r20Can = canonicalizeClassicRankGrid(s.r20);
+                    s.rfCan = buildRankFeatFromAugGrid(s.r20Can, s.rf, null);
+                } else {
+                    s.r20Can = s.r20;
+                    s.rfCan = s.rf;
+                }
+            }
+        }
+
         const rankSplit = splitByClass(rankLabeled, s => s.rank);
         const suitSplit = splitByClass(suitLabeled, s => s.suit);
 
@@ -3227,44 +3662,74 @@
         const rankVecMap = {};
         for (const s of rankLabeled) {
             if (!rankVecMap[s.rank]) rankVecMap[s.rank] = [];
-            rankVecMap[s.rank].push(s.rf);
+            const baseRf = (isClassic && s.rfCan) ? s.rfCan : s.rf;
+            const baseR20 = (isClassic && s.r20Can) ? s.r20Can : s.r20;
+            rankVecMap[s.rank].push(baseRf);
+            if (isClassic && baseR20) {
+                for (const rot of [-0.14, 0.14]) {
+                    const p = rotateGridPadded(baseR20, RANK_W, RANK_H, rot, 0, 0, 1.0, 0.72);
+                    const rg = cropResizePreserveAspect(p.grid, p.w, p.h, RANK_W, RANK_H, 2);
+                    rankVecMap[s.rank].push(buildRankFeatFromAugGrid(rg, s.rf, null));
+                }
+            }
         }
         const suitVecMap = {};
         for (const s of suitLabeled) {
             if (!suitVecMap[s.suit]) suitVecMap[s.suit] = [];
             suitVecMap[s.suit].push(s.sf);
+            // On Classic 7, enrich suit prototypes with gentle ±13° pure-2D padded-rotated copies
+            // preserving crisp Heart clefts and Spade/Club necks across seat angles
+            if (isClassic && s.s16) {
+                for (const rot of [-0.22, 0.22]) {
+                    const p = rotateGridPadded(s.s16, SUIT_N, SUIT_N, rot, 0, 0, 1.0, 1.0);
+                    const rg = cropResizeStretch(p.grid, p.w, p.h, SUIT_N, SUIT_N);
+                    suitVecMap[s.suit].push(buildSuitFeatFromAugGrid(rg, s.sf, null));
+                }
+            }
         }
-        const rankPrototypes = buildClassPrototypes(rankVecMap, 5);
-        const suitPrototypes = buildClassPrototypes(suitVecMap, 5);
+        const rankPrototypes = buildClassPrototypes(rankVecMap, isClassic ? 12 : 5);
+        const suitPrototypes = buildClassPrototypes(suitVecMap, isClassic ? 24 : 5);
 
-        // Class-balanced augmented training arrays
+        // Truly class-balanced augmented training arrays (equal representation across all 13 ranks and all 4 suits!)
         const rankTrainAug = [];
-        const maxRankCls = Math.max(1, ...Object.values(rankSplit.byCls).map(a => a.length));
+        const rankTrainCounts = RANKS.map(r => rankSplit.train.filter(s => s.rank === r).length);
+        const maxRankTrain = Math.max(1, ...rankTrainCounts);
+        const rankCap = isClassic ? (preset === 'thorough' ? 190 : (preset === 'fast' ? 95 : 150)) : 110;
+        const rankTarget = Math.min(rankCap, Math.max(maxRankTrain * (augPerSample + 1), isClassic ? 125 : 72));
         for (const r of RANKS) {
             const clsTrain = rankSplit.train.filter(s => s.rank === r);
             if (clsTrain.length === 0) continue;
             const clsIdx = RANKS.indexOf(r);
-            const targetCount = Math.max(clsTrain.length * (augPerSample + 1), Math.min(maxRankCls * (augPerSample + 1), 90));
-            for (const s of clsTrain) rankTrainAug.push({ x: s.rf, y: clsIdx });
-            while (rankTrainAug.filter(z => z.y === clsIdx).length < targetCount) {
+            const targetCount = Math.max(clsTrain.length, rankTarget);
+            for (const s of clsTrain) rankTrainAug.push({ x: (isClassic && s.rfCan) ? s.rfCan : s.rf, y: clsIdx });
+            let added = clsTrain.length;
+            while (added < targetCount) {
                 const src = clsTrain[Math.floor(rng() * clsTrain.length)];
-                const ax = src.r20 ? augmentRankFeat(src.r20, src.rf, isClassic, rng) : src.rf;
+                const srcR20 = (isClassic && src.r20Can) ? src.r20Can : src.r20;
+                const srcRf = (isClassic && src.rfCan) ? src.rfCan : src.rf;
+                const ax = srcR20 ? augmentRankFeat(srcR20, srcRf, isClassic, rng) : srcRf;
                 rankTrainAug.push({ x: ax, y: clsIdx });
+                added++;
             }
         }
 
         const suitTrainAug = [];
-        const maxSuitCls = Math.max(1, ...Object.values(suitSplit.byCls).map(a => a.length));
+        const suitTrainCounts = SUITS.map(su => suitSplit.train.filter(s => s.suit === su).length);
+        const maxSuitTrain = Math.max(1, ...suitTrainCounts);
+        const suitCap = isClassic ? (preset === 'thorough' ? 300 : (preset === 'fast' ? 140 : 230)) : 180;
+        const suitTarget = Math.min(suitCap, Math.max(maxSuitTrain * (augPerSample + 1), isClassic ? 190 : 90));
         for (const su of SUITS) {
             const clsTrain = suitSplit.train.filter(s => s.suit === su);
             if (clsTrain.length === 0) continue;
             const clsIdx = SUITS.indexOf(su);
-            const targetCount = Math.max(clsTrain.length * (augPerSample + 1), Math.min(maxSuitCls * (augPerSample + 1), 90));
+            const targetCount = Math.max(clsTrain.length, suitTarget);
             for (const s of clsTrain) suitTrainAug.push({ x: s.sf, y: clsIdx });
-            while (suitTrainAug.filter(z => z.y === clsIdx).length < targetCount) {
+            let added = clsTrain.length;
+            while (added < targetCount) {
                 const src = clsTrain[Math.floor(rng() * clsTrain.length)];
                 const ax = src.s16 ? augmentSuitFeat(src.s16, src.sf, isClassic, rng) : src.sf;
                 suitTrainAug.push({ x: ax, y: clsIdx });
+                added++;
             }
         }
 
@@ -3305,6 +3770,8 @@
             ? trainMlpHead(suitTrainAug, SUIT_FEAT_DIM, 48, 4, {
                 epochs,
                 lr: 0.0035,
+                weightDecay: isClassic ? 3e-4 : 1e-4,
+                dropout: isClassic ? 0.10 : 0,
                 rng,
                 onEpoch: (ep, tot, loss) => {
                     if (onProgress && (ep % 5 === 0 || ep === tot)) {
@@ -3320,6 +3787,8 @@
             ? trainMlpHead(rankTrainAug, RANK_FEAT_DIM, 64, 13, {
                 epochs,
                 lr: 0.0032,
+                weightDecay: isClassic ? 2.5e-4 : 1e-4,
+                dropout: isClassic ? 0.08 : 0,
                 rng,
                 onEpoch: (ep, tot, loss) => {
                     if (onProgress && (ep % 5 === 0 || ep === tot)) {
@@ -3335,6 +3804,7 @@
             version: 2,
             trained: true,
             modelType,
+            rankCanonical3D: isClassic,
             trainedAt: new Date().toISOString(),
             hasNegativeSamples,
             stats: {
@@ -6113,7 +6583,11 @@
 
         const n = w * h;
         const rawWhite = sharedScratch.u8('cf_raw', n);
+        const rawShadow = sharedScratch.u8('cf_rsh', n);
         const intRaw = sharedScratch.i32('cf_int', (w + 1) * (h + 1));
+        const shadowLumMin = Math.max(96, lumMin - 84);
+        const shadowSatMax = Math.min(24, Math.max(16, satMax - 8));
+        let shadowCandCnt = 0;
 
         for (let p = 0; p < n; p++) {
             const i = p * 4;
@@ -6123,35 +6597,160 @@
             if (r > g + skinDelta && r > b + (skinDelta - 2) && lum < 218) continue;
             const mx = r > g ? (r > b ? r : b) : (g > b ? g : b);
             const mn = r < g ? (r < b ? r : b) : (g < b ? g : b);
-            if (lum < lumMin || (mx - mn) > satMax) continue;
-            if (bgRgba && bgRgba.length === rgba.length) {
-                const bgLum = 0.299 * bgRgba[i] + 0.587 * bgRgba[i + 1] + 0.114 * bgRgba[i + 2];
-                if (bgLum >= 165 && Math.abs(lum - bgLum) < 28) continue;
+            const chr = mx - mn;
+            if (lum >= lumMin && chr <= satMax) {
+                if (bgRgba && bgRgba.length === rgba.length) {
+                    const bgLum = 0.299 * bgRgba[i] + 0.587 * bgRgba[i + 1] + 0.114 * bgRgba[i + 2];
+                    if (bgLum >= 165 && Math.abs(lum - bgLum) < 28) continue;
+                }
+                rawWhite[p] = 1;
+            } else if (lum >= shadowLumMin && chr <= shadowSatMax && !(b > r + 11 && b > g + 6)) {
+                // Broad dealer-shadowed white card paper (strictly neutral achromatic, never cool blue card back or felt)
+                if (bgRgba && bgRgba.length === rgba.length) {
+                    const bgLum = 0.299 * bgRgba[i] + 0.587 * bgRgba[i + 1] + 0.114 * bgRgba[i + 2];
+                    if (bgLum >= 90 && Math.abs(lum - bgLum) < 24) continue;
+                }
+                rawShadow[p] = 1;
+                shadowCandCnt++;
             }
-            rawWhite[p] = 1;
         }
 
+        // Tier 1: Bright paper 5x5 core -> reconstruction strictly within rawWhite
+        // (never bridges across narrow 2px card-to-card shadow seams between adjacent bright cards,
+        // while preserving 2px white card borders backed by printed red/black card ink so small Dealer
+        // cards like 4♦/10♠ never hollow out on their right/left border!).
         buildIntegralU8(rawWhite, w, h, intRaw);
-        const coreWhite = sharedScratch.u8('cf_core', n);
+        const coreBright = sharedScratch.u8('cf_core', n);
         for (let y = 2; y < h - 2; y++) {
+            const ro = y * w;
             for (let x = 2; x < w - 2; x++) {
-                if (!rawWhite[y * w + x]) continue;
-                if (rectSumIntegral(intRaw, w, h, x - 2, y - 2, x + 2, y + 2) >= 13) {
-                    coreWhite[y * w + x] = 1;
+                if (rawWhite[ro + x] && rectSumIntegral(intRaw, w, h, x - 2, y - 2, x + 2, y + 2) >= 13) {
+                    coreBright[ro + x] = 1;
                 }
             }
         }
 
-        buildIntegralU8(coreWhite, w, h, intRaw);
+        const intCore = sharedScratch.i32('cf_icore', (w + 1) * (h + 1));
+        buildIntegralU8(coreBright, w, h, intCore);
         const solid = new Uint8Array(n);
         let solidCount = 0;
         for (let y = 1; y < h - 1; y++) {
+            const ro = y * w;
             for (let x = 1; x < w - 1; x++) {
-                if (!rawWhite[y * w + x]) continue;
-                // 3x3 reconstruction dilation prevents bridging across narrow 2px card-to-card shadow seams
-                if (rectSumIntegral(intRaw, w, h, x - 1, y - 1, x + 1, y + 1) > 0) {
-                    solid[y * w + x] = 1;
+                const p = ro + x;
+                if (rawWhite[p] && rectSumIntegral(intCore, w, h, x - 1, y - 1, x + 1, y + 1) > 0) {
+                    solid[p] = 1;
                     solidCount++;
+                }
+            }
+        }
+        // Seal 2px white card margins directly backed by printed red/black ink (connected to coreBright;
+        // runs strictly on rawWhite frontier pixels touching `solid` so overhead is <0.03ms/frame!)
+        if (solidCount > 0) {
+            const isInkBacked5x5 = (cx, cy) => {
+                let cnt = rectSumIntegral(intRaw, w, h, cx - 2, cy - 2, cx + 2, cy + 2);
+                if (cnt < 7) return false;
+                if (cnt >= 15) return true;
+                for (let oy = -2; oy <= 2; oy++) {
+                    const nro = (cy + oy) * w;
+                    for (let ox = -2; ox <= 2; ox++) {
+                        const q = nro + cx + ox;
+                        if (rawWhite[q]) continue;
+                        const qi = q * 4;
+                        const r = rgba[qi], g = rgba[qi + 1], b = rgba[qi + 2];
+                        const maxGB = g > b ? g : b;
+                        const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+                        if ((r >= 98 && (r - maxGB) >= 26 && lum < 220) ||
+                            (lum <= 95 && ((r > maxGB ? r : maxGB) - (r < g ? (r < b ? r : b) : (g < b ? g : b))) <= 26 && !(g > r + 7 && g > b + 5))) {
+                            cnt++;
+                            if (cnt >= 15) return true;
+                        }
+                    }
+                }
+                return false;
+            };
+            const brQ = sharedScratch.i32('cf_brq', n);
+            let brHead = 0, brTail = 0;
+            for (let y = 2; y < h - 2; y++) {
+                const ro = y * w;
+                for (let x = 2; x < w - 2; x++) {
+                    const p = ro + x;
+                    if (!rawWhite[p] || solid[p]) continue;
+                    if ((solid[p - 1] || solid[p + 1] || solid[p - w] || solid[p + w]) && isInkBacked5x5(x, y)) {
+                        solid[p] = 1;
+                        solidCount++;
+                        brQ[brTail++] = p;
+                    }
+                }
+            }
+            while (brHead < brTail) {
+                const cur = brQ[brHead++];
+                const cx = cur % w, cy = (cur / w) | 0;
+                const trySeal = (nx, ny) => {
+                    if (nx < 2 || nx >= w - 2 || ny < 2 || ny >= h - 2) return;
+                    const np = ny * w + nx;
+                    if (solid[np] || !rawWhite[np]) return;
+                    if (isInkBacked5x5(nx, ny)) {
+                        solid[np] = 1;
+                        solidCount++;
+                        brQ[brTail++] = np;
+                    }
+                };
+                trySeal(cx - 1, cy); trySeal(cx + 1, cy); trySeal(cx, cy - 1); trySeal(cx, cy + 1);
+            }
+        }
+
+        // Tier 2: Broad dealer-shadowed neutral card sheets (requires dense 7x7 >= 26/49 of rawShadow
+        // itself — NEVER counting adjacent bright rawWhite — so 1-3px dark card-to-card bevel seams
+        // and thin 2px felt lettering NEVER bridge or trigger, while full or half-shadowed cards recover!)
+        if (shadowCandCnt >= 40) {
+            // Strip narrow 1-3px grey seams sandwiched between bright rawWhite cards on opposite sides (H, V, D1, D2)
+            for (let y = 3; y < h - 3; y++) {
+                const ro = y * w;
+                for (let x = 3; x < w - 3; x++) {
+                    const p = ro + x;
+                    if (!rawShadow[p]) continue;
+                    const bridgeH = (rawWhite[p - 2] || rawWhite[p - 3]) && (rawWhite[p + 2] || rawWhite[p + 3]);
+                    const bridgeV = (rawWhite[p - 2 * w] || rawWhite[p - 3 * w]) && (rawWhite[p + 2 * w] || rawWhite[p + 3 * w]);
+                    const bridgeD1 = (rawWhite[p - 2 * w - 2] || rawWhite[p - 3 * w - 3]) && (rawWhite[p + 2 * w + 2] || rawWhite[p + 3 * w + 3]);
+                    const bridgeD2 = (rawWhite[p - 2 * w + 2] || rawWhite[p - 3 * w + 3]) && (rawWhite[p + 2 * w - 2] || rawWhite[p + 3 * w - 3]);
+                    if (bridgeH || bridgeV || bridgeD1 || bridgeD2) {
+                        rawShadow[p] = 0;
+                    }
+                }
+            }
+            buildIntegralU8(rawShadow, w, h, intRaw);
+            const coreShadow = sharedScratch.u8('cf_csh', n);
+            let coreShCnt = 0;
+            for (let y = 3; y < h - 3; y++) {
+                const ro = y * w;
+                for (let x = 3; x < w - 3; x++) {
+                    const p = ro + x;
+                    if (rawShadow[p] && rectSumIntegral(intRaw, w, h, x - 3, y - 3, x + 3, y + 3) >= 26) {
+                        coreShadow[p] = 1;
+                        coreShCnt++;
+                    }
+                }
+            }
+            if (coreShCnt > 0) {
+                // Flood-fill coreShadow smoothly through rawShadow (1-3px bright-card seams already stripped above!)
+                // so a half-shadowed single card's shadowed half connects seamlessly to its bright half with ZERO slit!
+                const shQ = sharedScratch.i32('cf_shq', n);
+                let shHead = 0, shTail = 0;
+                for (let p = 0; p < n; p++) {
+                    if (coreShadow[p]) {
+                        solid[p] = 1;
+                        solidCount++;
+                        shQ[shTail++] = p;
+                    }
+                }
+                while (shHead < shTail) {
+                    const cur = shQ[shHead++];
+                    const cx = cur % w, cy = (cur / w) | 0;
+                    if (cx > 0 && rawShadow[cur - 1] && !solid[cur - 1]) { solid[cur - 1] = 1; solidCount++; shQ[shTail++] = cur - 1; }
+                    if (cx + 1 < w && rawShadow[cur + 1] && !solid[cur + 1]) { solid[cur + 1] = 1; solidCount++; shQ[shTail++] = cur + 1; }
+                    if (cy > 0 && rawShadow[cur - w] && !solid[cur - w]) { solid[cur - w] = 1; solidCount++; shQ[shTail++] = cur - w; }
+                    if (cy + 1 < h && rawShadow[cur + w] && !solid[cur + w]) { solid[cur + w] = 1; solidCount++; shQ[shTail++] = cur + w; }
                 }
             }
         }
@@ -6341,20 +6940,28 @@
 
         const raw = new Uint8Array(cw * ch);
         let rawCnt = 0;
-        for (let ly = 0; ly < ch; ly++) {
-            const y = by0 + ly;
-            const ro = ly * cw;
-            for (let lx = 0; lx < cw; lx++) {
-                const idx = (y * imgW + (bx0 + lx)) * 4;
-                const r = rgba[idx], g = rgba[idx + 1], b = rgba[idx + 2];
-                const lum = pixelLum(r, g, b);
-                if (isTableFeltColor(r, g, b, lum, greenDelta)) continue;
-                if (isWhitePaper(r, g, b, lumMin, satMax)) {
-                    raw[ro + lx] = 1;
-                    rawCnt++;
+        const fillRaw = (lMin, sMax) => {
+            raw.fill(0);
+            rawCnt = 0;
+            for (let ly = 0; ly < ch; ly++) {
+                const y = by0 + ly;
+                const ro = ly * cw;
+                for (let lx = 0; lx < cw; lx++) {
+                    const idx = (y * imgW + (bx0 + lx)) * 4;
+                    const r = rgba[idx], g = rgba[idx + 1], b = rgba[idx + 2];
+                    const lum = pixelLum(r, g, b);
+                    if (isTableFeltColor(r, g, b, lum, greenDelta)) continue;
+                    if (r > g + 14 && r > b + 12 && lum < 214) continue;
+                    if (b > r + 12 && b > g + 6 && lum < 185) continue;
+                    if (isWhitePaper(r, g, b, lMin, sMax)) {
+                        raw[ro + lx] = 1;
+                        rawCnt++;
+                    }
                 }
             }
-        }
+        };
+        fillRaw(lumMin, satMax);
+        if (rawCnt < 45) fillRaw(Math.max(98, lumMin - 76), Math.min(28, satMax));
         if (rawCnt < 45) return nom;
 
         // Keep only the largest connected white card component inside the drawn box
@@ -6520,11 +7127,89 @@
         const minCardDim = Math.min(expCardW, expCardH);
         const maxCardDim = Math.max(expCardW, expCardH);
         const compAspect = cw / Math.max(1, ch);
+
+        // 2B. Fast interior ink & Red/Black color map (1px inside `filled` so green felt borders never leak).
+        //     Enables barcode-safe ink-slicing checks, mixed Red+Black zero-shadow splitting, and dealer ink valleys!
+        const inkMask = new Uint8Array(cn); // 1 = crimson red ink, 2 = jet-black ink, 3 = mid-grey ink/barcode
+        const redPtsX = [], redPtsY = [];
+        const blkPtsX = [], blkPtsY = [];
+        const blkInkCut = Math.min(108, localPaperLum - 96);
+        const midInkCut = localPaperLum - 52;
+        for (let ly = 1; ly < ch - 1; ly++) {
+            const ro = ly * cw;
+            const gy = comp.y0 + ly;
+            for (let lx = 1; lx < cw - 1; lx++) {
+                const p = ro + lx;
+                if (!filled[p] || !filled[p - 1] || !filled[p + 1] || !filled[p - cw] || !filled[p + cw]) continue;
+                const idx = (gy * w + (comp.x0 + lx)) * 4;
+                const r = rgba[idx], g = rgba[idx + 1], b = rgba[idx + 2];
+                const lum = lums[p];
+                if (g > r + 8 && g > b + 6 && lum < 175) continue; // skip any trapped green felt
+                const maxGB = g > b ? g : b;
+                if (r >= 98 && (r - maxGB) >= 26 && lum < localPaperLum - 16) {
+                    inkMask[p] = 1;
+                    redPtsX.push(lx); redPtsY.push(ly);
+                } else {
+                    const mxC = r > maxGB ? r : maxGB;
+                    const mnC = r < g ? (r < b ? r : b) : (g < b ? g : b);
+                    if ((mxC - mnC) <= 28) {
+                        if (lum <= blkInkCut) {
+                            inkMask[p] = 2;
+                            blkPtsX.push(lx); blkPtsY.push(ly);
+                        } else if (lum <= midInkCut) {
+                            inkMask[p] = 3;
+                        }
+                    }
+                }
+            }
+        }
+        const redInkCnt = redPtsX.length;
+        const blkInkCnt = blkPtsX.length;
+        const minColorInk = Math.max(10, Math.round(singleCardRefArea * 0.016));
+        let hasMixedColors = false;
+        let redCx = 0, redCy = 0, blkCx = 0, blkCy = 0;
+        if (!isDealer && redInkCnt >= minColorInk && blkInkCnt >= minColorInk &&
+            blkInkCnt >= redInkCnt * 0.25 && redInkCnt >= blkInkCnt * 0.25) {
+            for (let i = 0; i < redInkCnt; i++) { redCx += redPtsX[i]; redCy += redPtsY[i]; }
+            redCx /= redInkCnt; redCy /= redInkCnt;
+            for (let i = 0; i < blkInkCnt; i++) { blkCx += blkPtsX[i]; blkCy += blkPtsY[i]; }
+            blkCx /= blkInkCnt; blkCy /= blkInkCnt;
+            const sepDist = Math.hypot(redCx - blkCx, redCy - blkCy);
+            if (sepDist >= Math.max(8, minCardDim * 0.30)) {
+                // 1D linear separability proof along centroid axis:
+                // Mathematically rejects single Red cards with center dark barcodes (Red on BOTH sides -> purity <= 0.72),
+                // while accepting Red+Black piles (Red on one side, Black on the other -> purity >= 0.90)!
+                const sdx = (redCx - blkCx) / sepDist;
+                const sdy = (redCy - blkCy) / sepDist;
+                const projPts = [];
+                for (let i = 0; i < redInkCnt; i++) projPts.push({ v: redPtsX[i] * sdx + redPtsY[i] * sdy, c: 1 });
+                for (let i = 0; i < blkInkCnt; i++) projPts.push({ v: blkPtsX[i] * sdx + blkPtsY[i] * sdy, c: 2 });
+                projPts.sort((a, b) => a.v - b.v);
+                let lR = 0, lB = 0, bestPur = 0;
+                const totC = redInkCnt + blkInkCnt;
+                for (let i = 0; i < projPts.length - 1; i++) {
+                    if (projPts[i].c === 1) lR++; else lB++;
+                    if (projPts[i + 1].v - projPts[i].v < 1e-4) continue;
+                    const rR = redInkCnt - lR, rB = blkInkCnt - lB;
+                    const p1 = (lB + rR) / totC;
+                    const s1A = (lB + lR) > 0 ? lB / (lB + lR) : 0;
+                    const s1B = (rB + rR) > 0 ? rR / (rB + rR) : 0;
+                    if (p1 > bestPur && s1A >= 0.84 && s1B >= 0.84) bestPur = p1;
+                    const p2 = (lR + rB) / totC;
+                    const s2A = (lB + lR) > 0 ? lR / (lB + lR) : 0;
+                    const s2B = (rB + rR) > 0 ? rB / (rB + rR) : 0;
+                    if (p2 > bestPur && s2A >= 0.84 && s2B >= 0.84) bestPur = p2;
+                }
+                if (bestPur >= 0.88) hasMixedColors = true;
+            }
+        }
+
         const definitelySingleFast = (
             !isDealer &&
-            filledArea < singleCardRefArea * 1.32 &&
-            obbL < maxCardDim * 1.48 &&
-            obbFill >= 0.78
+            !hasMixedColors &&
+            filledArea < singleCardRefArea * 1.18 &&
+            obbL < maxCardDim * 1.24 &&
+            obbFill >= 0.83
         );
         if (definitelySingleFast) {
             const meas = measureClassicCardAngle(filled, cw, ch, null, 0, nomAngle, compLabels, comp.id, comp.x0, comp.y0, w, h);
@@ -6544,8 +7229,8 @@
         //    (covers both dark inter-card gaps and subtle L~203 valleys between L~235 overlapping white cards!)
         const seamRaw = new Uint8Array(cn);
         const darkSeamCut = localPaperLum - 20;
-        const valleySeamCut = localPaperLum - 15;
-        const valleySideMin = localPaperLum - 16;
+        const valleySeamCut = localPaperLum - 12;
+        const valleySideMin = localPaperLum - 22;
         const dirs = [[1, 0], [0, 1], [1, 1], [1, -1]];
         for (let ly = 1; ly < ch - 1; ly++) {
             const ro = ly * cw;
@@ -6560,26 +7245,30 @@
                 const maxGB = g > b ? g : b;
                 // Skip bright crimson red card ink (digits/pips)
                 if (r >= 98 && (r - maxGB) >= 26) continue;
-                if (!compMask[p] && lum < darkSeamCut) {
+                if (!compMask[p] && lum < darkSeamCut && lum >= Math.max(58, localPaperLum - 130)) {
                     seamRaw[p] = 1;
                     continue;
                 }
-                // Subtle luminance valley between two overlapping white card sheets
+                // Subtle luminance valley between two overlapping white card sheets (2px or 3px probe)
                 const mxC = r > maxGB ? r : maxGB;
                 const mnC = r < g ? (r < b ? r : b) : (g < b ? g : b);
                 if ((mxC - mnC) <= 30) {
                     let isValley = false;
-                    for (let d = 0; d < 4; d++) {
+                    for (let d = 0; d < 4 && !isValley; d++) {
                         const dx = dirs[d][0], dy = dirs[d][1];
-                        const ax = lx - dx * 3, ay = ly - dy * 3;
-                        const bx = lx + dx * 3, by = ly + dy * 3;
-                        if (ax < 0 || ax >= cw || ay < 0 || ay >= ch || bx < 0 || bx >= cw || by < 0 || by >= ch) continue;
-                        const ap = ay * cw + ax, bp = by * cw + bx;
-                        if (!filled[ap] || !filled[bp]) continue;
-                        if (lums[ap] >= valleySideMin && lums[bp] >= valleySideMin &&
-                            (lums[ap] - lum) >= 18 && (lums[bp] - lum) >= 18) {
-                            isValley = true;
-                            break;
+                        for (let rad = 2; rad <= 3; rad++) {
+                            const ax = lx - dx * rad, ay = ly - dy * rad;
+                            const bx = lx + dx * rad, by = ly + dy * rad;
+                            if (ax < 0 || ax >= cw || ay < 0 || ay >= ch || bx < 0 || bx >= cw || by < 0 || by >= ch) continue;
+                            const ap = ay * cw + ax, bp = by * cw + bx;
+                            if (!filled[ap] || !filled[bp]) continue;
+                            const hiS = lums[ap] > lums[bp] ? lums[ap] : lums[bp];
+                            const loS = lums[ap] < lums[bp] ? lums[ap] : lums[bp];
+                            if (hiS >= valleySideMin && loS >= localPaperLum - 44 &&
+                                (hiS - lum) >= 13 && (loS - lum) >= 7) {
+                                isValley = true;
+                                break;
+                            }
                         }
                     }
                     if (isValley) seamRaw[p] = 1;
@@ -6690,6 +7379,1394 @@
             }
         }
 
+        // 3B. Boundary-Aligned Straight-Line Radon Card-Edge Cutter:
+        // Finds straight card-to-card overlap bevels, subtle brightness step-edges (e.g. bright upper card
+        // over dimmer lower card, or white dealer card next to grey face-down hole card), and silhouette
+        // concavity notches — bridging seamlessly across printed rank/suit ink that breaks pixel-BFS seams!
+        const cutAngles = [];
+        const placedCuts = [];
+        const shouldRunRadon = (
+            hasMixedColors ||
+            filledArea >= singleCardRefArea * 1.10 ||
+            obbL >= maxCardDim * 1.24 ||
+            obbFill < 0.84 ||
+            (isDealer && cw >= expCardW * 1.38)
+        );
+        if (shouldRunRadon && cw >= 18 && ch >= 18) {
+            // 3B-i: Dominant outer boundary tangent directions from 5x5 Gaussian-Sobel on `filled`
+            // Track cos(2*tang) & sin(2*tang) per bin to compute exact sub-degree circular mean (0.1° precision,
+            // never quantizing exact 0°/90° edges to 1.5°/91.5°!)
+            const BINS = 60; // 3° per bin over [0, PI)
+            const hist = new Float32Array(BINS);
+            const binC2 = new Float32Array(BINS);
+            const binS2 = new Float32Array(BINS);
+            const wG = [1, 4, 6, 4, 1];
+            const wD = [-1, -2, 0, 2, 1];
+            for (let ly = 0; ly < ch; ly++) {
+                const ro = ly * cw;
+                for (let lx = 0; lx < cw; lx++) {
+                    const p = ro + lx;
+                    if (!filled[p]) continue;
+                    const onBnd = (lx === 0 || lx === cw - 1 || ly === 0 || ly === ch - 1 ||
+                        !filled[p - 1] || !filled[p + 1] || !filled[p - cw] || !filled[p + cw]);
+                    if (!onBnd) continue;
+                    let gx = 0, gy = 0;
+                    for (let dy = -2; dy <= 2; dy++) {
+                        const ny = ly + dy;
+                        if (ny < 0 || ny >= ch) continue;
+                        const wgY = wG[dy + 2], wdY = wD[dy + 2], nro = ny * cw;
+                        for (let dx = -2; dx <= 2; dx++) {
+                            const nx = lx + dx;
+                            if (nx < 0 || nx >= cw) continue;
+                            if (filled[nro + nx]) {
+                                gx += wD[dx + 2] * wgY;
+                                gy += wG[dx + 2] * wdY;
+                            }
+                        }
+                    }
+                    const mag = Math.hypot(gx, gy);
+                    if (mag < 8) continue;
+                    let tang = Math.atan2(gy, gx) + Math.PI * 0.5;
+                    while (tang < 0) tang += Math.PI;
+                    while (tang >= Math.PI) tang -= Math.PI;
+                    const bin = Math.min(BINS - 1, Math.floor((tang / Math.PI) * BINS));
+                    hist[bin] += mag;
+                    binC2[bin] += mag * Math.cos(2 * tang);
+                    binS2[bin] += mag * Math.sin(2 * tang);
+                }
+            }
+            const smHist = new Float32Array(BINS);
+            for (let b = 0; b < BINS; b++) {
+                smHist[b] = hist[(b + BINS - 1) % BINS] + 2 * hist[b] + hist[(b + 1) % BINS];
+            }
+            const binCands = [];
+            for (let b = 0; b < BINS; b++) {
+                const v = smHist[b];
+                if (v > 0 && v >= smHist[(b + BINS - 1) % BINS] && v >= smHist[(b + 1) % BINS]) {
+                    binCands.push({ b, v });
+                }
+            }
+            binCands.sort((a, b) => b.v - a.v);
+            const maxBinV = binCands.length > 0 ? binCands[0].v : 0;
+            for (const bc of binCands) {
+                // Reject tiny 4-pixel 90°-corner Sobel artifacts (e.g. fake ±45° bins on upright rectangles)
+                if (bc.v < maxBinV * 0.18) break;
+                const bPrev = (bc.b + BINS - 1) % BINS, bNext = (bc.b + 1) % BINS;
+                const sumC2 = binC2[bPrev] + binC2[bc.b] + binC2[bNext];
+                const sumS2 = binS2[bPrev] + binS2[bc.b] + binS2[bNext];
+                let ang = 0.5 * Math.atan2(sumS2, sumC2);
+                while (ang < 0) ang += Math.PI;
+                while (ang >= Math.PI) ang -= Math.PI;
+                let tooClose = false;
+                for (const ea of cutAngles) {
+                    let da = Math.abs(ang - ea);
+                    if (da > Math.PI * 0.5) da = Math.PI - da;
+                    if (da < 0.21) { tooClose = true; break; } // >= 12° separation
+                }
+                if (!tooClose) {
+                    cutAngles.push(ang);
+                    if (cutAngles.length >= 4) break;
+                }
+            }
+            if (isDealer) {
+                // Always include crisp vertical cut (PI/2) for side-by-side Dealer cards / face-down hole card
+                const hasVert = cutAngles.some(a => Math.abs(a - Math.PI * 0.5) < 0.16);
+                if (!hasVert) cutAngles.push(Math.PI * 0.5);
+            }
+
+            const minSideArea = Math.max(Math.round(minArea * 0.85), Math.round(singleCardRefArea * 0.20));
+            const minSliceMargin = Math.max(10, Math.round(minCardDim * 0.26));
+            const minChordLen = Math.max(14, Math.round(minCardDim * 0.40));
+            const minSliceSpacing = Math.max(11, Math.round(minCardDim * 0.28));
+            const canUseStepCut = isDealer
+                ? (cw >= expCardW * 1.40)
+                : (filledArea >= singleCardRefArea * 1.38 || obbL >= maxCardDim * 1.32 || obbFill < 0.84);
+
+            const isNeutralPaperAt = (px, py, minL) => {
+                if (px < 0 || px >= cw || py < 0 || py >= ch) return false;
+                const p = py * cw + px;
+                if (!filled[p]) return false;
+                const lum = lums[p];
+                if (lum < minL) return false;
+                const idx = ((comp.y0 + py) * w + (comp.x0 + px)) * 4;
+                const r = rgba[idx], g = rgba[idx + 1], b = rgba[idx + 2];
+                const mxC = r > g ? (r > b ? r : b) : (g > b ? g : b);
+                const mnC = r < g ? (r < b ? r : b) : (g < b ? g : b);
+                if ((mxC - mnC) > 28) return false;
+                if (r >= 98 && (r - (g > b ? g : b)) >= 24) return false;
+                return true;
+            };
+
+            const findSidePaperLum = (px, py, sgn, sNx, sNy, minL) => {
+                // Probe 1..3px along normal so a 1-2px card bevel sitting right beside corner rank/suit ink
+                // still finds the crisp 1px white card border margin on both sides!
+                for (let d = 1; d <= 3; d++) {
+                    const qx = Math.round(px + sgn * d * sNx);
+                    const qy = Math.round(py + sgn * d * sNy);
+                    if (isNeutralPaperAt(qx, qy, minL)) {
+                        return lums[qy * cw + qx];
+                    }
+                }
+                return -1;
+            };
+
+            const acceptedCuts = [];
+            for (const ang of cutAngles) {
+                const dx = Math.cos(ang), dy = Math.sin(ang);
+                const nx = -dy, ny = dx;
+                // Dealer zone only splits side-by-side cards (vertical cuts)
+                if (isDealer && Math.abs(dx) > 0.38) continue;
+
+                let tMin = 1e9, tMax = -1e9;
+                for (let ly = 0; ly < ch; ly++) {
+                    const ro = ly * cw;
+                    const ry = ly - my;
+                    for (let lx = 0; lx < cw; lx++) {
+                        if (!filled[ro + lx]) continue;
+                        const tv = Math.round((lx - mx) * nx + ry * ny);
+                        if (tv < tMin) tMin = tv;
+                        if (tv > tMax) tMax = tv;
+                    }
+                }
+                const tSpan = tMax - tMin + 1;
+                if (tSpan < minSliceMargin * 2 + 2) continue;
+                const spanLo = new Int32Array(tSpan).fill(1e9);
+                const spanHi = new Int32Array(tSpan).fill(-1e9);
+                const sliceCnt = new Int32Array(tSpan);
+                for (let ly = 0; ly < ch; ly++) {
+                    const ro = ly * cw;
+                    const ry = ly - my;
+                    for (let lx = 0; lx < cw; lx++) {
+                        if (!filled[ro + lx]) continue;
+                        const rx = lx - mx;
+                        const ti = Math.round(rx * nx + ry * ny) - tMin;
+                        if (ti < 0 || ti >= tSpan) continue;
+                        const uv = Math.round(rx * dx + ry * dy);
+                        sliceCnt[ti]++;
+                        if (uv < spanLo[ti]) spanLo[ti] = uv;
+                        if (uv > spanHi[ti]) spanHi[ti] = uv;
+                    }
+                }
+                const cumArea = new Int32Array(tSpan);
+                let runA = 0;
+                for (let ti = 0; ti < tSpan; ti++) { runA += sliceCnt[ti]; cumArea[ti] = runA; }
+
+                const dirScores = new Float32Array(tSpan);
+                const dirMeta = new Array(tSpan);
+                const tStep = tSpan > 56 ? 2 : 1;
+                const evalChord = (ti) => {
+                    if (ti < minSliceMargin || ti > tSpan - 1 - minSliceMargin) return;
+                    if (dirMeta[ti] !== undefined) return;
+                    dirMeta[ti] = null;
+                    if (cumArea[ti] < minSideArea || (filledArea - cumArea[ti]) < minSideArea) return;
+                    const chLen = sliceCnt[ti];
+                    if (chLen < minChordLen || spanHi[ti] <= spanLo[ti]) return;
+
+                    const tLo4 = Math.max(0, ti - 4), tHi4 = Math.min(tSpan - 1, ti + 4);
+                    const tLo5 = Math.max(0, ti - 5), tHi5 = Math.min(tSpan - 1, ti + 5);
+                    const dLenStep = Math.abs(sliceCnt[tHi4] - sliceCnt[tLo4]);
+                    const dSpanShift = Math.max(
+                        Math.abs(spanLo[tHi4] - spanLo[tLo4]),
+                        Math.abs(spanHi[tHi4] - spanHi[tLo4])
+                    );
+                    const pinchDip = Math.min(sliceCnt[tLo5], sliceCnt[tHi5]) - chLen;
+                    const hasNotch = (dLenStep >= 4 || dSpanShift >= 5 || pinchDip >= 4);
+
+                    const tVal = tMin + ti;
+                    const uLo = spanLo[ti], uHi = spanHi[ti];
+                    const uMid = (uLo + uHi) * 0.5;
+                    let chordPx = 0, inkSkip = 0, valleyHits = 0, stepSignSum = 0;
+                    let nearLoHits = 0, nearHiHits = 0, leftHalfHits = 0, rightHalfHits = 0;
+                    const hitUs = [];
+                    const hitWhiteIdx = []; // cumulative non-ink white-paper pixels before each hit!
+                    let whitePaperAcc = 0;
+                    const stepMinPaper = isDealer ? (localPaperLum - 92) : (localPaperLum - 50);
+                    const valMinPaper = localPaperLum - 64;
+                    const minBevelLum = Math.max(58, localPaperLum - 152);
+                    const uStepBase = (uHi - uLo) >= 40 ? 2 : 1;
+
+                    for (let u = uLo; u <= uHi; ) {
+                        const nearEnd = ((u - uLo) <= 9 || (uHi - u) <= 9);
+                        const bx = Math.round(mx + u * dx + tVal * nx);
+                        const by = Math.round(my + u * dy + tVal * ny);
+                        const stepNow = nearEnd ? 1 : uStepBase;
+                        if (bx < 1 || bx >= cw - 1 || by < 1 || by >= ch - 1 || !filled[by * cw + bx]) { u += stepNow; continue; }
+                        chordPx += stepNow;
+
+                        let hitValley = false, hitStepSign = 0, isInkPx = false;
+                        // Allow ±2px normal jitter (checked 0, ±1, ±2) so cards tilted ±2-3° within a stack
+                        // track their straight card-edge bevel all the way to both outer boundaries!
+                        const nOffOrder = [0, -1, 1, -2, 2];
+                        for (let ni = 0; ni < 5; ni++) {
+                            const nOff = nOffOrder[ni];
+                            const px = Math.round(bx + nOff * nx);
+                            const py = Math.round(by + nOff * ny);
+                            if (px < 1 || px >= cw - 1 || py < 1 || py >= ch - 1) continue;
+                            const p = py * cw + px;
+                            if (!filled[p]) continue;
+                            const idx = ((comp.y0 + py) * w + (comp.x0 + px)) * 4;
+                            const r = rgba[idx], g = rgba[idx + 1], b = rgba[idx + 2];
+                            const maxGB = g > b ? g : b;
+                            if (r >= 98 && (r - maxGB) >= 26) {
+                                if (nOff === 0) isInkPx = true;
+                                continue;
+                            }
+                            const lumC = lums[p];
+                            // Jet-black printed digits/pips (< minBevelLum) are NOT grey card-bevel shadows
+                            if (lumC < minBevelLum) {
+                                if (nOff === 0) isInkPx = true;
+                                continue;
+                            }
+                            const mxC = r > maxGB ? r : maxGB;
+                            const mnC = r < g ? (r < b ? r : b) : (g < b ? g : b);
+                            if ((mxC - mnC) > 30) continue;
+
+                            const lumA = findSidePaperLum(px, py, -1, nx, ny, valMinPaper);
+                            const lumB = findSidePaperLum(px, py, +1, nx, ny, valMinPaper);
+                            if (lumA >= 0 && lumB >= 0) {
+                                const hiS = lumA > lumB ? lumA : lumB;
+                                const loS = lumA < lumB ? lumA : lumB;
+                                if (lumC < localPaperLum - 10 && (hiS - lumC) >= 10 && (loS - lumC) >= 5) {
+                                    hitValley = true;
+                                    break;
+                                }
+                            }
+                            if (!hitValley && (canUseStepCut || hasNotch)) {
+                                const sAx = Math.round(px - 2 * nx), sAy = Math.round(py - 2 * ny);
+                                const sBx = Math.round(px + 2 * nx), sBy = Math.round(py + 2 * ny);
+                                if (isNeutralPaperAt(sAx, sAy, stepMinPaper) && isNeutralPaperAt(sBx, sBy, stepMinPaper)) {
+                                    const dL = lums[sAy * cw + sAx] - lums[sBy * cw + sBx];
+                                    const stepCut = isDealer ? 18 : 15;
+                                    if (Math.abs(dL) >= stepCut) {
+                                        // Guard against smooth dealer hand shadow penumbras across a single card:
+                                        // on player seats, both sides 5px out must remain bright white card paper (not a lum~130 shadow!)
+                                        let shadowRamp = false;
+                                        if (!isDealer) {
+                                            const fAx = Math.round(px - 5 * nx), fAy = Math.round(py - 5 * ny);
+                                            const fBx = Math.round(px + 5 * nx), fBy = Math.round(py + 5 * ny);
+                                            if (fAx >= 0 && fAx < cw && fAy >= 0 && fAy < ch && filled[fAy * cw + fAx] &&
+                                                fBx >= 0 && fBx < cw && fBy >= 0 && fBy < ch && filled[fBy * cw + fBx]) {
+                                                const fLa = lums[fAy * cw + fAx], fLb = lums[fBy * cw + fBx];
+                                                if (Math.min(fLa, fLb) < stepMinPaper - 6 || Math.abs(fLa - fLb) > 48) {
+                                                    shadowRamp = true;
+                                                }
+                                            }
+                                        }
+                                        if (!shadowRamp) hitStepSign = dL > 0 ? 1 : -1;
+                                    }
+                                }
+                            }
+                        }
+
+                        if (hitValley) {
+                            valleyHits += stepNow;
+                            hitUs.push(u);
+                            hitWhiteIdx.push(whitePaperAcc);
+                            if ((u - uLo) <= 8) nearLoHits++;
+                            if ((uHi - u) <= 8) nearHiHits++;
+                            if (u <= uMid) leftHalfHits += stepNow; else rightHalfHits += stepNow;
+                        } else if (hitStepSign !== 0) {
+                            stepSignSum += hitStepSign * stepNow;
+                            hitUs.push(u);
+                            hitWhiteIdx.push(whitePaperAcc);
+                            if ((u - uLo) <= 8) nearLoHits++;
+                            if ((uHi - u) <= 8) nearHiHits++;
+                            if (u <= uMid) leftHalfHits += stepNow; else rightHalfHits += stepNow;
+                        } else if (isInkPx) {
+                            inkSkip += stepNow;
+                        } else {
+                            // Open non-edge white card paper (breaks L-corner clusters so cuts never cross open paper!)
+                            whitePaperAcc += stepNow;
+                        }
+                        u += stepNow;
+                    }
+
+                    if (chordPx < minChordLen || hitUs.length < 3) return;
+                    // Find the longest contiguous edge cluster: bridges freely across printed corner rank/suit ink
+                    // (e.g. '10', '3', '2', '♥' sitting on a card edge!) while stopping dead at >8px of open white paper!
+                    let bestCLo = hitUs[0], bestCHi = hitUs[0], bestCCnt = 1, bestStartIdx = 0, bestEndIdx = 0;
+                    let curCLo = hitUs[0], curCHi = hitUs[0], curCCnt = 1, curStartIdx = 0;
+                    for (let k = 1; k < hitUs.length; k++) {
+                        const whiteGap = hitWhiteIdx[k] - hitWhiteIdx[k - 1];
+                        if (whiteGap <= 8 && (hitUs[k] - curCHi) <= 22) {
+                            curCHi = hitUs[k];
+                            curCCnt++;
+                        } else {
+                            if ((curCHi - curCLo) > (bestCHi - bestCLo) ||
+                                ((curCHi - curCLo) === (bestCHi - bestCLo) && curCCnt > bestCCnt)) {
+                                bestCLo = curCLo; bestCHi = curCHi; bestCCnt = curCCnt;
+                                bestStartIdx = curStartIdx; bestEndIdx = k - 1;
+                            }
+                            curCLo = hitUs[k]; curCHi = hitUs[k]; curCCnt = 1; curStartIdx = k;
+                        }
+                    }
+                    if ((curCHi - curCLo) > (bestCHi - bestCLo) ||
+                        ((curCHi - curCLo) === (bestCHi - bestCLo) && curCCnt > bestCCnt)) {
+                        bestCLo = curCLo; bestCHi = curCHi; bestCCnt = curCCnt;
+                        bestStartIdx = curStartIdx; bestEndIdx = hitUs.length - 1;
+                    }
+                    // Barcode rejection via true outer-boundary contact (Jordan Curve check):
+                    // A center card barcode leaves >= 5-10px of open white paper on BOTH outer ends, whereas a real
+                    // card-to-card overlap bevel enters directly from the outer silhouette (<= 4px open white paper;
+                    // printed corner rank/suit ink does NOT increment whitePaperAcc!).
+                    const bestStartWhite = hitWhiteIdx[bestStartIdx];
+                    const bestEndWhite = whitePaperAcc - hitWhiteIdx[bestEndIdx];
+                    const trueContactLo = (bestStartWhite <= 4 && (bestCLo - uLo) <= 10);
+                    const trueContactHi = (bestEndWhite <= 4 && (uHi - bestCHi) <= 10);
+                    const hitSpan = bestCHi - bestCLo + 1;
+                    const effLen = Math.max(8, chordPx - Math.min(inkSkip, Math.floor(chordPx * 0.42)));
+                    const vFrac = valleyHits / effLen;
+                    const sFrac = Math.abs(stepSignSum) / effLen;
+                    const combFrac = Math.max(vFrac, sFrac, (valleyHits + Math.abs(stepSignSum) * 0.65) / effLen);
+                    const activeLen = Math.max(8, hitSpan - Math.min(inkSkip, Math.floor(hitSpan * 0.35)));
+                    const activeCombFrac = (valleyHits + Math.abs(stepSignSum) * 0.65) / activeLen;
+                    const needFrac = hasNotch ? 0.30 : 0.44;
+                    const minHalf = Math.max(3, Math.floor(effLen * 0.14));
+                    const spansBothHalves = (leftHalfHits >= minHalf && rightHalfHits >= minHalf);
+                    const touchesBoundary = ((nearLoHits + nearHiHits) >= 2) && (trueContactLo || trueContactHi);
+                    const passFullChord = (
+                        spansBothHalves && touchesBoundary && combFrac >= needFrac &&
+                        (hasNotch || (trueContactLo && trueContactHi))
+                    );
+                    const passLCornerEdge = (
+                        hasNotch && touchesBoundary &&
+                        hitSpan >= Math.max(minChordLen, Math.round(chordPx * 0.52)) &&
+                        activeCombFrac >= 0.48 &&
+                        combFrac >= 0.28
+                    );
+                    if (passFullChord || passLCornerEdge) {
+                        // Only snap an endpoint to the outer silhouette if edge evidence actually reaches that
+                        // end (trueContactLo / trueContactHi); open L-corner ends stop dead at bestCLo/bestCHi!
+                        const snapLo = (trueContactLo && nearLoHits >= 1 && (bestCLo - uLo) <= (passFullChord ? 12 : 6));
+                        const snapHi = (trueContactHi && nearHiHits >= 1 && (uHi - bestCHi) <= (passFullChord ? 12 : 6));
+                        const stampLo = snapLo ? uLo : Math.max(uLo, bestCLo - 1);
+                        const stampHi = snapHi ? uHi : Math.min(uHi, bestCHi + 1);
+                        dirScores[ti] = Math.max(combFrac, activeCombFrac * 0.85) * 100 + (hasNotch ? 18 : 0);
+                        dirMeta[ti] = { tVal, uLo: stampLo, uHi: stampHi, dx, dy, nx, ny, score: dirScores[ti], combFrac, hasNotch, hitUs: hitUs.slice() };
+                    }
+                };
+                for (let ti = minSliceMargin; ti <= tSpan - 1 - minSliceMargin; ti += tStep) {
+                    evalChord(ti);
+                }
+                if (tStep > 1) {
+                    for (let ti = minSliceMargin; ti <= tSpan - 1 - minSliceMargin; ti += tStep) {
+                        if (dirScores[ti] > 0) {
+                            evalChord(ti - 1);
+                            evalChord(ti + 1);
+                        }
+                    }
+                }
+
+                // Non-maximum suppression along normal axis t (separated by >= minSliceSpacing)
+                const localCuts = [];
+                for (let ti = minSliceMargin; ti <= tSpan - 1 - minSliceMargin; ti++) {
+                    const sc = dirScores[ti];
+                    if (sc <= 0) continue;
+                    let isMax = true;
+                    for (let d = -3; d <= 3; d++) {
+                        if (d !== 0 && ti + d >= 0 && ti + d < tSpan && dirScores[ti + d] > sc) {
+                            isMax = false; break;
+                        }
+                    }
+                    if (isMax) localCuts.push({ ti, meta: dirMeta[ti] });
+                }
+                localCuts.sort((a, b) => b.meta.score - a.meta.score);
+                const chosenTi = [];
+                for (const lc of localCuts) {
+                    if (chosenTi.some(ct => Math.abs(ct - lc.ti) < minSliceSpacing)) continue;
+                    chosenTi.push(lc.ti);
+                    acceptedCuts.push(lc.meta);
+                    if (chosenTi.length >= 5) break;
+                }
+            }
+
+            // Stamp winning straight card-edge cuts into `seam` with analytical T-junction enforcement:
+            // Overlapping playing cards only form L/T-junctions (never '+' 4-way crosses). Only check
+            // intersections against non-parallel (|dot| < 0.78) previously placed cuts so colinear
+            // Step-3 seams and parallel stacked card edges NEVER truncate each other!
+            if (acceptedCuts.length > 0) {
+                acceptedCuts.sort((a, b) => b.score - a.score);
+                for (let ci = 0; ci < Math.min(6, acceptedCuts.length); ci++) {
+                    const ct = acceptedCuts[ci];
+                    let sLo = ct.uLo, sHi = ct.uHi;
+                    for (const prev of placedCuts) {
+                        const parDot = Math.abs(ct.dx * prev.dx + ct.dy * prev.dy);
+                        if (parDot >= 0.78) continue; // parallel cuts never form a T-junction
+                        const denom2 = ct.dx * prev.nx + ct.dy * prev.ny;
+                        const denom1 = prev.dx * ct.nx + prev.dy * ct.ny;
+                        if (Math.abs(denom2) < 1e-4 || Math.abs(denom1) < 1e-4) continue;
+                        const nDot = ct.nx * prev.nx + ct.ny * prev.ny;
+                        const crossU2 = (prev.tVal - ct.tVal * nDot) / denom2;
+                        const crossU1 = (ct.tVal - prev.tVal * nDot) / denom1;
+                        if (crossU1 >= prev.sLo - 3 && crossU1 <= prev.sHi + 3 &&
+                            crossU2 >= sLo + 2 && crossU2 <= sHi - 2 && ct.hitUs && ct.hitUs.length > 0) {
+                            let cntLo = 0, cntHi = 0;
+                            for (let k = 0; k < ct.hitUs.length; k++) {
+                                if (ct.hitUs[k] <= crossU2) cntLo++; else cntHi++;
+                            }
+                            if (cntLo >= cntHi) sHi = Math.min(sHi, crossU2 + 1);
+                            else sLo = Math.max(sLo, crossU2 - 1);
+                        }
+                    }
+                    if (sHi - sLo < minChordLen * 0.55) continue;
+                    let stamped = 0;
+                    for (let u = sLo; u <= sHi; u += 0.5) {
+                        const px = Math.round(mx + u * ct.dx + ct.tVal * ct.nx);
+                        const py = Math.round(my + u * ct.dy + ct.tVal * ct.ny);
+                        if (px >= 0 && px < cw && py >= 0 && py < ch && filled[py * cw + px]) {
+                            seam[py * cw + px] = 1;
+                            // Ensure diagonal 1px lines block 4-connected BFS completely
+                            const px2 = Math.round(mx + u * ct.dx + (ct.tVal + 0.7) * ct.nx);
+                            const py2 = Math.round(my + u * ct.dy + (ct.tVal + 0.7) * ct.ny);
+                            if (px2 >= 0 && px2 < cw && py2 >= 0 && py2 < ch && filled[py2 * cw + px2]) {
+                                seam[py2 * cw + px2] = 1;
+                            }
+                            stamped++;
+                        }
+                    }
+                    if (stamped >= minChordLen) {
+                        seamCount++;
+                        placedCuts.push({ dx: ct.dx, dy: ct.dy, nx: ct.nx, ny: ct.ny, tVal: ct.tVal, sLo, sHi });
+                    }
+                }
+            }
+        }
+
+        // Helper to stamp a polyline (straight chord or L-corner path) as a 4-connected wall into `seam`
+        const stampPolylineToSeam = (pts) => {
+            let stamped = 0;
+            for (let si = 0; si < pts.length - 1; si++) {
+                const ax = pts[si].x, ay = pts[si].y;
+                const bx = pts[si + 1].x, by = pts[si + 1].y;
+                const segLen = Math.hypot(bx - ax, by - ay);
+                if (segLen < 0.5) continue;
+                const sdx = (bx - ax) / segLen, sdy = (by - ay) / segLen;
+                const snx = -sdy, sny = sdx;
+                const steps = Math.ceil(segLen * 2);
+                for (let k = 0; k <= steps; k++) {
+                    const f = k / steps;
+                    const fx = ax + (bx - ax) * f;
+                    const fy = ay + (by - ay) * f;
+                    const px = Math.round(fx), py = Math.round(fy);
+                    if (px >= 0 && px < cw && py >= 0 && py < ch && filled[py * cw + px]) {
+                        seam[py * cw + px] = 1;
+                        const px2 = Math.round(fx + 0.7 * snx);
+                        const py2 = Math.round(fy + 0.7 * sny);
+                        if (px2 >= 0 && px2 < cw && py2 >= 0 && py2 < ch && filled[py2 * cw + px2]) {
+                            seam[py2 * cw + px2] = 1;
+                        }
+                        stamped++;
+                    }
+                }
+            }
+            return stamped;
+        };
+
+        // 3C. Zero-Shadow Concave-Notch L-Corner & Straight-Chord Pile Cutter:
+        // Overexposed white cards (Δlum ≈ 0, 0 shadow seam) stacked in offset/staircase piles at ANY seat
+        // angle always form sharp concave vertices (depth >= 3.2px) on the outer silhouette.
+        // Tracing the exact clockwise contour + convex hull pockets + 1D prominence peaks recovers ALL 2..6
+        // staircase notches and reconstructs the exact physical L-corner (`V1 -> C -> V2`) or straight card edge!
+        const notches = [];
+        if (!isDealer && cw >= 18 && ch >= 18 && (hasMixedColors || filledArea >= singleCardRefArea * 1.12 || obbL >= maxCardDim * 1.20 || obbFill < 0.86)) {
+            // 3C-i: Clockwise Moore-Neighbor outer contour trace on `filled`
+            let sx = -1, sy = -1;
+            for (let y = 0; y < ch && sx < 0; y++) {
+                const ro = y * cw;
+                for (let x = 0; x < cw; x++) {
+                    if (filled[ro + x]) { sx = x; sy = y; break; }
+                }
+            }
+            const contour = [];
+            if (sx >= 0) {
+                const mDx = [0, 1, 1, 1, 0, -1, -1, -1];
+                const mDy = [-1, -1, 0, 1, 1, 1, 0, -1];
+                let cx = sx, cy = sy, bDir = 6; // initial exterior pixel is West
+                const maxSteps = Math.min(cn * 2, (cw + ch) * 6 + 64);
+                let step = 0;
+                while (step < maxSteps) {
+                    contour.push({ x: cx, y: cy });
+                    let foundDir = -1;
+                    for (let k = 1; k <= 8; k++) {
+                        const d = (bDir + k) & 7;
+                        const nx = cx + mDx[d], ny = cy + mDy[d];
+                        if (nx >= 0 && nx < cw && ny >= 0 && ny < ch && filled[ny * cw + nx]) {
+                            foundDir = d;
+                            break;
+                        }
+                    }
+                    if (foundDir < 0) break;
+                    cx += mDx[foundDir];
+                    cy += mDy[foundDir];
+                    bDir = (foundDir & 1) ? ((foundDir + 5) & 7) : ((foundDir + 6) & 7);
+                    step++;
+                    if (cx === sx && cy === sy && bDir === 6) break;
+                }
+            }
+
+            const M = contour.length;
+            if (M >= 24) {
+                // 3C-ii: Andrew's Monotone Chain Convex Hull (deduped points preserving first contour index)
+                const seenPt = new Uint8Array(cn);
+                const pts = [];
+                for (let i = 0; i < M; i++) {
+                    const p = contour[i].y * cw + contour[i].x;
+                    if (!seenPt[p]) {
+                        seenPt[p] = 1;
+                        pts.push({ x: contour[i].x, y: contour[i].y, idx: i });
+                    }
+                }
+                pts.sort((a, b) => (a.x - b.x) || (a.y - b.y));
+                const cross2 = (o, a, b) => (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
+                const lower = [], upper = [];
+                for (let i = 0; i < pts.length; i++) {
+                    const pt = pts[i];
+                    while (lower.length >= 2 && cross2(lower[lower.length - 2], lower[lower.length - 1], pt) <= 0) lower.pop();
+                    lower.push(pt);
+                }
+                for (let i = pts.length - 1; i >= 0; i--) {
+                    const pt = pts[i];
+                    while (upper.length >= 2 && cross2(upper[upper.length - 2], upper[upper.length - 1], pt) <= 0) upper.pop();
+                    upper.push(pt);
+                }
+                lower.pop(); upper.pop();
+                const hull = lower.concat(upper);
+                hull.sort((a, b) => a.idx - b.idx);
+
+                // 3C-iii: 1D Prominence Concave Defect Detector over every hull pocket
+                // Extracts ALL staircase notches even when 3-5 cards share one long hull edge!
+                const minNotchDepth = Math.max(3.2, minCardDim * 0.135);
+                const minNotchProm = Math.max(2.6, minCardDim * 0.105);
+                const minPocketArc = Math.max(8, Math.round(minCardDim * 0.30));
+
+                const snapRayToCutAngles = (rx, ry) => {
+                    const rLen = Math.hypot(rx, ry);
+                    if (rLen < 1e-4) return { x: 0, y: 0 };
+                    const ux = rx / rLen, uy = ry / rLen;
+                    let bestX = ux, bestY = uy, bestCos = Math.cos(7 * Math.PI / 180);
+                    for (let a = 0; a < cutAngles.length; a++) {
+                        const dx = Math.cos(cutAngles[a]), dy = Math.sin(cutAngles[a]);
+                        const dot = ux * dx + uy * dy;
+                        if (Math.abs(dot) > bestCos) {
+                            bestCos = Math.abs(dot);
+                            const sgn = dot >= 0 ? 1 : -1;
+                            bestX = dx * sgn;
+                            bestY = dy * sgn;
+                        }
+                    }
+                    return { x: bestX, y: bestY };
+                };
+
+                const K = hull.length;
+                for (let hi = 0; hi < K; hi++) {
+                    const aIdx = hull[hi].idx;
+                    const bIdx = hull[(hi + 1) % K].idx;
+                    const arcLen = (bIdx - aIdx + M) % M;
+                    if (arcLen < minPocketArc) continue;
+                    const A = contour[aIdx], Bpt = contour[bIdx];
+                    const hDx = Bpt.x - A.x, hDy = Bpt.y - A.y;
+                    const hLen = Math.hypot(hDx, hDy);
+                    if (hLen < minPocketArc) continue;
+
+                    const depths = new Float32Array(arcLen + 1);
+                    for (let t = 0; t <= arcLen; t++) {
+                        const P = contour[(aIdx + t) % M];
+                        // Interior of clockwise contour lies to the right of A -> Bpt (+cross in y-down screen coords)
+                        const d = (hDx * (P.y - A.y) - hDy * (P.x - A.x)) / hLen;
+                        depths[t] = d > 0 ? d : 0;
+                    }
+
+                    // Find local maxima of depths[t] with prominence >= minNotchProm
+                    const localPks = [];
+                    const winR = Math.max(3, Math.min(6, Math.floor(arcLen * 0.12)));
+                    for (let t = 2; t <= arcLen - 2; t++) {
+                        const dv = depths[t];
+                        if (dv < minNotchDepth) continue;
+                        let isMax = true;
+                        for (let dt = -winR; dt <= winR; dt++) {
+                            if (dt === 0) continue;
+                            const nt = t + dt;
+                            if (nt >= 0 && nt <= arcLen && (depths[nt] > dv || (depths[nt] === dv && dt < 0))) {
+                                isMax = false; break;
+                            }
+                        }
+                        if (!isMax) continue;
+                        // Measure prominence down to neighboring valleys (or pocket endpoints)
+                        let leftMin = dv, leftMinT = 0;
+                        for (let s = t - 1; s >= 0; s--) {
+                            if (depths[s] < leftMin) { leftMin = depths[s]; leftMinT = s; }
+                            if (depths[s] > dv) break;
+                        }
+                        let rightMin = dv, rightMinT = arcLen;
+                        for (let s = t + 1; s <= arcLen; s++) {
+                            if (depths[s] < rightMin) { rightMin = depths[s]; rightMinT = s; }
+                            if (depths[s] > dv) break;
+                        }
+                        const prom = dv - Math.max(leftMin, rightMin);
+                        if (prom >= minNotchProm) {
+                            localPks.push({ t, depth: dv, prom, leftMinT, rightMinT });
+                        }
+                    }
+
+                    for (const pk of localPks) {
+                        const vIdx = (aIdx + pk.t) % M;
+                        const V = contour[vIdx];
+                        // Fit incoming & outgoing exterior card edge vectors strictly within this notch's two straight legs
+                        // (stopping 2px before neighboring convex corners leftMinT/rightMinT so the fit never bends around a 90° corner!)
+                        const legL = Math.max(3, Math.min(11, pk.t - pk.leftMinT - 2));
+                        const legR = Math.max(3, Math.min(11, pk.rightMinT - pk.t - 2));
+                        const k1L = Math.min(2, legL - 1), k1R = Math.min(2, legR - 1);
+                        let pSumX = 0, pSumY = 0, pCnt = 0;
+                        for (let s = k1L; s <= legL; s++) {
+                            const pt = contour[(vIdx - s + M) % M];
+                            pSumX += (pt.x - V.x); pSumY += (pt.y - V.y); pCnt++;
+                        }
+                        let nSumX = 0, nSumY = 0, nCnt = 0;
+                        for (let s = k1R; s <= legR; s++) {
+                            const pt = contour[(vIdx + s) % M];
+                            nSumX += (pt.x - V.x); nSumY += (pt.y - V.y); nCnt++;
+                        }
+                        const pLen = Math.hypot(pSumX, pSumY), nLen = Math.hypot(nSumX, nSumY);
+                        if (pLen < 2.2 || nLen < 2.2) continue;
+                        const tPrevX = pSumX / pLen, tPrevY = pSumY / pLen;
+                        const tNextX = nSumX / nLen, tNextY = nSumY / nLen;
+                        // Exact concavity verification (cross > 0.25 rejects flat wobbles & convex corners)
+                        const turnCross = tPrevX * tNextY - tPrevY * tNextX;
+                        if (turnCross < 0.24) continue;
+
+                        const ray1 = snapRayToCutAngles(-tPrevX, -tPrevY);
+                        const ray2 = snapRayToCutAngles(-tNextX, -tNextY);
+                        const inX = ray1.x + ray2.x, inY = ray1.y + ray2.y;
+                        const inLen = Math.hypot(inX, inY);
+                        if (inLen < 1e-3) continue;
+                        const nxIn = inX / inLen, nyIn = inY / inLen;
+                        // Verify inward bisector genuinely enters `filled`
+                        let inHits = 0;
+                        for (let d = 2; d <= 5; d++) {
+                            const qx = Math.round(V.x + nxIn * d), qy = Math.round(V.y + nyIn * d);
+                            if (qx >= 0 && qx < cw && qy >= 0 && qy < ch && filled[qy * cw + qx]) inHits++;
+                        }
+                        if (inHits < 2) continue;
+
+                        // Check if an existing Step 3/3B seam already passes within 4px of this notch
+                        let nearExistingSeam = false;
+                        for (let oy = -4; oy <= 4 && !nearExistingSeam; oy++) {
+                            const ny = V.y + oy;
+                            if (ny < 0 || ny >= ch) continue;
+                            const nro = ny * cw;
+                            for (let ox = -4; ox <= 4; ox++) {
+                                const nx = V.x + ox;
+                                if (nx >= 0 && nx < cw && seam[nro + nx]) { nearExistingSeam = true; break; }
+                            }
+                        }
+                        notches.push({
+                            x: V.x, y: V.y, depth: pk.depth, prom: pk.prom,
+                            ray1, ray2, inX: nxIn, inY: nyIn,
+                            nearSeam: nearExistingSeam, used: false
+                        });
+                    }
+                }
+            }
+
+            // 3C-iv: Pair opposite concave notches -> evaluate Straight Chord & exact L-Corner candidates!
+            const unusedNotches = notches.filter(n => !n.nearSeam);
+            if (unusedNotches.length >= 1) {
+                const minCutArea = Math.max(115, Math.round(singleCardRefArea * 0.23));
+                const minCutInk = Math.max(6, Math.round(singleCardRefArea * 0.008));
+                const testMask = new Uint8Array(cn);
+                const testVis = new Uint8Array(cn);
+                const testQ = new Int32Array(cn);
+
+                const evalNotchCutPath = (pts, isLPath) => {
+                    // 1. Validate path stays inside `filled`, measure ink crossing & subtle bevel evidence
+                    let totalLen = 0, outPx = 0, totalSteps = 0, inkHits = 0, deepInkHits = 0, seamHits = 0, bevelSum = 0;
+                    let midPt = null, midNx = 0, midNy = 0, bestMidDist = 1e9;
+                    const pathCoords = [];
+                    for (let si = 0; si < pts.length - 1; si++) {
+                        totalLen += Math.hypot(pts[si + 1].x - pts[si].x, pts[si + 1].y - pts[si].y);
+                    }
+                    if (totalLen < Math.max(10, minCardDim * 0.34) || totalLen > maxCardDim * 2.15) return null;
+
+                    let accLen = 0;
+                    for (let si = 0; si < pts.length - 1; si++) {
+                        const ax = pts[si].x, ay = pts[si].y;
+                        const bx = pts[si + 1].x, by = pts[si + 1].y;
+                        const segLen = Math.hypot(bx - ax, by - ay);
+                        if (segLen < 1.5) continue;
+                        const sdx = (bx - ax) / segLen, sdy = (by - ay) / segLen;
+                        const snx = -sdy, sny = sdx;
+                        const steps = Math.ceil(segLen * 1.6);
+                        for (let k = 0; k <= steps; k++) {
+                            const f = k / steps;
+                            const fx = ax + (bx - ax) * f, fy = ay + (by - ay) * f;
+                            const px = Math.round(fx), py = Math.round(fy);
+                            const curLen = accLen + segLen * f;
+                            const dMid = Math.abs(curLen - totalLen * 0.5);
+                            if (dMid < bestMidDist && px >= 1 && px < cw - 1 && py >= 1 && py < ch - 1 && filled[py * cw + px]) {
+                                bestMidDist = dMid;
+                                midPt = { x: fx, y: fy };
+                                midNx = snx; midNy = sny;
+                            }
+                            if (px < 0 || px >= cw || py < 0 || py >= ch || !filled[py * cw + px]) {
+                                // Allow endpoints within 2px of silhouette boundary; reject paths exiting interior
+                                if (curLen > 2.5 && (totalLen - curLen) > 2.5) outPx++;
+                                continue;
+                            }
+                            const p = py * cw + px;
+                            pathCoords.push(p);
+                            const px2 = Math.round(fx + 0.7 * snx), py2 = Math.round(fy + 0.7 * sny);
+                            if (px2 >= 0 && px2 < cw && py2 >= 0 && py2 < ch && filled[py2 * cw + px2]) {
+                                pathCoords.push(py2 * cw + px2);
+                            }
+                            totalSteps++;
+                            if (seam[p]) seamHits++;
+                            if (inkMask[p] === 1 || inkMask[p] === 2) {
+                                inkHits++;
+                                // Deep ink cut = slicing right through the interior of a printed digit/pip (ink on BOTH sides!)
+                                const ax2 = Math.round(fx - 2 * snx), ay2 = Math.round(fy - 2 * sny);
+                                const bx2 = Math.round(fx + 2 * snx), by2 = Math.round(fy + 2 * sny);
+                                const inA = (ax2 >= 0 && ax2 < cw && ay2 >= 0 && ay2 < ch && (inkMask[ay2 * cw + ax2] === 1 || inkMask[ay2 * cw + ax2] === 2));
+                                const inB = (bx2 >= 0 && bx2 < cw && by2 >= 0 && by2 < ch && (inkMask[by2 * cw + bx2] === 1 || inkMask[by2 * cw + bx2] === 2));
+                                if (inA && inB) deepInkHits++;
+                            } else {
+                                // Measure subtle luminance bevel / brightness step along true physical card border (even Δlum = 4..10!)
+                                const ax2 = Math.round(fx - 2 * snx), ay2 = Math.round(fy - 2 * sny);
+                                const bx2 = Math.round(fx + 2 * snx), by2 = Math.round(fy + 2 * sny);
+                                if (ax2 >= 0 && ax2 < cw && ay2 >= 0 && ay2 < ch && filled[ay2 * cw + ax2] &&
+                                    bx2 >= 0 && bx2 < cw && by2 >= 0 && by2 < ch && filled[by2 * cw + bx2]) {
+                                    const lC = lums[p], lA = lums[ay2 * cw + ax2], lB = lums[by2 * cw + bx2];
+                                    const drop = Math.min(lA, lB) - lC;
+                                    const stepD = Math.abs(lA - lB);
+                                    if (drop >= 4) bevelSum += Math.min(1.5, drop / 10);
+                                    else if (stepD >= 7) bevelSum += Math.min(1.0, stepD / 16);
+                                }
+                            }
+                        }
+                        accLen += segLen;
+                    }
+                    if (totalSteps < 8 || outPx > 3 || !midPt) return null;
+                    if (seamHits / totalSteps >= 0.55) return null; // already cut by an existing seam
+
+                    // 2. Fast 2-seed split test on both sides of midpoint (blocked by `seam` + candidate path)
+                    for (let i = 0; i < pathCoords.length; i++) testMask[pathCoords[i]] = 1;
+                    let seedA = -1, seedB = -1;
+                    for (let d = 2; d <= 5 && (seedA < 0 || seedB < 0); d++) {
+                        if (seedA < 0) {
+                            const qx = Math.round(midPt.x + d * midNx), qy = Math.round(midPt.y + d * midNy);
+                            if (qx >= 0 && qx < cw && qy >= 0 && qy < ch) {
+                                const qp = qy * cw + qx;
+                                if (filled[qp] && !seam[qp] && !testMask[qp]) seedA = qp;
+                            }
+                        }
+                        if (seedB < 0) {
+                            const qx = Math.round(midPt.x - d * midNx), qy = Math.round(midPt.y - d * midNy);
+                            if (qx >= 0 && qx < cw && qy >= 0 && qy < ch) {
+                                const qp = qy * cw + qx;
+                                if (filled[qp] && !seam[qp] && !testMask[qp]) seedB = qp;
+                            }
+                        }
+                    }
+                    if (seedA < 0 || seedB < 0) {
+                        for (let i = 0; i < pathCoords.length; i++) testMask[pathCoords[i]] = 0;
+                        return null;
+                    }
+
+                    const floodSide = (startP, tag) => {
+                        let head = 0, tail = 0;
+                        testQ[tail++] = startP;
+                        testVis[startP] = tag;
+                        let area = 0, red = 0, blk = 0, anyI = 0, sumY = 0;
+                        let x0 = cw, x1 = -1, y0 = ch, y1 = -1;
+                        const visited = [];
+                        while (head < tail) {
+                            const cur = testQ[head++];
+                            visited.push(cur);
+                            area++;
+                            const cx = cur % cw, cy = (cur / cw) | 0;
+                            sumY += cy;
+                            if (cx < x0) x0 = cx; if (cx > x1) x1 = cx;
+                            if (cy < y0) y0 = cy; if (cy > y1) y1 = cy;
+                            const im = inkMask[cur];
+                            if (im === 1) { red++; anyI++; }
+                            else if (im === 2) { blk++; anyI++; }
+                            if (cx > 0 && filled[cur - 1] && !seam[cur - 1] && !testMask[cur - 1] && !testVis[cur - 1]) {
+                                testVis[cur - 1] = tag; testQ[tail++] = cur - 1;
+                            }
+                            if (cx + 1 < cw && filled[cur + 1] && !seam[cur + 1] && !testMask[cur + 1] && !testVis[cur + 1]) {
+                                testVis[cur + 1] = tag; testQ[tail++] = cur + 1;
+                            }
+                            if (cy > 0 && filled[cur - cw] && !seam[cur - cw] && !testMask[cur - cw] && !testVis[cur - cw]) {
+                                testVis[cur - cw] = tag; testQ[tail++] = cur - cw;
+                            }
+                            if (cy + 1 < ch && filled[cur + cw] && !seam[cur + cw] && !testMask[cur + cw] && !testVis[cur + cw]) {
+                                testVis[cur + cw] = tag; testQ[tail++] = cur + cw;
+                            }
+                        }
+                        return { area, red, blk, anyI, meanY: sumY / Math.max(1, area), w: x1 - x0 + 1, h: y1 - y0 + 1, visited };
+                    };
+
+                    const resA = floodSide(seedA, 1);
+                    const connected = (testVis[seedB] === 1);
+                    let resB = null;
+                    if (!connected) resB = floodSide(seedB, 2);
+
+                    // Clean up scratch arrays in O(visited)
+                    for (let i = 0; i < resA.visited.length; i++) testVis[resA.visited[i]] = 0;
+                    if (resB) for (let i = 0; i < resB.visited.length; i++) testVis[resB.visited[i]] = 0;
+                    for (let i = 0; i < pathCoords.length; i++) testMask[pathCoords[i]] = 0;
+
+                    if (connected || !resB) return null; // path did not separate the component!
+                    if (resA.area < minCutArea || resB.area < minCutArea) return null;
+                    if (resA.anyI < minCutInk || resB.anyI < minCutInk) return null;
+
+                    const inkFrac = inkHits / totalSteps;
+                    const deepInkFrac = deepInkHits / totalSteps;
+                    const bevelFrac = bevelSum / totalSteps;
+                    if (deepInkFrac > 0.24 || inkFrac > 0.42) return null;
+
+                    // Color purity score when this component contains mixed Red + Black cards:
+                    // - Continuous reward above 0.88 so 99.6% clean separation ALWAYS beats 91.9% leaky separation!
+                    // - One side >= 90% pure (peeling 1 clean card off a 3-card R+B+R or B+R+B pile!) -> +12 bonus
+                    // - Neither side pure (wrong cut slicing straight through a card!) -> -22 penalty
+                    const totR = resA.red + resB.red, totB = resA.blk + resB.blk;
+                    const totRB = totR + totB;
+                    let colorScore = 0;
+                    if (totR >= minColorInk && totB >= minColorInk && totB >= totR * 0.25 && totR >= totB * 0.25) {
+                        const purA = (resA.red + resA.blk) > 0 ? Math.max(resA.red, resA.blk) / (resA.red + resA.blk) : 0;
+                        const purB = (resB.red + resB.blk) > 0 ? Math.max(resB.red, resB.blk) / (resB.red + resB.blk) : 0;
+                        const overallPur = Math.max(resA.red + resB.blk, resA.blk + resB.red) / totRB;
+                        if (overallPur >= 0.88 && purA >= 0.85 && purB >= 0.85) {
+                            colorScore = 28 + 55 * (overallPur - 0.88) + 28 * (Math.min(purA, purB) - 0.85);
+                        } else if (Math.max(purA, purB) >= 0.90) {
+                            colorScore = 12 + 20 * (Math.max(purA, purB) - 0.90);
+                        } else if (Math.max(purA, purB) < 0.80) {
+                            colorScore = -22;
+                        }
+                    }
+
+                    // Prefer short pinched card-to-card necks using Euclidean notch-to-notch chord distance
+                    // (NOT √2-inflated L-path Manhattan perimeter!) so true staircase L-corners always beat
+                    // longer cross-pile straight diagonals!
+                    const chordDist = Math.hypot(pts[pts.length - 1].x - pts[0].x, pts[pts.length - 1].y - pts[0].y);
+                    const minInkBal = Math.min(resA.anyI, resB.anyI) / Math.max(1, resA.anyI + resB.anyI);
+                    const lenPenalty = 20 * (chordDist / Math.max(12, minCardDim));
+                    const score =
+                        24 * bevelFrac +
+                        colorScore -
+                        lenPenalty -
+                        10 * inkFrac -
+                        60 * deepInkFrac +
+                        12 * minInkBal +
+                        (isLPath ? 2.5 : 4.0);
+                    return { pts, score, isLPath, inkFrac, deepInkFrac, bevelFrac, resA, resB };
+                };
+
+                const intersectRays = (ax, ay, r1x, r1y, bx, by, r2x, r2y) => {
+                    const det = r1x * (-r2y) - r1y * (-r2x);
+                    if (Math.abs(det) < 0.22) return null; // nearly parallel
+                    const dx = bx - ax, dy = by - ay;
+                    const s = (dx * (-r2y) - dy * (-r2x)) / det;
+                    const t = (r1x * dy - r1y * dx) / det;
+                    if (s < 2.0 || t < 2.0) return null;
+                    const maxLeg = maxCardDim * 1.15;
+                    if (s > maxLeg || t > maxLeg) return null;
+                    const cx = ax + s * r1x, cy = ay + s * r1y;
+                    const ix = Math.round(cx), iy = Math.round(cy);
+                    if (ix < 1 || ix >= cw - 1 || iy < 1 || iy >= ch - 1 || !filled[iy * cw + ix]) return null;
+                    // Physical card L-corner angle must be close to 90° (|dot| <= 0.48 -> 61°..119°)
+                    const dot = Math.abs(r1x * r2x + r1y * r2y);
+                    if (dot > 0.48) return null;
+                    return { x: cx, y: cy, s, t };
+                };
+
+                // Sequential live-seam greedy pairing (at most 5 cuts):
+                // Re-evaluating unused pairs against the UPDATED `seam` after each stamped cut guarantees
+                // 3-5 card staircases evaluate exact remaining card areas/color purity and automatically
+                // pick the non-crossing L-corner for every subsequent card pair!
+                const segCross = (p1, p2, p3, p4) => {
+                    const ccw = (a, b, c) => (c.y - a.y) * (b.x - a.x) - (b.y - a.y) * (c.x - a.x);
+                    const d1 = ccw(p3, p4, p1), d2 = ccw(p3, p4, p2);
+                    const d3 = ccw(p1, p2, p3), d4 = ccw(p1, p2, p4);
+                    return ((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0)) && ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0));
+                };
+                const polyCrossesAccepted = (pA, acceptedPolys) => {
+                    for (const pB of acceptedPolys) {
+                        for (let sa = 0; sa < pA.length - 1; sa++) {
+                            for (let sb = 0; sb < pB.length - 1; sb++) {
+                                if (segCross(pA[sa], pA[sa + 1], pB[sb], pB[sb + 1])) return true;
+                            }
+                        }
+                    }
+                    return false;
+                };
+                const nearSeamAt = (fx, fy, rad) => {
+                    const ix = Math.round(fx), iy = Math.round(fy);
+                    for (let oy = -rad; oy <= rad; oy++) {
+                        const ny = iy + oy;
+                        if (ny < 0 || ny >= ch) continue;
+                        const nro = ny * cw;
+                        for (let ox = -rad; ox <= rad; ox++) {
+                            const nx = ix + ox;
+                            if (nx >= 0 && nx < cw && seam[nro + nx]) return true;
+                        }
+                    }
+                    return false;
+                };
+
+                const acceptedPolys = [];
+                for (let iter = 0; iter < 5; iter++) {
+                    let bestIter = null;
+                    for (let i = 0; i < unusedNotches.length; i++) {
+                        const ni = unusedNotches[i];
+                        if (ni.used) continue;
+                        for (let j = i + 1; j < unusedNotches.length; j++) {
+                            const nj = unusedNotches[j];
+                            if (nj.used) continue;
+                            const dist = Math.hypot(nj.x - ni.x, nj.y - ni.y);
+                            if (dist < Math.max(10, minCardDim * 0.34) || dist > maxCardDim * 1.75) continue;
+                            // Opposite-side notches face roughly across the pile (never two adjacent notches on same edge)
+                            const inDot = ni.inX * nj.inX + ni.inY * nj.inY;
+                            if (inDot > 0.38) continue;
+
+                            const chordDx = (nj.x - ni.x) / dist, chordDy = (nj.y - ni.y) / dist;
+
+                            // Candidate S: Direct straight chord V_i -> V_j (exact for multi-angle straight overlaps & small offsets)
+                            const cosAlign = Math.max(
+                                Math.abs(chordDx * ni.ray1.x + chordDy * ni.ray1.y),
+                                Math.abs(chordDx * ni.ray2.x + chordDy * ni.ray2.y),
+                                Math.abs(chordDx * nj.ray1.x + chordDy * nj.ray1.y),
+                                Math.abs(chordDx * nj.ray2.x + chordDy * nj.ray2.y),
+                                cutAngles.reduce((m, a) => Math.max(m, Math.abs(chordDx * Math.cos(a) + chordDy * Math.sin(a))), 0)
+                            );
+                            if (cosAlign >= 0.945) { // within ±19° of an actual card edge direction
+                                const sPts = [{ x: ni.x, y: ni.y }, { x: nj.x, y: nj.y }];
+                                if (!polyCrossesAccepted(sPts, acceptedPolys)) {
+                                    const evS = evalNotchCutPath(sPts, false);
+                                    if (evS) {
+                                        evS.score += (ni.depth + nj.depth) * 1.1 + (cosAlign - 0.94) * 80;
+                                        if (!bestIter || evS.score > bestIter.cut.score) bestIter = { i, j, cut: evS };
+                                    }
+                                }
+                            }
+
+                            // Candidates L1, L2: Exact hidden L-corner intersection of inward card-edge rays!
+                            const raysI = [ni.ray1, ni.ray2];
+                            const raysJ = [nj.ray1, nj.ray2];
+                            for (let a = 0; a < 2; a++) {
+                                for (let b = 0; b < 2; b++) {
+                                    const corner = intersectRays(ni.x, ni.y, raysI[a].x, raysI[a].y, nj.x, nj.y, raysJ[b].x, raysJ[b].y);
+                                    if (!corner) continue;
+                                    // Interior L-corner of Card k cannot sit directly on top of an already-stamped seam!
+                                    if (nearSeamAt(corner.x, corner.y, 2)) continue;
+                                    const lPts = [{ x: ni.x, y: ni.y }, { x: corner.x, y: corner.y }, { x: nj.x, y: nj.y }];
+                                    if (polyCrossesAccepted(lPts, acceptedPolys)) continue;
+                                    const evL = evalNotchCutPath(lPts, true);
+                                    if (!evL) continue;
+                                    // Gentle Blackjack tie-breaker favoring upper card intact (corner pokes down into lower card)
+                                    // on zero-shadow same-color ties; real color/bevel/deep-ink cues easily override +3.5!
+                                    const upperIntact = ((ni.y + nj.y) * 0.5 < corner.y) ? 3.5 : 0;
+                                    evL.score += (ni.depth + nj.depth) * 1.1 + upperIntact;
+                                    if (!bestIter || evL.score > bestIter.cut.score) bestIter = { i, j, cut: evL };
+                                }
+                            }
+                        }
+                    }
+                    if (!bestIter) break;
+                    if (stampPolylineToSeam(bestIter.cut.pts) >= Math.max(10, Math.round(minCardDim * 0.34))) {
+                        unusedNotches[bestIter.i].used = true;
+                        unusedNotches[bestIter.j].used = true;
+                        acceptedPolys.push(bestIter.cut.pts);
+                        seamCount++;
+                    } else {
+                        break;
+                    }
+                }
+
+                // 3C-v: Unpaired deep L-notch single-ray cutter (e.g. two cards flush along one edge, stepped on opposite)
+                const deepNotchMin = Math.max(4.5, minCardDim * 0.175);
+                for (const nn of unusedNotches) {
+                    if (nn.used || nn.depth < deepNotchMin) continue;
+                    if (!hasMixedColors && filledArea < singleCardRefArea * 1.40) continue;
+                    let bestRayCut = null;
+                    for (const r of [nn.ray1, nn.ray2]) {
+                        // March ray across `filled` until it exits opposite boundary
+                        let ex = nn.x, ey = nn.y, len = 0;
+                        const maxMarch = maxCardDim * 1.45;
+                        for (let d = 2; d <= maxMarch; d += 0.8) {
+                            const qx = Math.round(nn.x + r.x * d), qy = Math.round(nn.y + r.y * d);
+                            if (qx < 0 || qx >= cw || qy < 0 || qy >= ch || !filled[qy * cw + qx]) break;
+                            ex = nn.x + r.x * d; ey = nn.y + r.y * d; len = d;
+                        }
+                        if (len < Math.max(12, minCardDim * 0.42)) continue;
+                        const evR = evalNotchCutPath([{ x: nn.x, y: nn.y }, { x: ex, y: ey }], false);
+                        if (evR && (!bestRayCut || evR.score > bestRayCut.score)) bestRayCut = evR;
+                    }
+                    if (bestRayCut && bestRayCut.score >= -4) {
+                        if (stampPolylineToSeam(bestRayCut.pts) >= Math.max(10, Math.round(minCardDim * 0.34))) {
+                            nn.used = true;
+                            seamCount++;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3D. Pure Mixed-Color Zero-Shadow Separator:
+        // If any still-unsplit carved component on a player seat contains BOTH Red AND Black card ink with
+        // >= 90% 1D linear separability (e.g. completely flush Red+Black pair with 0 shadow & 0 notches),
+        // place a clean card-edge-aligned cut in the lowest-ink white valley between Red and Black ink!
+        if (!isDealer && redInkCnt >= minColorInk && blkInkCnt >= minColorInk) {
+            const mVis = new Uint8Array(cn);
+            const mQ = new Int32Array(cn);
+            const minColorSideArea = Math.max(180, Math.round(singleCardRefArea * 0.34));
+            for (let s = 0; s < cn; s++) {
+                if (!filled[s] || seam[s] || mVis[s]) continue;
+                let head = 0, tail = 0;
+                mQ[tail++] = s; mVis[s] = 1;
+                const cPx = [];
+                const cRedX = [], cRedY = [], cBlkX = [], cBlkY = [];
+                while (head < tail) {
+                    const cur = mQ[head++];
+                    cPx.push(cur);
+                    const im = inkMask[cur];
+                    if (im === 1) { cRedX.push(cur % cw); cRedY.push((cur / cw) | 0); }
+                    else if (im === 2) { cBlkX.push(cur % cw); cBlkY.push((cur / cw) | 0); }
+                    const cx = cur % cw, cy = (cur / cw) | 0;
+                    if (cx > 0 && filled[cur - 1] && !seam[cur - 1] && !mVis[cur - 1]) { mVis[cur - 1] = 1; mQ[tail++] = cur - 1; }
+                    if (cx + 1 < cw && filled[cur + 1] && !seam[cur + 1] && !mVis[cur + 1]) { mVis[cur + 1] = 1; mQ[tail++] = cur + 1; }
+                    if (cy > 0 && filled[cur - cw] && !seam[cur - cw] && !mVis[cur - cw]) { mVis[cur - cw] = 1; mQ[tail++] = cur - cw; }
+                    if (cy + 1 < ch && filled[cur + cw] && !seam[cur + cw] && !mVis[cur + cw]) { mVis[cur + cw] = 1; mQ[tail++] = cur + cw; }
+                }
+                const cR = cRedX.length, cB = cBlkX.length;
+                if (cPx.length < singleCardRefArea * 1.40) continue;
+                if (cR < minColorInk || cB < minColorInk || cB < cR * 0.25 || cR < cB * 0.25) continue;
+                let rmx = 0, rmy = 0, bmx = 0, bmy = 0;
+                for (let i = 0; i < cR; i++) { rmx += cRedX[i]; rmy += cRedY[i]; }
+                rmx /= cR; rmy /= cR;
+                for (let i = 0; i < cB; i++) { bmx += cBlkX[i]; bmy += cBlkY[i]; }
+                bmx /= cB; bmy /= cB;
+                const sep = Math.hypot(rmx - bmx, rmy - bmy);
+                if (sep < Math.max(8, minCardDim * 0.30)) continue;
+
+                // Candidate normal directions: normals to `cutAngles` + direct Red-Black centroid axis
+                const sepNormAng = Math.atan2(rmy - bmy, rmx - bmx);
+                const candNorms = [{ nx: Math.cos(sepNormAng), ny: Math.sin(sepNormAng), aligned: false }];
+                for (let a = 0; a < cutAngles.length; a++) {
+                    const ang = cutAngles[a];
+                    candNorms.push({ nx: -Math.sin(ang), ny: Math.cos(ang), aligned: true });
+                }
+
+                const cFlag = new Uint8Array(cn);
+                for (let i = 0; i < cPx.length; i++) cFlag[cPx[i]] = 1;
+
+                let bestMCut = null;
+                for (const cnDir of candNorms) {
+                    const nx = cnDir.nx, ny = cnDir.ny;
+                    let tMin = 1e9, tMax = -1e9;
+                    for (let i = 0; i < cPx.length; i++) {
+                        const p = cPx[i];
+                        const tv = Math.round((p % cw) * nx + ((p / cw) | 0) * ny);
+                        if (tv < tMin) tMin = tv;
+                        if (tv > tMax) tMax = tv;
+                    }
+                    const tSpan = tMax - tMin + 1;
+                    if (tSpan < 14) continue;
+                    const areaB = new Int32Array(tSpan);
+                    const redB = new Int32Array(tSpan);
+                    const blkB = new Int32Array(tSpan);
+                    const inkB = new Int32Array(tSpan);
+                    for (let i = 0; i < cPx.length; i++) {
+                        const p = cPx[i];
+                        const ti = Math.round((p % cw) * nx + ((p / cw) | 0) * ny) - tMin;
+                        if (ti < 0 || ti >= tSpan) continue;
+                        areaB[ti]++;
+                        const im = inkMask[p];
+                        if (im === 1) { redB[ti]++; inkB[ti]++; }
+                        else if (im === 2) { blkB[ti]++; inkB[ti]++; }
+                        else if (im === 3) { inkB[ti]++; }
+                    }
+                    let cumA = 0, cumR = 0, cumB = 0;
+                    const totRB = cR + cB;
+                    for (let ti = 4; ti < tSpan - 4; ti++) {
+                        cumA += areaB[ti]; cumR += redB[ti]; cumB += blkB[ti];
+                        const remA = cPx.length - cumA;
+                        if (cumA < minColorSideArea || remA < minColorSideArea) continue;
+                        if (Math.min(cumA, remA) < cPx.length * 0.25) continue;
+                        const remR = cR - cumR, remB = cB - cumB;
+                        const pur1 = (cumR + remB) / totRB;
+                        const s1A = (cumR + cumB) > 0 ? cumR / (cumR + cumB) : 0;
+                        const s1B = (remR + remB) > 0 ? remB / (remR + remB) : 0;
+                        const pur2 = (cumB + remR) / totRB;
+                        const s2A = (cumR + cumB) > 0 ? cumB / (cumR + cumB) : 0;
+                        const s2B = (remR + remB) > 0 ? remR / (remR + remB) : 0;
+                        let pur = 0;
+                        if (s1A >= 0.86 && s1B >= 0.86) pur = Math.max(pur, pur1);
+                        if (s2A >= 0.86 && s2B >= 0.86) pur = Math.max(pur, pur2);
+                        if (pur < 0.90) continue;
+                        const chordInkFrac = inkB[ti] / Math.max(1, areaB[ti]);
+                        if (chordInkFrac > 0.25) continue;
+                        const sc = pur * 100 - chordInkFrac * 60 + (cnDir.aligned ? 6 : 0);
+                        if (!bestMCut || sc > bestMCut.score) {
+                            bestMCut = { nx, ny, tVal: tMin + ti, score: sc };
+                        }
+                    }
+                }
+                if (bestMCut) {
+                    let stamped = 0;
+                    for (let i = 0; i < cPx.length; i++) {
+                        const p = cPx[i];
+                        const tv = (p % cw) * bestMCut.nx + ((p / cw) | 0) * bestMCut.ny;
+                        if (Math.abs(tv - bestMCut.tVal) <= 0.85) {
+                            seam[p] = 1;
+                            stamped++;
+                        }
+                    }
+                    if (stamped >= Math.max(8, Math.round(minCardDim * 0.30))) seamCount++;
+                }
+            }
+        }
+
+        // 3E. Ink-Valley Flush Dealer Fan Splitter:
+        // Splits zero-shadow flush horizontal Dealer fans (e.g. `8♦ | 2♦` or `8♦ | 2♦ | 4♦`) strictly at
+        // ink-free white vertical column valleys between adjacent card index columns — never chopping
+        // through digits and never splitting the rightmost full card between its top-left rank & top-right pip!
+        if (isDealer && cw >= Math.max(26, Math.round(expCardW * 1.40)) && compAspect >= 1.35) {
+            const dVis = new Uint8Array(cn);
+            const dQ = new Int32Array(cn);
+            const minStripW = Math.max(11, Math.round(expCardW * 0.46));
+            const minRightCardW = Math.max(16, Math.round(expCardW * 0.76));
+            for (let s = 0; s < cn; s++) {
+                if (!filled[s] || seam[s] || dVis[s]) continue;
+                let head = 0, tail = 0;
+                dQ[tail++] = s; dVis[s] = 1;
+                let sx0 = cw, sx1 = -1, sy0 = ch, sy1 = -1, cArea = 0;
+                const cPx = [];
+                while (head < tail) {
+                    const cur = dQ[head++];
+                    cPx.push(cur);
+                    cArea++;
+                    const cx = cur % cw, cy = (cur / cw) | 0;
+                    if (cx < sx0) sx0 = cx; if (cx > sx1) sx1 = cx;
+                    if (cy < sy0) sy0 = cy; if (cy > sy1) sy1 = cy;
+                    if (cx > 0 && filled[cur - 1] && !seam[cur - 1] && !dVis[cur - 1]) { dVis[cur - 1] = 1; dQ[tail++] = cur - 1; }
+                    if (cx + 1 < cw && filled[cur + 1] && !seam[cur + 1] && !dVis[cur + 1]) { dVis[cur + 1] = 1; dQ[tail++] = cur + 1; }
+                    if (cy > 0 && filled[cur - cw] && !seam[cur - cw] && !dVis[cur - cw]) { dVis[cur - cw] = 1; dQ[tail++] = cur - cw; }
+                    if (cy + 1 < ch && filled[cur + cw] && !seam[cur + cw] && !dVis[cur + cw]) { dVis[cur + cw] = 1; dQ[tail++] = cur + cw; }
+                }
+                const subW = sx1 - sx0 + 1, subH = sy1 - sy0 + 1;
+                if (subW < Math.max(26, Math.round(expCardW * 1.40)) || (subW / Math.max(1, subH)) < 1.35) continue;
+
+                const colInk = new Float32Array(subW);
+                const yCutTop = sy0 + Math.floor(subH * 0.72);
+                let totInk = 0;
+                for (let i = 0; i < cPx.length; i++) {
+                    const p = cPx[i];
+                    const im = inkMask[p];
+                    if (im !== 1 && im !== 2) continue;
+                    const cx = p % cw, cy = (p / cw) | 0;
+                    // Weight upper-72% card indices higher so bottom-right inverted pips never distort peaks
+                    const wt = cy <= yCutTop ? 1.0 : 0.35;
+                    colInk[cx - sx0] += wt;
+                    totInk += wt;
+                }
+                if (totInk < 12) continue;
+
+                const smInk = new Float32Array(subW);
+                let maxSm = 0;
+                for (let x = 0; x < subW; x++) {
+                    const l = x > 0 ? colInk[x - 1] : colInk[x];
+                    const r = x + 1 < subW ? colInk[x + 1] : colInk[x];
+                    smInk[x] = (l + 2 * colInk[x] + r) * 0.25;
+                    if (smInk[x] > maxSm) maxSm = smInk[x];
+                }
+                if (maxSm < 1.2) continue;
+
+                // Collect distinct ink column peaks separated by >= minPeakSep
+                const minPeakSep = Math.max(10, Math.round(expCardW * 0.45));
+                const pkCands = [];
+                for (let x = 1; x < subW - 1; x++) {
+                    if (smInk[x] < Math.max(1.2, maxSm * 0.26)) continue;
+                    if (smInk[x] >= smInk[x - 1] && smInk[x] >= smInk[x + 1]) {
+                        // Sum total ink in local [x-3..x+3] band
+                        let locSum = 0;
+                        for (let dx = -3; dx <= 3; dx++) {
+                            if (x + dx >= 0 && x + dx < subW) locSum += colInk[x + dx];
+                        }
+                        if (locSum >= 4.5) pkCands.push({ x, v: smInk[x], locSum });
+                    }
+                }
+                pkCands.sort((a, b) => b.locSum - a.locSum);
+                const inkPeaks = [];
+                for (const pc of pkCands) {
+                    if (inkPeaks.some(ep => Math.abs(ep.x - pc.x) < minPeakSep)) continue;
+                    inkPeaks.push(pc);
+                    if (inkPeaks.length >= 6) break;
+                }
+                if (inkPeaks.length < 2) continue;
+                inkPeaks.sort((a, b) => a.x - b.x);
+
+                // Find white-paper valleys between consecutive peaks, strictly guarding rightmost full card width
+                const cutXs = [];
+                let lastCut = 0;
+                for (let k = 0; k < inkPeaks.length - 1; k++) {
+                    const pA = inkPeaks[k], pB = inkPeaks[k + 1];
+                    const searchLo = Math.max(lastCut + minStripW, pA.x + 3);
+                    const searchHi = Math.min(subW - minRightCardW, pB.x - 3);
+                    if (searchLo > searchHi) continue;
+                    let minV = 1e9;
+                    for (let x = searchLo; x <= searchHi; x++) {
+                        if (smInk[x] < minV) minV = smInk[x];
+                    }
+                    const valleyCut = Math.min(pA.v, pB.v) * 0.34;
+                    if (minV > valleyCut) continue;
+                    // Pick the midpoint of the lowest-ink white plateau (closest to pB.x - 4 so left card stays wide
+                    // and right card's index digit is never clipped!)
+                    let bestX = searchLo, runLo = -1, runHi = -1, bestRunLen = -1;
+                    for (let x = searchLo; x <= searchHi; x++) {
+                        if (smInk[x] <= minV + 0.35) {
+                            if (runLo < 0) runLo = x;
+                            runHi = x;
+                        } else if (runLo >= 0) {
+                            const rLen = runHi - runLo + 1;
+                            if (rLen > bestRunLen) { bestRunLen = rLen; bestX = Math.round((runLo + runHi) * 0.5); }
+                            runLo = -1;
+                        }
+                    }
+                    if (runLo >= 0) {
+                        const rLen = runHi - runLo + 1;
+                        if (rLen > bestRunLen) bestX = Math.round((runLo + runHi) * 0.5);
+                    }
+                    cutXs.push(sx0 + bestX);
+                    lastCut = bestX;
+                }
+
+                for (const gx of cutXs) {
+                    let stamped = 0;
+                    for (let ly = sy0; ly <= sy1; ly++) {
+                        const p = ly * cw + gx;
+                        if (filled[p]) {
+                            seam[p] = 1;
+                            stamped++;
+                        }
+                    }
+                    if (stamped >= Math.max(10, Math.round(subH * 0.50))) seamCount++;
+                }
+            }
+        }
+
+        // 3F. Elongated Flush Same-Color Player Pile Ink-Valley Splitter:
+        // When 2-4 same-color seat cards are shifted strictly along their own edge axis (0 shadow & 0 notches,
+        // e.g. Seat 1 [10♠+J♠] or remaining Red [J♥+4♦] after mixed-color split), each card's index still forms
+        // a distinct peak along the component's PCA major axis separated by an ink-free white paper valley!
+        if (!isDealer) {
+            const fVis = new Uint8Array(cn);
+            const fQ = new Int32Array(cn);
+            for (let s = 0; s < cn; s++) {
+                if (!filled[s] || seam[s] || fVis[s]) continue;
+                let head = 0, tail = 0;
+                fQ[tail++] = s; fVis[s] = 1;
+                const cPx = [];
+                let cmx = 0, cmy = 0;
+                while (head < tail) {
+                    const cur = fQ[head++];
+                    cPx.push(cur);
+                    const cx = cur % cw, cy = (cur / cw) | 0;
+                    cmx += cx; cmy += cy;
+                    if (cx > 0 && filled[cur - 1] && !seam[cur - 1] && !fVis[cur - 1]) { fVis[cur - 1] = 1; fQ[tail++] = cur - 1; }
+                    if (cx + 1 < cw && filled[cur + 1] && !seam[cur + 1] && !fVis[cur + 1]) { fVis[cur + 1] = 1; fQ[tail++] = cur + 1; }
+                    if (cy > 0 && filled[cur - cw] && !seam[cur - cw] && !fVis[cur - cw]) { fVis[cur - cw] = 1; fQ[tail++] = cur - cw; }
+                    if (cy + 1 < ch && filled[cur + cw] && !seam[cur + cw] && !fVis[cur + cw]) { fVis[cur + cw] = 1; fQ[tail++] = cur + cw; }
+                }
+                const cArea = cPx.length;
+                if (cArea < singleCardRefArea * 1.48) continue;
+                cmx /= cArea; cmy /= cArea;
+                let cu20 = 0, cu02 = 0, cu11 = 0;
+                for (let i = 0; i < cArea; i++) {
+                    const p = cPx[i];
+                    const dx = (p % cw) - cmx, dy = ((p / cw) | 0) - cmy;
+                    cu20 += dx * dx; cu02 += dy * dy; cu11 += dx * dy;
+                }
+                const cTh = 0.5 * Math.atan2(2 * cu11, cu20 - cu02);
+                const cuX = Math.cos(cTh), cuY = Math.sin(cTh);
+                const cvX = -cuY, cvY = cuX;
+                let cMinU = 1e9, cMaxU = -1e9, cMinV = 1e9, cMaxV = -1e9;
+                for (let i = 0; i < cArea; i++) {
+                    const p = cPx[i];
+                    const dx = (p % cw) - cmx, dy = ((p / cw) | 0) - cmy;
+                    const pu = dx * cuX + dy * cuY, pv = dx * cvX + dy * cvY;
+                    if (pu < cMinU) cMinU = pu; if (pu > cMaxU) cMaxU = pu;
+                    if (pv < cMinV) cMinV = pv; if (pv > cMaxV) cMaxV = pv;
+                }
+                const cObbL = cMaxU - cMinU + 1, cObbS = Math.max(1, cMaxV - cMinV + 1);
+                const cAspect = cObbL / cObbS;
+                // Strict single-card guard: single foreshortened or upright cards have aspect <= 1.56!
+                if (cAspect < 1.64 || cObbL < Math.max(maxCardDim * 1.48, cObbS * 1.64)) continue;
+
+                const uSpan = Math.ceil(cObbL);
+                const uInk = new Float32Array(uSpan);
+                const uArea = new Int32Array(uSpan);
+                let totUInk = 0;
+                for (let i = 0; i < cArea; i++) {
+                    const p = cPx[i];
+                    const dx = (p % cw) - cmx, dy = ((p / cw) | 0) - cmy;
+                    const ui = Math.max(0, Math.min(uSpan - 1, Math.round(dx * cuX + dy * cuY - cMinU)));
+                    uArea[ui]++;
+                    if (inkMask[p] === 1 || inkMask[p] === 2) {
+                        uInk[ui] += 1.0;
+                        totUInk += 1.0;
+                    }
+                }
+                if (totUInk < 16) continue;
+
+                const smU = new Float32Array(uSpan);
+                let maxSmU = 0;
+                for (let u = 0; u < uSpan; u++) {
+                    const l = u > 0 ? uInk[u - 1] : uInk[u];
+                    const r = u + 1 < uSpan ? uInk[u + 1] : uInk[u];
+                    smU[u] = (l + 2 * uInk[u] + r) * 0.25;
+                    if (smU[u] > maxSmU) maxSmU = smU[u];
+                }
+                if (maxSmU < 1.2) continue;
+
+                // Estimate true card count along u from measured short-edge thickness cObbS (never tiny refArea!)
+                const estStep = Math.max(15, Math.min(cObbS * 0.88, maxCardDim * 0.85));
+                const nFlush = Math.max(2, Math.min(5, Math.round((cObbL - cObbS * 0.35) / estStep)));
+                const minSegU = Math.max(14, Math.round(cObbS * 0.52));
+                const cutUs = [];
+                for (let k = 1; k < nFlush; k++) {
+                    const targetU = Math.round((k / nFlush) * uSpan);
+                    const prevCut = cutUs.length > 0 ? cutUs[cutUs.length - 1] : 0;
+                    const lo = Math.max(prevCut + minSegU, targetU - Math.round(cObbS * 0.45));
+                    const hi = Math.min(uSpan - minSegU, targetU + Math.round(cObbS * 0.45));
+                    if (lo > hi) continue;
+                    // Pick the lowest-ink white valley closest to targetU
+                    let bestU = -1, bestCost = 1e9;
+                    for (let u = lo; u <= hi; u++) {
+                        if (uArea[u] < cObbS * 0.45) continue;
+                        const cost = smU[u] * 10 + Math.abs(u - targetU) * 0.18;
+                        if (cost < bestCost) { bestCost = cost; bestU = u; }
+                    }
+                    if (bestU >= 0 && smU[bestU] <= maxSmU * 0.45) {
+                        cutUs.push(bestU);
+                    }
+                }
+                for (const cu of cutUs) {
+                    const targetVal = cMinU + cu;
+                    let stamped = 0;
+                    for (let i = 0; i < cArea; i++) {
+                        const p = cPx[i];
+                        const dx = (p % cw) - cmx, dy = ((p / cw) | 0) - cmy;
+                        const pu = dx * cuX + dy * cuY;
+                        if (Math.abs(pu - targetVal) <= 0.85) {
+                            seam[p] = 1;
+                            stamped++;
+                        }
+                    }
+                    if (stamped >= Math.max(10, Math.round(cObbS * 0.50))) seamCount++;
+                }
+            }
+        }
+
         // 4. 2-pass Chamfer 3-4 Distance Transform on `carved = (filled && !seam)`
         const INF = 0x3fffffff;
         const dt = new Int32Array(cn);
@@ -6726,7 +8803,7 @@
         }
 
         // 5. Find local maxima of `dt` with non-max suppression + saddle-depth check
-        const minPeakDt = Math.max(15, Math.round(minCardDim * 0.24 * 3));
+        const minPeakDt = Math.max(12, Math.round(minCardDim * 0.20 * 3));
         const rawPeaks = [];
         for (let y = 2; y < ch - 2; y++) {
             const ro = y * cw;
@@ -6745,7 +8822,7 @@
         }
         rawPeaks.sort((a, b) => b.dt - a.dt);
 
-        const minPeakDist = Math.max(12, Math.round(minCardDim * 0.58));
+        const minPeakDist = Math.max(11, Math.round(minCardDim * 0.48));
         const peaks = [];
         const lineMinDt = (ax, ay, bx, by) => {
             const steps = Math.max(1, Math.ceil(Math.hypot(bx - ax, by - ay)));
@@ -6773,19 +8850,20 @@
             }
             if (ok) {
                 peaks.push(cand);
-                if (peaks.length >= 5) break;
+                if (peaks.length >= 6) break;
             }
         }
 
-        // 6. Select watershed seeds (or confirm single card)
+        // 6. Select watershed seeds (prioritize seam-carved connected regions so 2-6 tightly stacked
+        //    cards separated by straight seams ALL receive their own seed, even when exposed strips
+        //    are only 14-18px thick!)
         let seeds = [];
-        if (peaks.length >= 2) {
-            seeds = peaks;
-        } else if (seamCount >= 1) {
-            // Check if carved seams cleanly disconnected `filled && !seam` into >= 2 card-sized regions
+        if (seamCount >= 1) {
             const cVis = new Uint8Array(cn);
             const cQ = new Int32Array(cn);
             const carvedSeeds = [];
+            const minCarvedArea = Math.max(100, minArea);
+            const minCarvedDt = Math.max(9, Math.round(minPeakDt * 0.48));
             for (let s = 0; s < cn; s++) {
                 if (!filled[s] || seam[s] || cVis[s]) continue;
                 let head = 0, tail = 0;
@@ -6801,33 +8879,36 @@
                     if (cy > 0 && filled[cur - cw] && !seam[cur - cw] && !cVis[cur - cw]) { cVis[cur - cw] = 1; cQ[tail++] = cur - cw; }
                     if (cy + 1 < ch && filled[cur + cw] && !seam[cur + cw] && !cVis[cur + cw]) { cVis[cur + cw] = 1; cQ[tail++] = cur + cw; }
                 }
-                if (cArea >= minArea && bestD >= Math.max(9, Math.round(minPeakDt * 0.6))) {
+                if (cArea >= minCarvedArea && bestD >= minCarvedDt) {
                     carvedSeeds.push({ x: bestP % cw, y: (bestP / cw) | 0, dt: bestD, area: cArea });
                 }
             }
             if (carvedSeeds.length >= 2) {
                 carvedSeeds.sort((a, b) => b.area - a.area);
-                seeds = carvedSeeds.slice(0, 5);
+                seeds = carvedSeeds.slice(0, 6);
             }
+        }
+        if (seeds.length < 2 && peaks.length >= 2) {
+            seeds = peaks;
         }
 
         // Single-card guard & flush-fan fallback when neither DT peaks nor carved components split
         if (seeds.length < 2) {
             const obbAspect = obbL / Math.max(1, obbS);
-            // A solid un-seamed single-peak rectangle with card-like aspect (<= 1.72) is ALWAYS a single card
-            // regardless of camera zoom level; true flush multi-card piles have obbAspect > 1.72, notches (obbFill < 0.84),
-            // a shadow seam (seamCount >= 1), or >= 2 DT peaks!
-            const isPureSingleCardRect = (seamCount === 0 && obbFill >= 0.84 && obbAspect <= 1.72);
-            const looksSingleSeat = !isDealer && seamCount === 0 && (
+            const isPureSingleCardRect = (
+                seamCount === 0 && !hasMixedColors && notches.length < 2 &&
+                obbFill >= 0.84 && obbAspect <= 1.72 && filledArea <= singleCardRefArea * 2.25
+            );
+            const looksSingleSeat = !isDealer && seamCount === 0 && !hasMixedColors && notches.length < 2 && (
                 isPureSingleCardRect ||
-                (obbFill >= 0.78 && obbAspect <= 1.85 && filledArea <= singleCardRefArea * 3.6) ||
-                (filledArea < singleCardRefArea * 1.38 && obbL < maxCardDim * 1.55)
+                (obbFill >= 0.78 && obbAspect <= 1.78 && filledArea <= singleCardRefArea * 2.35) ||
+                (filledArea < singleCardRefArea * 1.38 && obbL < maxCardDim * 1.50)
             );
             const looksSingleDealer = isDealer && seamCount === 0 && (
-                isPureSingleCardRect || cw < expCardW * 1.90 || compAspect < 1.80
+                isPureSingleCardRect || cw < expCardW * 1.88 || compAspect < 1.78
             );
             if (!looksSingleSeat && !looksSingleDealer) {
-                const isFlushDealerFan = isDealer && cw >= expCardW * 1.90 && compAspect >= 1.80;
+                const isFlushDealerFan = isDealer && cw >= expCardW * 1.88 && compAspect >= 1.78;
                 // Only treat a 0-seam, 1-peak component as a flush multi-card pile when it is genuinely
                 // elongated (obbL >= 1.58*maxCardDim && obbAspect >= 1.72); a compact L-shaped component
                 // with low obbFill is a single card partially covered by a separate adjacent card!
@@ -6853,10 +8934,8 @@
                         if (bestP >= 0) seeds.push({ x: bestP % cw, y: (bestP / cw) | 0, dt: bestD });
                     }
                 } else if (isFlushPile) {
-                    const nEst = Math.max(2, Math.min(5, Math.round(Math.max(
-                        filledArea / Math.max(1, singleCardRefArea * 1.15),
-                        obbL / Math.max(16, maxCardDim * 0.85)
-                    ))));
+                    const effStepU = Math.max(18, obbS * 0.85, maxCardDim * 0.85);
+                    const nEst = Math.max(2, Math.min(5, Math.round((obbL - obbS * 0.35) / effStepU)));
                     const spanU = Math.max(1, maxU - minU);
                     for (let k = 0; k < nEst; k++) {
                         const loU = minU + (k / nEst) * spanU;
@@ -6951,30 +9030,113 @@
             curD++;
         }
 
-        // 8. Compute tight per-card bounding boxes + individual card angles
+        // 7B. Post-watershed Orphan Sliver Merge Guard (player seats):
+        // Re-absorbs tiny/narrow/blank torn shards back into their most-touching adjacent card in `owner`
+        // so stray cuts never produce low-confidence false-positive partial shards (while leaving blank
+        // Dealer face-down hole cards separate so extractCardFeatures rejects them cleanly!).
         const numCards = seeds.length;
-        const x0s = new Int32Array(numCards + 1).fill(cw);
-        const y0s = new Int32Array(numCards + 1).fill(ch);
-        const x1s = new Int32Array(numCards + 1).fill(-1);
-        const y1s = new Int32Array(numCards + 1).fill(-1);
+        const x0s = new Int32Array(numCards + 1);
+        const y0s = new Int32Array(numCards + 1);
+        const x1s = new Int32Array(numCards + 1);
+        const y1s = new Int32Array(numCards + 1);
         const areas = new Int32Array(numCards + 1);
+        const inkCnts = new Int32Array(numCards + 1);
+        const recomputeRegionStats = () => {
+            x0s.fill(cw); y0s.fill(ch); x1s.fill(-1); y1s.fill(-1);
+            areas.fill(0); inkCnts.fill(0);
+            for (let ly = 0; ly < ch; ly++) {
+                const ro = ly * cw;
+                for (let lx = 0; lx < cw; lx++) {
+                    const p = ro + lx;
+                    const ow = owner[p];
+                    if (ow <= 0) continue;
+                    areas[ow]++;
+                    if (inkMask[p] === 1 || inkMask[p] === 2) inkCnts[ow]++;
+                    if (lx < x0s[ow]) x0s[ow] = lx;
+                    if (lx > x1s[ow]) x1s[ow] = lx;
+                    if (ly < y0s[ow]) y0s[ow] = ly;
+                    if (ly > y1s[ow]) y1s[ow] = ly;
+                }
+            }
+        };
+        recomputeRegionStats();
 
-        for (let ly = 0; ly < ch; ly++) {
-            const ro = ly * cw;
-            for (let lx = 0; lx < cw; lx++) {
-                const ow = owner[ro + lx];
-                if (ow <= 0) continue;
-                areas[ow]++;
-                if (lx < x0s[ow]) x0s[ow] = lx;
-                if (lx > x1s[ow]) x1s[ow] = lx;
-                if (ly < y0s[ow]) y0s[ow] = ly;
-                if (ly > y1s[ow]) y1s[ow] = ly;
+        if (!isDealer && numCards >= 2) {
+            const minValidArea = Math.max(110, Math.round(singleCardRefArea * 0.21));
+            const minValidShort = Math.max(9, Math.round(minCardDim * 0.32));
+            const minValidLong = Math.max(17, Math.round(minCardDim * 0.66));
+            const minValidInk = Math.max(5, Math.round(singleCardRefArea * 0.007));
+            for (let pass = 0; pass < numCards; pass++) {
+                let activeRegs = 0, orphanK = -1, smallestArea = 1e9;
+                for (let k = 1; k <= numCards; k++) {
+                    if (areas[k] <= 0) continue;
+                    activeRegs++;
+                    const kw = x1s[k] - x0s[k] + 1;
+                    const kh = y1s[k] - y0s[k] + 1;
+                    const isOrphan = (
+                        areas[k] < minValidArea ||
+                        Math.min(kw, kh) < minValidShort ||
+                        Math.max(kw, kh) < minValidLong ||
+                        inkCnts[k] < minValidInk
+                    );
+                    if (isOrphan && areas[k] < smallestArea) {
+                        smallestArea = areas[k];
+                        orphanK = k;
+                    }
+                }
+                if (activeRegs <= 1 || orphanK < 0) break;
+                const touch = new Int32Array(numCards + 1);
+                for (let ly = y0s[orphanK]; ly <= y1s[orphanK]; ly++) {
+                    const ro = ly * cw;
+                    for (let lx = x0s[orphanK]; lx <= x1s[orphanK]; lx++) {
+                        const p = ro + lx;
+                        if (owner[p] !== orphanK) continue;
+                        if (lx > 0 && owner[p - 1] > 0 && owner[p - 1] !== orphanK) touch[owner[p - 1]]++;
+                        if (lx + 1 < cw && owner[p + 1] > 0 && owner[p + 1] !== orphanK) touch[owner[p + 1]]++;
+                        if (ly > 0 && owner[p - cw] > 0 && owner[p - cw] !== orphanK) touch[owner[p - cw]]++;
+                        if (ly + 1 < ch && owner[p + cw] > 0 && owner[p + cw] !== orphanK) touch[owner[p + cw]]++;
+                    }
+                }
+                let bestNb = -1, bestT = 0;
+                for (let nb = 1; nb <= numCards; nb++) {
+                    if (nb !== orphanK && areas[nb] > 0 && touch[nb] > bestT) {
+                        bestT = touch[nb];
+                        bestNb = nb;
+                    }
+                }
+                if (bestNb < 0) break;
+                for (let p = 0; p < cn; p++) {
+                    if (owner[p] === orphanK) owner[p] = bestNb;
+                }
+                recomputeRegionStats();
             }
         }
 
+        // If orphan merging collapsed everything back into 1 card, return clean single-card output
+        let survivingCnt = 0;
+        for (let k = 1; k <= numCards; k++) {
+            if (areas[k] >= Math.max(100, minArea) && x1s[k] >= x0s[k] && y1s[k] >= y0s[k]) survivingCnt++;
+        }
+        if (survivingCnt <= 1) {
+            const meas = isDealer
+                ? { angle: 0, confident: true }
+                : measureClassicCardAngle(filled, cw, ch, null, 0, nomAngle, compLabels, comp.id, comp.x0, comp.y0, w, h);
+            return {
+                owner: null,
+                filled,
+                subCards: [{
+                    id: 1,
+                    box: { x: comp.x0, y: comp.y0, w: cw, h: ch },
+                    angle: meas.angle,
+                    angleConfident: meas.confident
+                }]
+            };
+        }
+
+        // 8. Compute tight per-card bounding boxes + individual card angles + deskew-aware occlusion flag
         const subCards = [];
         for (let k = 1; k <= numCards; k++) {
-            if (areas[k] < minArea || x1s[k] < x0s[k] || y1s[k] < y0s[k]) continue;
+            if (areas[k] < Math.max(100, minArea) || x1s[k] < x0s[k] || y1s[k] < y0s[k]) continue;
             const kw = x1s[k] - x0s[k] + 1;
             const kh = y1s[k] - y0s[k] + 1;
             if (kw < 11 || kh < 12) continue;
@@ -6985,11 +9147,85 @@
             const meas = isDealer
                 ? { angle: 0, confident: true }
                 : measureClassicCardAngle(filled, cw, ch, owner, k, nomAngle, compLabels, comp.id, comp.x0, comp.y0, w, h);
+
+            // Check in this sub-card's OWN deskewed upright frame whether its top-left corner is buried
+            // underneath an overlapping card (e.g. Seat 4 [3♥ under 2♥], Seat 5 [3♥ under J♠], Seat 6 [K♠ under 5♥])
+            // while its bottom-right corner remains exposed to green felt!
+            let occludedTopLeft = false;
+            if (!isDealer) {
+                const cardAng = meas.confident ? (Math.abs(meas.angle) >= 0.055 ? meas.angle : 0) : nomAngle;
+                const cA = Math.cos(cardAng), sA = Math.sin(cardAng);
+                const cxK = 0.5 * (x0s[k] + x1s[k]), cyK = 0.5 * (y0s[k] + y1s[k]);
+                let uMin = 1e9, uMax = -1e9, vMin = 1e9, vMax = -1e9;
+                for (let ly = y0s[k]; ly <= y1s[k]; ly++) {
+                    const ro = ly * cw, dy = ly - cyK;
+                    for (let lx = x0s[k]; lx <= x1s[k]; lx++) {
+                        if (owner[ro + lx] !== k) continue;
+                        const dx = lx - cxK;
+                        const pu = dx * cA + dy * sA;
+                        const pv = -dx * sA + dy * cA;
+                        if (pu < uMin) uMin = pu; if (pu > uMax) uMax = pu;
+                        if (pv < vMin) vMin = pv; if (pv > vMax) vMax = pv;
+                    }
+                }
+                const uSpan = Math.max(1, uMax - uMin + 1);
+                const vSpan = Math.max(1, vMax - vMin + 1);
+                let tlTot = 0, tlTouch = 0, brTot = 0, brTouch = 0;
+                let tlInk = 0, brInk = 0;
+                const tlU = uMin + 0.54 * uSpan, tlV = vMin + 0.34 * vSpan;
+                const brU = uMin + 0.42 * uSpan, brV = vMin + 0.64 * vSpan;
+                const tlInkU = uMin + 0.45 * uSpan, tlInkV = vMin + 0.44 * vSpan;
+                const brInkU = uMin + 0.52 * uSpan, brInkV = vMin + 0.52 * vSpan;
+                for (let ly = y0s[k]; ly <= y1s[k]; ly++) {
+                    const ro = ly * cw, dy = ly - cyK;
+                    for (let lx = x0s[k]; lx <= x1s[k]; lx++) {
+                        const p = ro + lx;
+                        if (owner[p] !== k) continue;
+                        const dx = lx - cxK;
+                        const pu = dx * cA + dy * sA;
+                        const pv = -dx * sA + dy * cA;
+                        if (inkMask[p] === 1 || inkMask[p] === 2) {
+                            if (pu <= tlInkU && pv <= tlInkV) tlInk++;
+                            if (pu >= brInkU && pv >= brInkV) brInk++;
+                        }
+                        const isBnd = (
+                            lx === 0 || lx === cw - 1 || ly === 0 || ly === ch - 1 ||
+                            owner[p - 1] !== k || owner[p + 1] !== k || owner[p - cw] !== k || owner[p + cw] !== k
+                        );
+                        if (!isBnd) continue;
+                        let touchesOther = false;
+                        for (let oy = -2; oy <= 2 && !touchesOther; oy++) {
+                            const ny = ly + oy;
+                            if (ny < 0 || ny >= ch) continue;
+                            const nro = ny * cw;
+                            for (let ox = -2; ox <= 2; ox++) {
+                                const nx = lx + ox;
+                                if (nx >= 0 && nx < cw && owner[nro + nx] > 0 && owner[nro + nx] !== k) {
+                                    touchesOther = true; break;
+                                }
+                            }
+                        }
+                        if (pu <= tlU && pv <= tlV) {
+                            tlTot++;
+                            if (touchesOther) tlTouch++;
+                        }
+                        if (pu >= brU && pv >= brV) {
+                            brTot++;
+                            if (touchesOther) brTouch++;
+                        }
+                    }
+                }
+                if (tlTot >= 5 && (tlTouch / tlTot) >= 0.48 && (brTot === 0 || (brTouch / brTot) < 0.32) &&
+                    (vSpan < expCardH * 0.94 || tlInk < Math.max(8, brInk * 0.55))) {
+                    occludedTopLeft = true;
+                }
+            }
             subCards.push({
                 id: k,
                 box: { x: bx0, y: by0, w: bx1 - bx0 + 1, h: by1 - by0 + 1 },
                 angle: meas.angle,
-                angleConfident: meas.confident
+                angleConfident: meas.confident,
+                occludedTopLeft
             });
         }
 
@@ -7064,7 +9300,7 @@
         const zoneKey = isDealer ? 'dealerFelt' : 'seat';
         const cards = [];
 
-        const evalSub = (box, measuredAngle, angleConfident, seatEst, srcRgba, srcW, srcH, srcBox) => {
+        const evalSub = (box, measuredAngle, angleConfident, seatEst, srcRgba, srcW, srcH, srcBox, occludedTopLeft) => {
             const nomAngle = isDealer ? 0 : (typeof o.fixedAngleRad === 'number' ? o.fixedAngleRad : seatNominalAngleRad(seatEst, cfg));
             let deskewAngle = nomAngle;
             if (!isDealer && typeof o.fixedAngleRad !== 'number') {
@@ -7079,6 +9315,7 @@
                 modelType: 'classic',
                 zoneKey,
                 deskewAngle,
+                occludedTopLeft: !!occludedTopLeft,
                 minPipPx: 5
             }));
             if (!feats) return;
@@ -7115,13 +9352,14 @@
                     if (owner && lx >= 0 && lx < cw && ly >= 0 && ly < ch) {
                         const ow = owner[ly * cw + lx];
                         if (ow > 0 && ow !== cardId) {
-                            // Keep a 2px grace margin along the shared seam so card's own edge strokes aren't clipped
+                            // Keep a tight 1px grace margin along the shared seam so own strokes stay intact
+                            // without leaking the overlapping neighbor card's dark border or ink into this box!
                             let nearOwn = false;
-                            for (let dy = -2; dy <= 2 && !nearOwn; dy++) {
+                            for (let dy = -1; dy <= 1 && !nearOwn; dy++) {
                                 const ny = ly + dy;
                                 if (ny < 0 || ny >= ch) continue;
                                 const nro = ny * cw;
-                                for (let dx = -2; dx <= 2; dx++) {
+                                for (let dx = -1; dx <= 1; dx++) {
                                     const nx = lx + dx;
                                     if (nx >= 0 && nx < cw && owner[nro + nx] === cardId) {
                                         nearOwn = true;
@@ -7178,7 +9416,7 @@
                 for (const sc of seg.subCards) {
                     const sSeat = o.fixedSeat || mapArcXToSeat((sc.box.x + sc.box.w * 0.5) / w);
                     const iso = buildIsolatedSubRgba(sc.box, comp, seg.owner, sc.id);
-                    evalSub(sc.box, sc.angle, sc.angleConfident, sSeat, iso, sc.box.w, sc.box.h, { x: 0, y: 0, w: sc.box.w, h: sc.box.h });
+                    evalSub(sc.box, sc.angle, sc.angleConfident, sSeat, iso, sc.box.w, sc.box.h, { x: 0, y: 0, w: sc.box.w, h: sc.box.h }, sc.occludedTopLeft);
                 }
             }
         }

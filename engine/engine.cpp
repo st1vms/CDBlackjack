@@ -20,18 +20,19 @@ namespace {
 using Counts = std::array<int, 11>;  // indices 1..10 (1=Ace, 10=10/J/Q/K)
 
 // Expected value, second moment E[X^2], and conditional EV given each of the
-// 7 canonical dealer outcomes: [0]=BJ, [1]=Bust, [2..6]=Stand 17..21.
+// 8 canonical dealer outcomes: [0]=BJ, [1]=Bust 23+, [2]=Bust 22, [3..7]=Stand 17..21.
 struct EvVar {
     double ev = 0.0;
     double ex2 = 0.0;
-    std::array<double, 7> g{};
+    std::array<double, 8> g{};
 };
 
-// Compact 56-byte dealer distribution for standard shoes (totalCards >= 14,
-// where dealer is guaranteed to finish at BJ, Bust, or Stand 17..21).
+// Compact dealer distribution for standard shoes (totalCards >= 14,
+// where dealer is guaranteed to finish at BJ, Bust (22 vs 23+), or Stand 17..21).
 struct DealerCore {
     double probBlackjack = 0.0;
     double probBust = 0.0;
+    double probBust22 = 0.0;
     std::array<double, 5> stand{};  // indices 0..4 map to totals 17..21
 };
 
@@ -40,6 +41,7 @@ struct DealerDist {
     std::array<double, 22> stand{};        // totals 17..21 (or <17 if deck empties)
     std::array<double, 9> bustByCards{};   // indices 3..8 (8 = 8+ cards)
     double probBust = 0.0;
+    double probBust22 = 0.0;
 };
 
 enum class DealerEvalMode : int {
@@ -195,6 +197,7 @@ DealerDist exactDealerDistFast(int upVal, Counts& c, int totalCards,
         if (t > 21) {
             DealerCore d{};
             d.probBust = 1.0;
+            if (t == 22) d.probBust22 = 1.0;
             return d;
         }
         if (t >= 18 || (t == 17 && (!s || !h17))) {
@@ -217,6 +220,7 @@ DealerDist exactDealerDistFast(int upVal, Counts& c, int totalCards,
             int nt = addCardTotal(t, ns, v);
             if (nt > 21) {
                 res.probBust += p;
+                if (nt == 22) res.probBust22 += p;
             } else if (nt >= 18 || (nt == 17 && (!ns || !h17))) {
                 res.stand[nt - 17] += p;
             } else {
@@ -227,6 +231,7 @@ DealerDist exactDealerDistFast(int upVal, Counts& c, int totalCards,
                 c[v]++;
 
                 res.probBust += p * sub.probBust;
+                res.probBust22 += p * sub.probBust22;
                 for (int i = 0; i < 5; ++i) res.stand[i] += p * sub.stand[i];
             }
         }
@@ -264,11 +269,13 @@ DealerDist exactDealerDistFast(int upVal, Counts& c, int totalCards,
         c[h]++;
 
         acc.probBust += ph * sub.probBust;
+        acc.probBust22 += ph * sub.probBust22;
         for (int i = 0; i < 5; ++i) acc.stand[i] += ph * sub.stand[i];
     }
 
     out.probBlackjack = acc.probBlackjack;
     out.probBust = acc.probBust;
+    out.probBust22 = acc.probBust22;
     for (int i = 0; i < 5; ++i) out.stand[17 + i] = acc.stand[i];
     return out;
 }
@@ -321,6 +328,7 @@ DealerDist exactDealerDist(int upVal, Counts& c, int totalCards,
         if (t > 21) {
             DealerDist d{};
             d.probBust = 1.0;
+            if (t == 22) d.probBust22 = 1.0;
             if (trackBustCards) d.bustByCards[std::min(nc, 8)] = 1.0;
             return d;
         }
@@ -353,6 +361,7 @@ DealerDist exactDealerDist(int upVal, Counts& c, int totalCards,
             c[v]++;
 
             res.probBust += p * sub.probBust;
+            res.probBust22 += p * sub.probBust22;
             if (trackBustCards) {
                 for (int kc = 3; kc <= 8; ++kc) {
                     res.bustByCards[kc] += p * sub.bustByCards[kc];
@@ -389,6 +398,7 @@ DealerDist exactDealerDist(int upVal, Counts& c, int totalCards,
         c[h]++;
 
         out.probBust += ph * sub.probBust;
+        out.probBust22 += ph * sub.probBust22;
         if (trackBustCards) {
             for (int kc = 3; kc <= 8; ++kc) {
                 out.bustByCards[kc] += ph * sub.bustByCards[kc];
@@ -402,51 +412,59 @@ DealerDist exactDealerDist(int upVal, Counts& c, int totalCards,
 }
 
 // EV, E[X^2], and conditional dealer-outcome vector of standing on (pTotal, pCards, isNaturalBj).
+// Supports Dealer 22 Push (`r.dealerPush22`) and post-Free-Split Free Hands (`isFreeHand`, where loss = 0).
 EvVar standEvVar(int pTotal, int pCards, bool isNaturalBj,
-                 const DealerDist& d, const Rules& r) {
+                 const DealerDist& d, const Rules& r, bool isFreeHand = false) {
+    const double lossPay = isFreeHand ? 0.0 : -1.0;
+    const double lossSq = isFreeHand ? 0.0 : 1.0;
+
     if (pTotal > 21) {
-        EvVar b{-1.0, 1.0, {}};
-        b.g.fill(-1.0);
+        EvVar b{lossPay, lossSq, {}};
+        b.g.fill(lossPay);
         return b;
     }
     if (r.sixCardCharlie && pCards >= 6) {
         EvVar ch{};
         double pWin = 1.0 - d.probBlackjack;
-        ch.ev = pWin - d.probBlackjack;
-        ch.ex2 = 1.0;
+        ch.ev = pWin * 1.0 + d.probBlackjack * lossPay;
+        ch.ex2 = pWin * 1.0 + d.probBlackjack * lossSq;
         ch.g.fill(1.0);
-        ch.g[0] = -1.0;
+        ch.g[0] = lossPay;
         return ch;
     }
 
     EvVar res{};
+    const double bjPay = isNaturalBj ? 0.0 : lossPay;
     if (d.probBlackjack > 0.0) {
-        double pay = isNaturalBj ? 0.0 : -1.0;
-        res.ev += d.probBlackjack * pay;
-        res.ex2 += d.probBlackjack * pay * pay;
+        res.ev += d.probBlackjack * bjPay;
+        res.ex2 += d.probBlackjack * (bjPay * bjPay);
     }
-    res.g[0] = isNaturalBj ? 0.0 : -1.0;
+    res.g[0] = bjPay;
 
     if (isNaturalBj) {
         double pWin = 1.0 - d.probBlackjack;
         res.ev += pWin * r.blackjackPayout;
         res.ex2 += pWin * r.blackjackPayout * r.blackjackPayout;
-        for (int o = 1; o < 7; ++o) res.g[o] = r.blackjackPayout;
+        for (int o = 1; o < 8; ++o) res.g[o] = r.blackjackPayout;
         return res;
     }
 
-    res.ev += d.probBust * 1.0;
-    res.ex2 += d.probBust * 1.0;
+    const double pBust22 = std::clamp(d.probBust22, 0.0, d.probBust);
+    const double pBust23 = std::max(0.0, d.probBust - pBust22);
+    const double pBustWin = r.dealerPush22 ? pBust23 : d.probBust;
+    res.ev += pBustWin * 1.0;
+    res.ex2 += pBustWin * 1.0;
     res.g[1] = 1.0;
+    res.g[2] = r.dealerPush22 ? 0.0 : 1.0;
 
     for (int t = 4; t <= 21; ++t) {
         double pt = d.stand[t];
-        double pay = (pTotal > t) ? 1.0 : ((pTotal < t) ? -1.0 : 0.0);
-        if (t >= 17) res.g[2 + (t - 17)] = pay;
+        double pay = (pTotal > t) ? 1.0 : ((pTotal < t) ? lossPay : 0.0);
+        if (t >= 17) res.g[3 + (t - 17)] = pay;
         if (pt == 0.0) continue;
         if (pay != 0.0) {
             res.ev += pt * pay;
-            res.ex2 += pt;
+            res.ex2 += pt * (pay * pay);
         }
     }
     return res;
@@ -460,14 +478,16 @@ inline uint64_t packDrawnKey(const std::array<int, 11>& drawn) {
     return k;
 }
 
-// Exact shared-dealer covariance Cov(X1, X2) across dealer's 7 terminal outcomes.
+// Exact shared-dealer covariance Cov(X1, X2) across dealer's 8 terminal outcomes.
 inline double sharedDealerCov(const EvVar& a, const EvVar& b, const DealerDist& d) {
-    const double probs[7] = {
-        d.probBlackjack, d.probBust,
+    const double pBust22 = std::clamp(d.probBust22, 0.0, d.probBust);
+    const double pBust23 = std::max(0.0, d.probBust - pBust22);
+    const double probs[8] = {
+        d.probBlackjack, pBust23, pBust22,
         d.stand[17], d.stand[18], d.stand[19], d.stand[20], d.stand[21]
     };
     double pSum = 0.0, ma = 0.0, mb = 0.0, mab = 0.0;
-    for (int o = 0; o < 7; ++o) {
+    for (int o = 0; o < 8; ++o) {
         double po = probs[o];
         if (po <= 0.0) continue;
         pSum += po;
@@ -488,21 +508,48 @@ inline EvVar combineSplitHands(const EvVar& a, const EvVar& b, const DealerDist&
     out.ev = a.ev + b.ev;
     double cov = sharedDealerCov(a, b, d);
     out.ex2 = a.ex2 + b.ex2 + 2.0 * (a.ev * b.ev + cov);
-    for (int o = 0; o < 7; ++o) out.g[o] = a.g[o] + b.g[o];
+    for (int o = 0; o < 8; ++o) out.g[o] = a.g[o] + b.g[o];
     return out;
 }
 
 inline EvVar scaleIdenticalSplitHands(const EvVar& one, int k, const DealerDist& d) {
+    if (k <= 0) return EvVar{};
+    if (k == 1) return one;
     EvVar out{};
     out.ev = k * one.ev;
     double cov = sharedDealerCov(one, one, d);
     out.ex2 = k * one.ex2 + k * (k - 1) * (one.ev * one.ev + cov);
-    for (int o = 0; o < 7; ++o) out.g[o] = k * one.g[o];
+    for (int o = 0; o < 8; ++o) out.g[o] = k * one.g[o];
     return out;
 }
 
+inline bool isFreeDoubleHand(int pTotal, bool pSoft, int pCards, const Rules& r) {
+    return r.freeDouble9_10_11 && pCards == 2 && !pSoft && (pTotal >= 9 && pTotal <= 11);
+}
+
+inline bool canDoubleHand(int pTotal, bool pSoft, int pCards, bool isPostSplit,
+                          bool splitAcesNoHit, bool isFreeHand, const Rules& r) {
+    if (pCards != 2 || splitAcesNoHit || pTotal >= 21) return false;
+    if (isPostSplit && !r.doubleAfterSplit) return false;
+    if (isFreeDoubleHand(pTotal, pSoft, pCards, r)) return true;
+    if (r.freeDouble9_10_11 && (r.freeBetRestrictPaidDbl || isFreeHand)) return false;
+    return !isFreeHand;
+}
+
+inline bool isFreeSplitPair(int pairVal, const Rules& r) {
+    return r.freeSplitNoTens && pairVal != 10;
+}
+
+inline bool canSplitPair(int pairVal, int splitsUsed, bool isPostSplit, const Rules& r) {
+    if (splitsUsed >= r.maxSplits) return false;
+    if (isPostSplit && pairVal == 1 && !r.resplitAces) return false;
+    if (pairVal == 10 && r.freeSplitNoTens && r.freeBetRestrictSplitTens) return false;
+    return true;
+}
+
 // Recursive exact hit EV, E[X^2], and conditional dealer vector.
-// Uses exact American Peek Bayesian conditioning when `noDealerBj == true`.
+// Uses exact American Peek Bayesian conditioning when `noDealerBj == true`,
+// and zero-loss free-token payoffs when `isFreeHand == true`.
 EvVar hitEvVar(int pTotal, bool pSoft, int pCards, int upVal, Counts& c, int rem,
                const Rules& r, bool noDealerBj, DealerEvalMode mode,
                const DealerDist* fallbackDealer,
@@ -510,7 +557,8 @@ EvVar hitEvVar(int pTotal, bool pSoft, int pCards, int upVal, Counts& c, int rem
                FastMap<EvVar>& hitMemo,
                FastMap<DealerDist>& dealerByDrawn,
                std::array<int, 11>& drawn,
-               int depth = 0) {
+               int depth = 0,
+               bool isFreeHand = false) {
     uint64_t key = packDrawnKey(drawn);
     if (mode != DealerEvalMode::AfterFirstCard || depth == 0) {
         if (auto* cached = hitMemo.find(key)) return *cached;
@@ -528,13 +576,15 @@ EvVar hitEvVar(int pTotal, bool pSoft, int pCards, int upVal, Counts& c, int rem
 
     if (!canPlayerDraw(c, rem, upVal, noDealerBj)) {
         const DealerDist& d = getDealerAtCurrent();
-        EvVar s = standEvVar(pTotal, pCards, false, d, r);
+        EvVar s = standEvVar(pTotal, pCards, false, d, r, isFreeHand);
         if (mode != DealerEvalMode::AfterFirstCard || depth == 0) {
             hitMemo.insert(key, s);
         }
         return s;
     }
 
+    const double lossPay = isFreeHand ? 0.0 : -1.0;
+    const double lossSq = isFreeHand ? 0.0 : 1.0;
     EvVar res{};
     for (int v = 1; v <= 10; ++v) {
         double p = playerDrawProb(v, c, rem, upVal, noDealerBj);
@@ -546,8 +596,8 @@ EvVar hitEvVar(int pTotal, bool pSoft, int pCards, int upVal, Counts& c, int rem
         EvVar sub{};
 
         if (nt > 21) {
-            sub = {-1.0, 1.0, {}};
-            sub.g.fill(-1.0);
+            sub = {lossPay, lossSq, {}};
+            sub.g.fill(lossPay);
         } else if (r.sixCardCharlie && nc >= 6) {
             if (!noDealerBj && (upVal == 1 || upVal == 10)) {
                 c[v]--;
@@ -565,7 +615,7 @@ EvVar hitEvVar(int pTotal, bool pSoft, int pCards, int upVal, Counts& c, int rem
                 } else if (mode == DealerEvalMode::AfterFirstCard && depth == 0 && dAfter1 != nullptr) {
                     dSub = &(*dAfter1)[v];
                 }
-                sub = standEvVar(nt, nc, false, *dSub, r);
+                sub = standEvVar(nt, nc, false, *dSub, r, isFreeHand);
                 drawn[v]--;
                 c[v]++;
             } else {
@@ -591,7 +641,7 @@ EvVar hitEvVar(int pTotal, bool pSoft, int pCards, int upVal, Counts& c, int rem
                 nextMode = DealerEvalMode::Fixed;
             }
 
-            EvVar sEv = standEvVar(nt, nc, false, *dSub, r);
+            EvVar sEv = standEvVar(nt, nc, false, *dSub, r, isFreeHand);
             if (nt == 21 || nc >= 12) {
                 sub = sEv;
             } else {
@@ -599,7 +649,7 @@ EvVar hitEvVar(int pTotal, bool pSoft, int pCards, int upVal, Counts& c, int rem
                     ? fallbackDealer
                     : dSub;
                 sub = hitEvVar(nt, ns, nc, upVal, c, rem - 1, r, noDealerBj,
-                               nextMode, recFallback, nullptr, hitMemo, dealerByDrawn, drawn, depth + 1);
+                               nextMode, recFallback, nullptr, hitMemo, dealerByDrawn, drawn, depth + 1, isFreeHand);
                 if (sEv.ev >= sub.ev) sub = sEv;
             }
             drawn[v]--;
@@ -608,7 +658,7 @@ EvVar hitEvVar(int pTotal, bool pSoft, int pCards, int upVal, Counts& c, int rem
 
         res.ev += p * sub.ev;
         res.ex2 += p * sub.ex2;
-        for (int o = 0; o < 7; ++o) res.g[o] += p * sub.g[o];
+        for (int o = 0; o < 8; ++o) res.g[o] += p * sub.g[o];
     }
 
     if (mode != DealerEvalMode::AfterFirstCard || depth == 0) {
@@ -617,12 +667,14 @@ EvVar hitEvVar(int pTotal, bool pSoft, int pCards, int upVal, Counts& c, int rem
     return res;
 }
 
-EvVar doubleEvVar(int pTotal, bool pSoft, int pCards, int upVal, Counts& c, int rem,
-                  const Rules& r, bool noDealerBj, DealerEvalMode mode,
-                  const DealerDist* fallbackDealer,
-                  const std::array<DealerDist, 11>* dAfter1,
-                  FastMap<DealerDist>& dealerByDrawn,
-                  std::array<int, 11>& drawn) {
+// 1x base outcome of drawing exactly 1 card and standing (real-money hand).
+// Multiply by M in {2, 3, 4} via scalePaidMult() for Double, Triple, and Quadruple Down!
+EvVar oneCardStandEvVar(int pTotal, bool pSoft, int pCards, int upVal, Counts& c, int rem,
+                        const Rules& r, bool noDealerBj, DealerEvalMode mode,
+                        const DealerDist* fallbackDealer,
+                        const std::array<DealerDist, 11>* dAfter1,
+                        FastMap<DealerDist>& dealerByDrawn,
+                        std::array<int, 11>& drawn) {
     if (!canPlayerDraw(c, rem, upVal, noDealerBj)) {
         DealerDist dLocal;
         const DealerDist* d = fallbackDealer;
@@ -630,10 +682,7 @@ EvVar doubleEvVar(int pTotal, bool pSoft, int pCards, int upVal, Counts& c, int 
             dLocal = exactDealerDist(upVal, c, rem, r.dealerHitsSoft17, noDealerBj, false);
             d = &dLocal;
         }
-        EvVar s = standEvVar(pTotal, pCards, false, *d, r);
-        EvVar out{2.0 * s.ev, 4.0 * s.ex2, {}};
-        for (int o = 0; o < 7; ++o) out.g[o] = 2.0 * s.g[o];
-        return out;
+        return standEvVar(pTotal, pCards, false, *d, r, false);
     }
 
     EvVar res{};
@@ -668,29 +717,135 @@ EvVar doubleEvVar(int pTotal, bool pSoft, int pCards, int upVal, Counts& c, int 
             } else if (mode == DealerEvalMode::AfterFirstCard && dAfter1 != nullptr) {
                 dSub = &(*dAfter1)[v];
             }
-            s = standEvVar(nt, nc, false, *dSub, r);
+            s = standEvVar(nt, nc, false, *dSub, r, false);
             drawn[v]--;
             c[v]++;
         }
 
-        res.ev += p * (2.0 * s.ev);
-        res.ex2 += p * (4.0 * s.ex2);
-        for (int o = 0; o < 7; ++o) res.g[o] += p * (2.0 * s.g[o]);
+        res.ev += p * s.ev;
+        res.ex2 += p * s.ex2;
+        for (int o = 0; o < 8; ++o) res.g[o] += p * s.g[o];
+    }
+    return res;
+}
+
+inline EvVar scalePaidMult(const EvVar& base1x, int mult) {
+    const double m = static_cast<double>(mult);
+    EvVar out{m * base1x.ev, (m * m) * base1x.ex2, {}};
+    for (int o = 0; o < 8; ++o) out.g[o] = m * base1x.g[o];
+    return out;
+}
+
+// House-funded Free Double (Free Bet Blackjack on 2-card Hard 9, 10, 11):
+//   - Win: +2.0 (original stake + 1u win + 1u free-bet token win)
+//   - Push / Dealer 22: 0.0
+//   - Lose / Bust: -1.0 on a real-money hand, 0.0 on a post-Free-Split Free Hand!
+EvVar freeDoubleEvVar(int pTotal, bool pSoft, int pCards, int upVal, Counts& c, int rem,
+                      const Rules& r, bool noDealerBj, DealerEvalMode mode,
+                      const DealerDist* fallbackDealer,
+                      const std::array<DealerDist, 11>* dAfter1,
+                      FastMap<DealerDist>& dealerByDrawn,
+                      std::array<int, 11>& drawn,
+                      bool isFreeHand = false) {
+    (void)pCards;
+    const double lossPay = isFreeHand ? 0.0 : -1.0;
+    const double lossSq = isFreeHand ? 0.0 : 1.0;
+
+    auto standFreeDbl = [&](int nt, const DealerDist& d) -> EvVar {
+        if (nt > 21) {
+            EvVar b{lossPay, lossSq, {}};
+            b.g.fill(lossPay);
+            return b;
+        }
+        EvVar s{};
+        if (d.probBlackjack > 0.0) {
+            s.ev += d.probBlackjack * lossPay;
+            s.ex2 += d.probBlackjack * lossSq;
+        }
+        s.g[0] = lossPay;
+
+        const double pBust22 = std::clamp(d.probBust22, 0.0, d.probBust);
+        const double pBust23 = std::max(0.0, d.probBust - pBust22);
+        const double pBustWin = r.dealerPush22 ? pBust23 : d.probBust;
+        s.ev += pBustWin * 2.0;
+        s.ex2 += pBustWin * 4.0;
+        s.g[1] = 2.0;
+        s.g[2] = r.dealerPush22 ? 0.0 : 2.0;
+
+        for (int t = 4; t <= 21; ++t) {
+            double pt = d.stand[t];
+            double pay = (nt > t) ? 2.0 : ((nt < t) ? lossPay : 0.0);
+            if (t >= 17) s.g[3 + (t - 17)] = pay;
+            if (pt == 0.0) continue;
+            if (pay != 0.0) {
+                s.ev += pt * pay;
+                s.ex2 += pt * (pay * pay);
+            }
+        }
+        return s;
+    };
+
+    if (!canPlayerDraw(c, rem, upVal, noDealerBj)) {
+        DealerDist dLocal;
+        const DealerDist* d = fallbackDealer;
+        if (mode == DealerEvalMode::Exact) {
+            dLocal = exactDealerDist(upVal, c, rem, r.dealerHitsSoft17, noDealerBj, false);
+            d = &dLocal;
+        }
+        return standFreeDbl(pTotal, *d);
+    }
+
+    EvVar res{};
+    for (int v = 1; v <= 10; ++v) {
+        double p = playerDrawProb(v, c, rem, upVal, noDealerBj);
+        if (p <= 0.0) continue;
+
+        bool ns = pSoft;
+        int nt = addCardTotal(pTotal, ns, v);
+        EvVar s{};
+        if (nt > 21) {
+            s = {lossPay, lossSq, {}};
+            s.g.fill(lossPay);
+        } else {
+            c[v]--;
+            drawn[v]++;
+            const DealerDist* dSub = fallbackDealer;
+            if (mode == DealerEvalMode::Exact) {
+                uint64_t subKey = packDrawnKey(drawn);
+                if (auto* dc = dealerByDrawn.find(subKey)) {
+                    dSub = dc;
+                } else {
+                    DealerDist d = exactDealerDist(upVal, c, rem - 1, r.dealerHitsSoft17, noDealerBj, false);
+                    dealerByDrawn.insert(subKey, d);
+                    dSub = dealerByDrawn.find(subKey);
+                }
+            } else if (mode == DealerEvalMode::AfterFirstCard && dAfter1 != nullptr) {
+                dSub = &(*dAfter1)[v];
+            }
+            s = standFreeDbl(nt, *dSub);
+            drawn[v]--;
+            c[v]++;
+        }
+
+        res.ev += p * s.ev;
+        res.ex2 += p * s.ex2;
+        for (int o = 0; o < 8; ++o) res.g[o] += p * s.g[o];
     }
     return res;
 }
 
 // Evaluate a single post-split 2-card hand {pairVal, cCard} with NO further splits
-// and NO 3:2 natural Blackjack.
+// and NO 3:2 natural Blackjack. Supports Power BJ post-split 2x/3x/4x AND Free Bet BJ Free Hands.
 EvVar playPostSplitSingle(int pairVal, int cCard, int upVal, Counts& c, int rem,
-                          const Rules& r, bool noDealerBj, const DealerDist& dBase) {
+                          const Rules& r, bool noDealerBj, const DealerDist& dBase,
+                          bool isFreeHand = false) {
     bool soft = false;
     int t = 0;
     t = addCardTotal(t, soft, pairVal);
     t = addCardTotal(t, soft, cCard);
 
     // Aces split: 1 card per Ace unless hitSplitAces is enabled.
-    EvVar best = standEvVar(t, 2, false, dBase, r);
+    EvVar best = standEvVar(t, 2, false, dBase, r, isFreeHand);
     if (pairVal == 1 && !r.hitSplitAces) {
         return best;
     }
@@ -700,25 +855,41 @@ EvVar playPostSplitSingle(int pairVal, int cCard, int upVal, Counts& c, int rem,
         FastMap<DealerDist> dummyDealer(16);
         std::array<int, 11> drawn{};
         EvVar h = hitEvVar(t, soft, 2, upVal, c, rem, r, noDealerBj,
-                           DealerEvalMode::Fixed, &dBase, nullptr, hm, dummyDealer, drawn);
+                           DealerEvalMode::Fixed, &dBase, nullptr, hm, dummyDealer, drawn, 0, isFreeHand);
         if (h.ev > best.ev) best = h;
 
-        if (r.doubleAfterSplit && (pairVal != 1 || r.hitSplitAces)) {
-            EvVar db = doubleEvVar(t, soft, 2, upVal, c, rem, r, noDealerBj,
-                                   DealerEvalMode::Fixed, &dBase, nullptr, dummyDealer, drawn);
-            if (db.ev > best.ev) best = db;
+        const bool splitAcesNoHit = (pairVal == 1 && !r.hitSplitAces);
+        if (canDoubleHand(t, soft, 2, true, splitAcesNoHit, isFreeHand, r)) {
+            if (isFreeDoubleHand(t, soft, 2, r)) {
+                EvVar fd = freeDoubleEvVar(t, soft, 2, upVal, c, rem, r, noDealerBj,
+                                           DealerEvalMode::Fixed, &dBase, nullptr, dummyDealer, drawn, isFreeHand);
+                if (fd.ev > best.ev) best = fd;
+            } else {
+                EvVar s1 = oneCardStandEvVar(t, soft, 2, upVal, c, rem, r, noDealerBj,
+                                             DealerEvalMode::Fixed, &dBase, nullptr, dummyDealer, drawn);
+                EvVar d2 = scalePaidMult(s1, 2);
+                if (d2.ev > best.ev) best = d2;
+                if (r.tripleQuadruple) {
+                    EvVar d4 = scalePaidMult(s1, 4);
+                    if (d4.ev > best.ev) best = d4;
+                }
+            }
         }
     }
     return best;
 }
 
 // Evaluate splitting a pair of `pairVal` with remaining split budget `splitsAllowed`
-// and exact shared-dealer covariance across split hands.
+// and exact shared-dealer covariance across split hands (including 1 Real + 1..3 Free hands in Free Bet BJ).
 EvVar splitEvVar(int pairVal, int upVal, Counts& c, int rem, const Rules& r,
                  bool noDealerBj, int splitsAllowed, bool exactTwoHand,
                  const DealerDist& dRoot,
-                 const std::array<DealerDist, 11>* dAfter1Opt = nullptr) {
+                 const std::array<DealerDist, 11>* dAfter1Opt = nullptr,
+                 bool parentIsFreeHand = false) {
     if (!canPlayerDraw(c, rem, upVal, noDealerBj) || rem < 2 || splitsAllowed <= 0) {
+        return {-std::numeric_limits<double>::infinity(), 0.0, {}};
+    }
+    if (pairVal == 10 && r.freeSplitNoTens && r.freeBetRestrictSplitTens) {
         return {-std::numeric_limits<double>::infinity(), 0.0, {}};
     }
 
@@ -726,6 +897,10 @@ EvVar splitEvVar(int pairVal, int upVal, Counts& c, int rem, const Rules& r,
     if (pairVal == 1 && !r.resplitAces) {
         extraResplits = 0;
     }
+
+    const bool freeSplit = isFreeSplitPair(pairVal, r);
+    const bool h1Free = parentIsFreeHand;
+    const bool h2Free = parentIsFreeHand || freeSplit;
 
     // Exact 2-hand path (1 split, no resplitting) for interactive evaluate() & exact grid pass.
     if (exactTwoHand && extraResplits == 0) {
@@ -737,7 +912,7 @@ EvVar splitEvVar(int pairVal, int upVal, Counts& c, int rem, const Rules& r,
             DealerDist d1 = dAfter1Opt
                 ? (*dAfter1Opt)[c1]
                 : exactDealerDist(upVal, c, rem - 1, r.dealerHitsSoft17, noDealerBj, false);
-            EvVar ev1 = playPostSplitSingle(pairVal, c1, upVal, c, rem - 1, r, noDealerBj, d1);
+            EvVar ev1 = playPostSplitSingle(pairVal, c1, upVal, c, rem - 1, r, noDealerBj, d1, h1Free);
 
             EvVar ev2{};
             if (canPlayerDraw(c, rem - 1, upVal, noDealerBj)) {
@@ -746,11 +921,11 @@ EvVar splitEvVar(int pairVal, int upVal, Counts& c, int rem, const Rules& r,
                     if (p2 <= 0.0) continue;
                     c[c2]--;
                     DealerDist d2 = exactDealerDist(upVal, c, rem - 2, r.dealerHitsSoft17, noDealerBj, false);
-                    EvVar s2 = playPostSplitSingle(pairVal, c2, upVal, c, rem - 2, r, noDealerBj, d2);
+                    EvVar s2 = playPostSplitSingle(pairVal, c2, upVal, c, rem - 2, r, noDealerBj, d2, h2Free);
                     c[c2]++;
                     ev2.ev += p2 * s2.ev;
                     ev2.ex2 += p2 * s2.ex2;
-                    for (int o = 0; o < 7; ++o) ev2.g[o] += p2 * s2.g[o];
+                    for (int o = 0; o < 8; ++o) ev2.g[o] += p2 * s2.g[o];
                 }
             }
             c[c1]++;
@@ -758,51 +933,60 @@ EvVar splitEvVar(int pairVal, int upVal, Counts& c, int rem, const Rules& r,
             EvVar comb = combineSplitHands(ev1, ev2, d1);
             total.ev += p1 * comb.ev;
             total.ex2 += p1 * comb.ex2;
-            for (int o = 0; o < 7; ++o) total.g[o] += p1 * comb.g[o];
+            for (int o = 0; o < 8; ++o) total.g[o] += p1 * comb.g[o];
         }
         return total;
     }
 
     // Fast multi-split / grid / pre-round path with precomputed one-card outcomes
-    // and exact shared-dealer covariance across all 2..4 split hands.
-    EvVar oneCard[11]{};
+    // and exact shared-dealer covariance across all 2..4 split hands (Real + Free).
+    const bool needReal = !h1Free || !h2Free;
+    const bool needFree = h1Free || h2Free;
+    EvVar oneCardReal[11]{};
+    EvVar oneCardFree[11]{};
     for (int c1 = 1; c1 <= 10; ++c1) {
         if (c[c1] <= 0) continue;
         c[c1]--;
         DealerDist d1 = dAfter1Opt
             ? (*dAfter1Opt)[c1]
             : exactDealerDist(upVal, c, rem - 1, r.dealerHitsSoft17, noDealerBj, false);
-        oneCard[c1] = playPostSplitSingle(pairVal, c1, upVal, c, rem - 1, r, noDealerBj, d1);
+        if (needReal) oneCardReal[c1] = playPostSplitSingle(pairVal, c1, upVal, c, rem - 1, r, noDealerBj, d1, false);
+        if (needFree) oneCardFree[c1] = playPostSplitSingle(pairVal, c1, upVal, c, rem - 1, r, noDealerBj, d1, true);
         c[c1]++;
     }
 
-    EvVar avgNonV{};
-    double sumNonVProb = 0.0;
-    for (int c1 = 1; c1 <= 10; ++c1) {
-        if (c1 == pairVal) continue;
-        double q = playerDrawProb(c1, c, rem, upVal, noDealerBj);
-        if (q <= 0.0) continue;
-        sumNonVProb += q;
-        avgNonV.ev += q * oneCard[c1].ev;
-        avgNonV.ex2 += q * oneCard[c1].ex2;
-        for (int o = 0; o < 7; ++o) avgNonV.g[o] += q * oneCard[c1].g[o];
-    }
-    if (sumNonVProb > 0.0) {
-        double inv = 1.0 / sumNonVProb;
-        avgNonV.ev *= inv;
-        avgNonV.ex2 *= inv;
-        for (int o = 0; o < 7; ++o) avgNonV.g[o] *= inv;
-    }
+    auto buildAvgNonV = [&](const EvVar (&oneCard)[11]) -> EvVar {
+        EvVar avg{};
+        double sumQ = 0.0;
+        for (int c1 = 1; c1 <= 10; ++c1) {
+            if (c1 == pairVal) continue;
+            double q = playerDrawProb(c1, c, rem, upVal, noDealerBj);
+            if (q <= 0.0) continue;
+            sumQ += q;
+            avg.ev += q * oneCard[c1].ev;
+            avg.ex2 += q * oneCard[c1].ex2;
+            for (int o = 0; o < 8; ++o) avg.g[o] += q * oneCard[c1].g[o];
+        }
+        if (sumQ > 0.0) {
+            double inv = 1.0 / sumQ;
+            avg.ev *= inv;
+            avg.ex2 *= inv;
+            for (int o = 0; o < 8; ++o) avg.g[o] *= inv;
+        }
+        return avg;
+    };
+    const EvVar avgNonVReal = needReal ? buildAvgNonV(oneCardReal) : EvVar{};
+    const EvVar avgNonVFree = needFree ? buildAvgNonV(oneCardFree) : EvVar{};
 
     const int origV = c[pairVal];
     const int origNonV = rem - origV;
     const bool peekCond = noDealerBj && (upVal == 1 || upVal == 10);
     const int bjVal = (upVal == 1) ? 10 : 1;
 
-    auto recPending = [&](auto& self, int pending, int splitsLeft, int nonVDrawn) -> EvVar {
+    auto recPending = [&](auto& self, int realPend, int freePend, int splitsLeft, int nonVDrawn) -> EvVar {
         int vDrawn = origV - c[pairVal];
         int curRem = rem - vDrawn - nonVDrawn;
-        if (pending <= 0 || curRem <= 0) return EvVar{};
+        if ((realPend + freePend) <= 0 || curRem <= 0) return EvVar{};
         if (peekCond && curRem <= 1) return EvVar{};
 
         int nv = c[pairVal];
@@ -819,7 +1003,6 @@ EvVar splitEvVar(int pairVal, int upVal, Counts& c, int rem, const Rules& r,
             pv = (nv > 0) ? static_cast<double>(nv) / (curRem - 1) : 0.0;
             pNonV = std::max(0.0, 1.0 - pv);
         } else {
-            // pairVal != bjVal: approximate remaining bjVal count cleanly
             double estBj = (origNonV > 0)
                 ? static_cast<double>(c[bjVal]) * (static_cast<double>(remNonV) / origNonV)
                 : 0.0;
@@ -832,38 +1015,60 @@ EvVar splitEvVar(int pairVal, int upVal, Counts& c, int rem, const Rules& r,
         }
 
         if (splitsLeft == 0 || (pairVal == 1 && !r.resplitAces)) {
-            EvVar one{};
-            one.ev = pv * oneCard[pairVal].ev + pNonV * avgNonV.ev;
-            one.ex2 = pv * oneCard[pairVal].ex2 + pNonV * avgNonV.ex2;
-            for (int o = 0; o < 7; ++o) {
-                one.g[o] = pv * oneCard[pairVal].g[o] + pNonV * avgNonV.g[o];
+            auto makeOne = [&](const EvVar (&oc)[11], const EvVar& avgNv) -> EvVar {
+                EvVar one{};
+                one.ev = pv * oc[pairVal].ev + pNonV * avgNv.ev;
+                one.ex2 = pv * oc[pairVal].ex2 + pNonV * avgNv.ex2;
+                for (int o = 0; o < 8; ++o) {
+                    one.g[o] = pv * oc[pairVal].g[o] + pNonV * avgNv.g[o];
+                }
+                return one;
+            };
+            if (freePend == 0) {
+                return scaleIdenticalSplitHands(makeOne(oneCardReal, avgNonVReal), realPend, dRoot);
             }
-            return scaleIdenticalSplitHands(one, pending, dRoot);
+            if (realPend == 0) {
+                return scaleIdenticalSplitHands(makeOne(oneCardFree, avgNonVFree), freePend, dRoot);
+            }
+            EvVar rPart = scaleIdenticalSplitHands(makeOne(oneCardReal, avgNonVReal), realPend, dRoot);
+            EvVar fPart = scaleIdenticalSplitHands(makeOne(oneCardFree, avgNonVFree), freePend, dRoot);
+            return combineSplitHands(rPart, fPart, dRoot);
         }
+
+        const bool resolvingReal = (realPend > 0);
+        const EvVar& curAvgNonV = resolvingReal ? avgNonVReal : avgNonVFree;
+        const EvVar& curPairCard = resolvingReal ? oneCardReal[pairVal] : oneCardFree[pairVal];
+        const int nextRealAfterOne = resolvingReal ? (realPend - 1) : realPend;
+        const int nextFreeAfterOne = resolvingReal ? freePend : (freePend - 1);
 
         EvVar res{};
         if (pNonV > 0.0) {
-            EvVar remAfterNonV = self(self, pending - 1, splitsLeft, nonVDrawn + 1);
-            EvVar comb = combineSplitHands(avgNonV, remAfterNonV, dRoot);
+            EvVar remAfterNonV = self(self, nextRealAfterOne, nextFreeAfterOne, splitsLeft, nonVDrawn + 1);
+            EvVar comb = combineSplitHands(curAvgNonV, remAfterNonV, dRoot);
             res.ev += pNonV * comb.ev;
             res.ex2 += pNonV * comb.ex2;
-            for (int o = 0; o < 7; ++o) res.g[o] += pNonV * comb.g[o];
+            for (int o = 0; o < 8; ++o) res.g[o] += pNonV * comb.g[o];
         }
         if (pv > 0.0) {
             c[pairVal]--;
-            EvVar remNo = self(self, pending - 1, splitsLeft, nonVDrawn);
-            EvVar optNo = combineSplitHands(oneCard[pairVal], remNo, dRoot);
-            EvVar optYes = self(self, pending + 1, splitsLeft - 1, nonVDrawn);
+            EvVar remNo = self(self, nextRealAfterOne, nextFreeAfterOne, splitsLeft, nonVDrawn);
+            EvVar optNo = combineSplitHands(curPairCard, remNo, dRoot);
+            // Re-splitting adds a Free Hand if freeSplit is active, else a Real Hand!
+            const int resplitReal = freeSplit ? realPend : (realPend + 1);
+            const int resplitFree = freeSplit ? (freePend + 1) : freePend;
+            EvVar optYes = self(self, resplitReal, resplitFree, splitsLeft - 1, nonVDrawn);
             c[pairVal]++;
             const EvVar& chosen = (optYes.ev > optNo.ev) ? optYes : optNo;
             res.ev += pv * chosen.ev;
             res.ex2 += pv * chosen.ex2;
-            for (int o = 0; o < 7; ++o) res.g[o] += pv * chosen.g[o];
+            for (int o = 0; o < 8; ++o) res.g[o] += pv * chosen.g[o];
         }
         return res;
     };
 
-    return recPending(recPending, 2, extraResplits, 0);
+    const int initReal = (h1Free ? 0 : 1) + (h2Free ? 0 : 1);
+    const int initFree = (h1Free ? 1 : 0) + (h2Free ? 1 : 0);
+    return recPending(recPending, initReal, initFree, extraResplits, 0);
 }
 
 inline double comb2(int n) { return (n >= 2) ? 0.5 * n * (n - 1) : 0.0; }
@@ -883,8 +1088,16 @@ inline int bestThreeCardTotal(int a, int b, int c) {
     return sum;
 }
 
-inline std::string formatGridCode(Action best, double evStand, double evHit, double evSplit) {
+inline std::string formatGridCode(Action best, double evStand, double evHit, double evSplit,
+                                  bool freeDbl = false, bool freeSpl = false) {
+    if (best == Action::Quadruple) {
+        return (evStand > evHit) ? "4s" : "4x";
+    }
+    if (best == Action::Triple) {
+        return (evStand > evHit) ? "3s" : "3x";
+    }
     if (best == Action::Double) {
+        if (freeDbl) return (evStand > evHit) ? "FDs" : "FD";
         return (evStand > evHit) ? "Ds" : "D";
     }
     if (best == Action::Surrender) {
@@ -894,7 +1107,7 @@ inline std::string formatGridCode(Action best, double evStand, double evHit, dou
         if (std::isfinite(evSplit) && evSplit > fbVal) { fb = Action::Split; }
         return (fb == Action::Split) ? "Rp" : (fb == Action::Stand ? "Rs" : "Rh");
     }
-    if (best == Action::Split) return "P";
+    if (best == Action::Split) return freeSpl ? "FP" : "P";
     if (best == Action::Stand) return "S";
     if (best == Action::Hit) return "H";
     return "—";
@@ -906,13 +1119,67 @@ std::string deviationLabel(int total, bool isSoft, int numCards,
                            bool isPairHand, int pairVal, int upVal,
                            Action cdAction, Action basicAction,
                            const Rules& r, bool isRaDev = false,
-                           Action evMaxAction = Action::None) {
+                           Action evMaxAction = Action::None,
+                           bool isFreeHand = false) {
     if (isRaDev && evMaxAction != Action::None && cdAction != evMaxAction) {
         return std::string("Risk-Averse: ") + actionName(cdAction) +
                " vs EV-Max (" + actionName(evMaxAction) + ")";
     }
 
     const std::string uName = (upVal == 1) ? "A" : std::to_string(upVal);
+    const std::string hBase = isSoft
+        ? ("A," + std::to_string(std::max(1, total - 11)))
+        : std::to_string(total);
+
+    if (isFreeHand) {
+        const char* actLbl = (cdAction == Action::Double && isFreeDoubleHand(total, isSoft, numCards, r))
+            ? "Free Double"
+            : actionName(cdAction);
+        return std::string("Free-Hand Dev: ") + actLbl + " " + hBase + " vs " + uName +
+               " (over " + actionName(basicAction) + ")";
+    }
+
+    if (r.tripleQuadruple &&
+        (cdAction == Action::Quadruple || cdAction == Action::Triple ||
+         basicAction == Action::Quadruple || basicAction == Action::Triple)) {
+        std::string subj = isPairHand
+            ? ((pairVal == 1) ? "A,A" : (std::to_string(pairVal) + "," + std::to_string(pairVal)))
+            : hBase;
+        if (cdAction == Action::Quadruple) {
+            return "Power 4x Dev: Quadruple " + subj + " vs " + uName +
+                   " (over " + actionName(basicAction) + ")";
+        }
+        if (cdAction == Action::Triple) {
+            return "Power 3x Dev: Triple " + subj + " vs " + uName +
+                   " (over " + actionName(basicAction) + ")";
+        }
+        if (cdAction == Action::Double && basicAction == Action::Quadruple) {
+            return "Power Defensive 2x: Double " + subj + " vs " + uName + " (1c EV < 0, beats 4x & Hit)";
+        }
+        return std::string("Power Dev: ") + actionName(cdAction) + " " + subj + " vs " + uName +
+               " (over " + actionName(basicAction) + ")";
+    }
+
+    if (r.dealerPush22 || r.freeDouble9_10_11 || r.freeSplitNoTens) {
+        if (isPairHand && isFreeSplitPair(pairVal, r)) {
+            std::string pName = (pairVal == 1) ? "A,A" : (std::to_string(pairVal) + "," + std::to_string(pairVal));
+            if (cdAction == Action::Split) {
+                return "Free Bet Dev: Free Split " + pName + " vs " + uName;
+            }
+            if (basicAction == Action::Split) {
+                const char* actLbl = (cdAction == Action::Double && isFreeDoubleHand(total, isSoft, numCards, r))
+                    ? "Free Double"
+                    : actionName(cdAction);
+                return std::string("Free Bet Dev: ") + actLbl + " " + pName + " vs " + uName + " (over Free Split)";
+            }
+        }
+        if (cdAction == Action::Double && isFreeDoubleHand(total, isSoft, numCards, r)) {
+            return "Free Bet Dev: Free Double " + hBase + " vs " + uName + " (over " + actionName(basicAction) + ")";
+        }
+        if (basicAction == Action::Double && isFreeDoubleHand(total, isSoft, numCards, r)) {
+            return std::string("Free Bet Dev: ") + actionName(cdAction) + " " + hBase + " vs " + uName + " (over Free Double)";
+        }
+    }
 
     if (r.sixCardCharlie && numCards >= 3 &&
         ((cdAction == Action::Hit && basicAction == Action::Stand) ||
@@ -1160,8 +1427,8 @@ void computePreRoundEvVar(const DeckState& deck, const Rules& rules,
         std::array<int, 11> removed{};
 
         // Accumulators for Bayes-exact E[X | up, D = o] = numUp[o] / denUp[o]
-        double numUp[7]{};
-        double denUp[7]{};
+        double numUp[8]{};
+        double denUp[8]{};
 
         auto getDealer = [&](bool condNoBj, int curRem) -> const DealerDist& {
             uint64_t k = packDrawnKey(removed);
@@ -1230,14 +1497,28 @@ void computePreRoundEvVar(const DeckState& deck, const Rules& rules,
                                          hm, dummy, dr);
                     if (hEv.ev > best.ev) best = hEv;
 
-                    EvVar dbEv = doubleEvVar(t, soft, 2, up, c, rem3, rules, noBj,
-                                             DealerEvalMode::AfterFirstCard, &dUse, &dAfter1,
-                                             dummy, dr);
-                    if (dbEv.ev > best.ev) best = dbEv;
+                    if (canDoubleHand(t, soft, 2, false, false, false, rules)) {
+                        if (isFreeDoubleHand(t, soft, 2, rules)) {
+                            EvVar fdEv = freeDoubleEvVar(t, soft, 2, up, c, rem3, rules, noBj,
+                                                         DealerEvalMode::AfterFirstCard, &dUse, &dAfter1,
+                                                         dummy, dr, false);
+                            if (fdEv.ev > best.ev) best = fdEv;
+                        } else {
+                            EvVar s1 = oneCardStandEvVar(t, soft, 2, up, c, rem3, rules, noBj,
+                                                         DealerEvalMode::AfterFirstCard, &dUse, &dAfter1,
+                                                         dummy, dr);
+                            EvVar d2 = scalePaidMult(s1, 2);
+                            if (d2.ev > best.ev) best = d2;
+                            if (rules.tripleQuadruple) {
+                                EvVar d4 = scalePaidMult(s1, 4);
+                                if (d4.ev > best.ev) best = d4;
+                            }
+                        }
+                    }
 
-                    if (p1 == p2 && rules.maxSplits >= 1) {
+                    if (p1 == p2 && canSplitPair(p1, 0, false, rules)) {
                         EvVar spEv = splitEvVar(p1, up, c, rem3, rules, noBj,
-                                                rules.maxSplits, false, dUse, &dAfter1);
+                                                rules.maxSplits, false, dUse, &dAfter1, false);
                         if (spEv.ev > best.ev) best = spEv;
                     }
 
@@ -1278,16 +1559,18 @@ void computePreRoundEvVar(const DeckState& deck, const Rules& rules,
                         handEv.ev = prevEv + 0.5 * insEv;
                         handEv.ex2 = handEv.ex2 + 0.25 + 0.75 * p10 + 3.0 * p10 * handEv.g[0] - prevEv;
                         handEv.g[0] += 1.0;
-                        for (int o = 1; o < 7; ++o) handEv.g[o] -= 0.5;
+                        for (int o = 1; o < 8; ++o) handEv.g[o] -= 0.5;
                     }
                 }
 
-                const double dProbs[7] = {
-                    dFull.probBlackjack, dFull.probBust,
+                const double pBust22 = std::clamp(dFull.probBust22, 0.0, dFull.probBust);
+                const double pBust23 = std::max(0.0, dFull.probBust - pBust22);
+                const double dProbs[8] = {
+                    dFull.probBlackjack, pBust23, pBust22,
                     dFull.stand[17], dFull.stand[18], dFull.stand[19],
                     dFull.stand[20], dFull.stand[21]
                 };
-                for (int o = 0; o < 7; ++o) {
+                for (int o = 0; o < 8; ++o) {
                     double po = dProbs[o];
                     if (po <= 0.0) continue;
                     denUp[o] += wPair * po;
@@ -1304,7 +1587,7 @@ void computePreRoundEvVar(const DeckState& deck, const Rules& rules,
                         sumPbjEv += weight * handEv.ev;
                     } else {
                         auxOut->mainNoBjByUp[up] += wPair * handEv.ev;
-                        auxOut->mainBustNumByUp[up] += wPair * dFull.probBust * handEv.g[1];
+                        auxOut->mainBustNumByUp[up] += wPair * (pBust23 * handEv.g[1] + pBust22 * handEv.g[2]);
                         auxOut->bustProbNoBjByUp[up] += wPair * dFull.probBust;
                     }
                 }
@@ -1315,7 +1598,7 @@ void computePreRoundEvVar(const DeckState& deck, const Rules& rules,
             c[p1]++;
         }
 
-        for (int o = 0; o < 7; ++o) {
+        for (int o = 0; o < 8; ++o) {
             if (denUp[o] > 1e-12) {
                 sumCondEv += pUp * numUp[o];
                 sumCondEv2 += pUp * (numUp[o] * numUp[o] / denUp[o]);
@@ -1337,49 +1620,63 @@ struct CompEval {
     double evStand = -1e9;
     double evHit = -1e9;
     double evDbl = -1e9;
+    double evTriple = -1e9;
+    double evQuad = -1e9;
     double evSplit = -1e9;
     double evSurr = -1e9;
+    bool freeDbl = false;
+    bool freeSpl = false;
 };
 
 CompEval evalCompositionOnCounts(int v1, int v2, int upVal, Counts& c, int rem,
                                  const Rules& r, bool evalSplit, bool isPostSplit,
                                  int pCards, int splitsAllowed,
                                  const DealerDist& dRoot,
-                                 const std::array<DealerDist, 11>& dAfter1) {
+                                 const std::array<DealerDist, 11>& dAfter1,
+                                 bool isFreeHand = false) {
     CompEval out{};
     const bool noBj = !r.europeanNoHoleCard;
     bool soft = false;
     int t = addCardTotal(addCardTotal(0, soft, v1), soft, v2);
-    if (pCards > 2 && !soft) {
-        // v1 represents total when evaluating synthetic multi-card hand
-    }
 
-    out.evStand = standEvVar(t, pCards, false, dRoot, r).ev;
+    out.evStand = standEvVar(t, pCards, false, dRoot, r, isFreeHand).ev;
 
-    const bool splitAcesNoHit = (isPostSplit && v1 == 1 && !r.hitSplitAces);
+    const bool splitAcesNoHit = (isPostSplit && v1 == 1 && v2 == 1 && !r.hitSplitAces);
     FastMap<EvVar> hm(256);
     FastMap<DealerDist> dummy(16);
     std::array<int, 11> dr{};
     if (!splitAcesNoHit && t < 21) {
         out.evHit = hitEvVar(t, soft, pCards, upVal, c, rem, r, noBj,
                              DealerEvalMode::AfterFirstCard, &dRoot, &dAfter1,
-                             hm, dummy, dr).ev;
+                             hm, dummy, dr, 0, isFreeHand).ev;
     }
 
     if (pCards == 2) {
-        bool canDbl = !splitAcesNoHit && t < 21 &&
-                      (!isPostSplit || (r.doubleAfterSplit && (v1 != 1 || r.hitSplitAces)));
-        if (canDbl) {
-            out.evDbl = doubleEvVar(t, soft, 2, upVal, c, rem, r, noBj,
-                                    DealerEvalMode::AfterFirstCard, &dRoot, &dAfter1,
-                                    dummy, dr).ev;
+        if (canDoubleHand(t, soft, 2, isPostSplit, splitAcesNoHit, isFreeHand, r)) {
+            if (isFreeDoubleHand(t, soft, 2, r)) {
+                out.freeDbl = true;
+                out.evDbl = freeDoubleEvVar(t, soft, 2, upVal, c, rem, r, noBj,
+                                            DealerEvalMode::AfterFirstCard, &dRoot, &dAfter1,
+                                            dummy, dr, isFreeHand).ev;
+            } else {
+                EvVar s1 = oneCardStandEvVar(t, soft, 2, upVal, c, rem, r, noBj,
+                                             DealerEvalMode::AfterFirstCard, &dRoot, &dAfter1,
+                                             dummy, dr);
+                out.evDbl = 2.0 * s1.ev;
+                if (r.tripleQuadruple) {
+                    out.evTriple = 3.0 * s1.ev;
+                    out.evQuad = 4.0 * s1.ev;
+                }
+            }
         }
+        const int splitsUsed = std::max(0, r.maxSplits - splitsAllowed);
         if (evalSplit && v1 == v2 && splitsAllowed >= 1 &&
-            (!isPostSplit || v1 != 1 || r.resplitAces)) {
+            canSplitPair(v1, splitsUsed, isPostSplit, r)) {
+            out.freeSpl = isFreeSplitPair(v1, r);
             out.evSplit = splitEvVar(v1, upVal, c, rem, r, noBj,
-                                     splitsAllowed, false, dRoot, &dAfter1).ev;
+                                     splitsAllowed, false, dRoot, &dAfter1, isFreeHand).ev;
         }
-        if (!isPostSplit && r.lateSurrender && (!r.europeanNoHoleCard || upVal != 1)) {
+        if (!isPostSplit && !isFreeHand && r.lateSurrender && (!r.europeanNoHoleCard || upVal != 1)) {
             if (r.europeanNoHoleCard && upVal == 10 && rem > 0) {
                 out.evSurr = -0.5 - 0.5 * (static_cast<double>(c[1]) / rem);
             } else {
@@ -1387,8 +1684,7 @@ CompEval evalCompositionOnCounts(int v1, int v2, int upVal, Counts& c, int rem,
             }
         }
         // Borderline exact upgrade so fresh-shoe Basic Strategy is 100% exact on razor-thin cells
-        // (including 3+ card Rh/Rs and D/Ds fallback decisions!).
-        double vals[5] = {out.evStand, out.evHit, out.evDbl, out.evSplit, out.evSurr};
+        double vals[7] = {out.evStand, out.evHit, out.evDbl, out.evTriple, out.evQuad, out.evSplit, out.evSurr};
         double top1 = -1e18, top2 = -1e18;
         for (double x : vals) {
             if (x > top1) { top2 = top1; top1 = x; }
@@ -1408,23 +1704,26 @@ CompEval evalCompositionOnCounts(int v1, int v2, int upVal, Counts& c, int rem,
                 }
                 out.evHit = hitEvVar(t, soft, 2, upVal, c, rem, r, noBj,
                                      DealerEvalMode::Exact, &dRoot, nullptr,
-                                     exactHm, exactD, exDr).ev;
+                                     exactHm, exactD, exDr, 0, isFreeHand).ev;
             }
             if (evalSplit && v1 == v2 && splitsAllowed == 1 &&
-                (!isPostSplit || v1 != 1 || r.resplitAces)) {
+                canSplitPair(v1, splitsUsed, isPostSplit, r)) {
                 out.evSplit = splitEvVar(v1, upVal, c, rem, r, noBj,
-                                         1, true, dRoot, &dAfter1).ev;
+                                         1, true, dRoot, &dAfter1, isFreeHand).ev;
             }
         }
     }
     return out;
 }
 
-Action bestOf(double evStand, double evHit, double evDbl, double evSplit, double evSurr) {
+Action bestOf(double evStand, double evHit, double evDbl, double evTriple, double evQuad,
+              double evSplit, double evSurr) {
     Action best = Action::Stand;
     double bestV = evStand;
     if (evHit > bestV) { best = Action::Hit; bestV = evHit; }
     if (evDbl > bestV) { best = Action::Double; bestV = evDbl; }
+    if (evTriple > bestV) { best = Action::Triple; bestV = evTriple; }
+    if (evQuad > bestV) { best = Action::Quadruple; bestV = evQuad; }
     if (evSplit > bestV) { best = Action::Split; bestV = evSplit; }
     if (evSurr > bestV) { best = Action::Surrender; bestV = evSurr; }
     return best;
@@ -1436,7 +1735,7 @@ Action bestOf(double evStand, double evHit, double evDbl, double evSplit, double
 // CdEngine lifecycle & deck state
 // ---------------------------------------------------------------------------
 CdEngine::CdEngine(Rules rules) : rules_(std::move(rules)) {
-    deck_.reset(rules_.decks);
+    deck_.reset(rules_.decks, rules_.noNinesAndTens);
     for (auto& rs : rankSuits_) rs.reset();
     shoeSuits_.reset();
 }
@@ -1515,11 +1814,11 @@ void revertRankSuitRemoval(bj::RankSuitState& st, bj::SuitObs suit) {
 }  // namespace
 
 bool CdEngine::setRules(const Rules& r, bool forceReset) {
-    bool resetNeeded = forceReset || (r.decks != rules_.decks);
+    bool resetNeeded = forceReset || (r.decks != rules_.decks) || (r.noNinesAndTens != rules_.noNinesAndTens);
     rules_ = r;
     ++rulesVersion_;
     if (resetNeeded) {
-        deck_.reset(rules_.decks);
+        deck_.reset(rules_.decks, rules_.noNinesAndTens);
         for (auto& rs : rankSuits_) rs.reset();
         shoeSuits_.reset();
         cardHistory_.clear();
@@ -1530,7 +1829,7 @@ bool CdEngine::setRules(const Rules& r, bool forceReset) {
 }
 
 void CdEngine::resetDeck() {
-    deck_.reset(rules_.decks);
+    deck_.reset(rules_.decks, rules_.noNinesAndTens);
     for (auto& rs : rankSuits_) rs.reset();
     shoeSuits_.reset();
     cardHistory_.clear();
@@ -1541,7 +1840,8 @@ void CdEngine::resetDeck() {
 bool CdEngine::recordCard(Rank r, SuitObs suit) {
     if (!deck_.canRemove(r)) return false;
     deck_.remove(r);
-    SuitObs eff = applyRankSuitRemoval(rankSuits_[r], suit, std::max(1, rules_.decks));
+    const int rankPerSuitCap = rules_.maxPerRank(r) / 4;
+    SuitObs eff = applyRankSuitRemoval(rankSuits_[r], suit, rankPerSuitCap);
     lastEffectiveSuit_ = eff;
     cardHistory_.push_back({r, eff});
     bumpVersion();
@@ -1549,7 +1849,7 @@ bool CdEngine::recordCard(Rank r, SuitObs suit) {
 }
 
 bool CdEngine::restoreCard(Rank r, SuitObs suit) {
-    if (!deck_.restore(r, 4 * rules_.decks)) return false;
+    if (!deck_.restore(r, rules_.maxPerRank(r))) return false;
     SuitObs removedSuit = suit;
     bool found = false;
     if (suit != SuitObs::Unknown) {
@@ -1579,7 +1879,7 @@ bool CdEngine::undoCard() {
     if (cardHistory_.empty()) return false;
     CardRecord rec = cardHistory_.back();
     cardHistory_.pop_back();
-    deck_.restore(rec.rank, 4 * rules_.decks);
+    deck_.restore(rec.rank, rules_.maxPerRank(rec.rank));
     revertRankSuitRemoval(rankSuits_[rec.rank], rec.suit);
     bumpVersion();
     return true;
@@ -1587,12 +1887,12 @@ bool CdEngine::undoCard() {
 
 SuitObs CdEngine::upgradeCardSuit(Rank r, SuitObs oldSuit, SuitObs newSuit) {
     if (r < R_ACE || r >= R_COUNT || newSuit == SuitObs::Unknown) return oldSuit;
-    const int D = std::max(1, rules_.decks);
-    const int seen = 4 * D - deck_.remaining[r];
+    const int maxR = rules_.maxPerRank(r);
+    const int seen = maxR - deck_.remaining[r];
     if (seen <= 0) return oldSuit;
 
     revertRankSuitRemoval(rankSuits_[r], oldSuit);
-    SuitObs eff = applyRankSuitRemoval(rankSuits_[r], newSuit, D);
+    SuitObs eff = applyRankSuitRemoval(rankSuits_[r], newSuit, maxR / 4);
     for (auto it = cardHistory_.rbegin(); it != cardHistory_.rend(); ++it) {
         if (it->rank == r && it->suit == oldSuit) {
             it->suit = eff;
@@ -1614,26 +1914,27 @@ bool CdEngine::recordIndependentSuit(SuitObs suit) {
         perRankB += rankSuits_[r].blackDealt;
         perRankR += rankSuits_[r].redDealt;
     }
+    const int rps = rules_.ranksPerSuit();
     const int totExactS = perRankExact[0] + shoeSuits_.exactDealt[0];
     const int totExactC = perRankExact[1] + shoeSuits_.exactDealt[1];
     const int totExactH = perRankExact[2] + shoeSuits_.exactDealt[2];
     const int totExactD = perRankExact[3] + shoeSuits_.exactDealt[3];
-    const int remShoeB = 26 * D - totExactS - totExactC - perRankB - shoeSuits_.blackDealt;
-    const int remShoeR = 26 * D - totExactH - totExactD - perRankR - shoeSuits_.redDealt;
+    const int remShoeB = (2 * rps * D) - totExactS - totExactC - perRankB - shoeSuits_.blackDealt;
+    const int remShoeR = (2 * rps * D) - totExactH - totExactD - perRankR - shoeSuits_.redDealt;
 
     SuitObs eff = SuitObs::Unknown;
     switch (suit) {
         case SuitObs::Spades:
-            if (totExactS < 13 * D && remShoeB > 0) { ++shoeSuits_.exactDealt[0]; eff = SuitObs::Spades; }
+            if (totExactS < rps * D && remShoeB > 0) { ++shoeSuits_.exactDealt[0]; eff = SuitObs::Spades; }
             break;
         case SuitObs::Clubs:
-            if (totExactC < 13 * D && remShoeB > 0) { ++shoeSuits_.exactDealt[1]; eff = SuitObs::Clubs; }
+            if (totExactC < rps * D && remShoeB > 0) { ++shoeSuits_.exactDealt[1]; eff = SuitObs::Clubs; }
             break;
         case SuitObs::Hearts:
-            if (totExactH < 13 * D && remShoeR > 0) { ++shoeSuits_.exactDealt[2]; eff = SuitObs::Hearts; }
+            if (totExactH < rps * D && remShoeR > 0) { ++shoeSuits_.exactDealt[2]; eff = SuitObs::Hearts; }
             break;
         case SuitObs::Diamonds:
-            if (totExactD < 13 * D && remShoeR > 0) { ++shoeSuits_.exactDealt[3]; eff = SuitObs::Diamonds; }
+            if (totExactD < rps * D && remShoeR > 0) { ++shoeSuits_.exactDealt[3]; eff = SuitObs::Diamonds; }
             break;
         case SuitObs::Black:
             if (remShoeB > 0) { ++shoeSuits_.blackDealt; eff = SuitObs::Black; }
@@ -1703,10 +2004,9 @@ bool CdEngine::adjustIndependentSuit(SuitObs suit, int delta) {
 }
 
 void CdEngine::resetSuits() {
-    const int D = std::max(1, rules_.decks);
     for (int r = R_ACE; r < R_COUNT; ++r) {
         rankSuits_[r].reset();
-        rankSuits_[r].unknownDealt = std::max(0, 4 * D - deck_.remaining[r]);
+        rankSuits_[r].unknownDealt = std::max(0, rules_.maxPerRank(static_cast<Rank>(r)) - deck_.remaining[r]);
     }
     shoeSuits_.reset();
     for (auto& rec : cardHistory_) rec.suit = SuitObs::Unknown;
@@ -1716,20 +2016,21 @@ void CdEngine::resetSuits() {
 
 int CdEngine::runningCount() const {
     int rc = 0;
-    const int fresh = 4 * rules_.decks;
     for (int r = R_ACE; r < R_COUNT; ++r) {
+        Rank rk = static_cast<Rank>(r);
+        int fresh = rules_.maxPerRank(rk);
         int seen = fresh - deck_.remaining[r];
-        rc += hiLoTag(static_cast<Rank>(r)) * seen;
+        rc += hiLoTag(rk, rules_.noNinesAndTens) * seen;
     }
     return rc;
 }
 
 double CdEngine::decksRemaining() const {
-    return deck_.totalRemaining() / 52.0;
+    return deck_.totalRemaining() / static_cast<double>(rules_.cardsPerDeck());
 }
 
 double CdEngine::penetrationPlayed() const {
-    int total = 52 * std::max(1, rules_.decks);
+    int total = rules_.cardsPerDeck() * std::max(1, rules_.decks);
     int dealt = total - deck_.totalRemaining();
     return std::clamp(static_cast<double>(dealt) / total, 0.0, 1.0);
 }
@@ -1737,7 +2038,8 @@ double CdEngine::penetrationPlayed() const {
 double CdEngine::trueCount() const {
     double dr = decksRemaining();
     if (dr <= 0.0) return 0.0;
-    if (dr < 1.0 / 52.0) dr = 1.0 / 52.0;
+    const double minDr = 1.0 / static_cast<double>(rules_.cardsPerDeck());
+    if (dr < minDr) dr = minDr;
     return runningCount() / dr;
 }
 
@@ -1752,7 +2054,7 @@ void CdEngine::ensureBasicStrategy() const {
     if (cachedBsRulesVersion_ == rulesVersion_) return;
 
     DeckState freshDeck;
-    freshDeck.reset(rules_.decks);
+    freshDeck.reset(rules_.decks, rules_.noNinesAndTens);
     Counts c0 = toValueCounts(freshDeck);
     const int N0 = freshDeck.totalRemaining();
     const bool noBj = !rules_.europeanNoHoleCard;
@@ -1770,6 +2072,9 @@ void CdEngine::ensureBasicStrategy() const {
             tbl.hard4c[t][col] = def;
             tbl.hard5c[t][col] = def;
             tbl.hardCode[t][col] = (def == Action::Stand) ? "S" : "H";
+            tbl.freeHard2[t][col] = def;
+            tbl.freeHardNoDbl[t][col] = def;
+            tbl.freeHardCode[t][col] = (def == Action::Stand) ? "S" : "H";
 
             Action sdef = (t >= 19) ? Action::Stand : Action::Hit;
             tbl.soft2[t][col] = sdef;
@@ -1779,14 +2084,20 @@ void CdEngine::ensureBasicStrategy() const {
             tbl.soft4c[t][col] = sdef;
             tbl.soft5c[t][col] = sdef;
             tbl.softCode[t][col] = (sdef == Action::Stand) ? "S" : "H";
+            tbl.freeSoft2[t][col] = sdef;
+            tbl.freeSoftNoDbl[t][col] = sdef;
+            tbl.freeSoftCode[t][col] = (sdef == Action::Stand) ? "S" : "H";
         }
     }
 
     for (int col = 0; col < 10; ++col) {
         const int up = kColUp[col];
         Counts c = c0;
-        c[up]--;
-        int rem1 = N0 - 1;
+        int rem1 = N0;
+        if (c[up] > 0) {
+            c[up]--;
+            rem1 = N0 - 1;
+        }
 
         FastMap<DealerDist> dCache(512);
         std::array<int, 11> remd{};
@@ -1821,15 +2132,27 @@ void CdEngine::ensureBasicStrategy() const {
             auto dAfter1 = buildAfter1(rem3);
 
             CompEval ce = evalCompositionOnCounts(v, v, up, c, rem3, rules_, true, false,
-                                                  2, rules_.maxSplits, dRoot, dAfter1);
-            tbl.pairInitial[v][col] = bestOf(ce.evStand, ce.evHit, ce.evDbl, ce.evSplit, ce.evSurr);
-            tbl.pairCode[v][col] = formatGridCode(tbl.pairInitial[v][col], ce.evStand, ce.evHit, ce.evSplit);
+                                                  2, rules_.maxSplits, dRoot, dAfter1, false);
+            tbl.pairInitial[v][col] = bestOf(ce.evStand, ce.evHit, ce.evDbl, ce.evTriple, ce.evQuad,
+                                             ce.evSplit, ce.evSurr);
+            tbl.pairCode[v][col] = formatGridCode(tbl.pairInitial[v][col], ce.evStand, ce.evHit,
+                                                  ce.evSplit, ce.freeDbl, ce.freeSpl);
 
             // Post-split pair (if resplitting allowed)
             int resplitBudget = std::max(0, rules_.maxSplits - 1);
             CompEval cePost = evalCompositionOnCounts(v, v, up, c, rem3, rules_, resplitBudget > 0, true,
-                                                      2, resplitBudget, dRoot, dAfter1);
-            tbl.pairResplit[v][col] = bestOf(cePost.evStand, cePost.evHit, cePost.evDbl, cePost.evSplit, -1e9);
+                                                      2, resplitBudget, dRoot, dAfter1, false);
+            tbl.pairResplit[v][col] = bestOf(cePost.evStand, cePost.evHit, cePost.evDbl, cePost.evTriple,
+                                             cePost.evQuad, cePost.evSplit, -1e9);
+
+            if (rules_.freeSplitNoTens) {
+                CompEval ceFreePost = evalCompositionOnCounts(v, v, up, c, rem3, rules_, resplitBudget > 0, true,
+                                                              2, resplitBudget, dRoot, dAfter1, true);
+                tbl.freePairResplit[v][col] = bestOf(ceFreePost.evStand, ceFreePost.evHit, ceFreePost.evDbl,
+                                                     -1e9, -1e9, ceFreePost.evSplit, -1e9);
+            } else {
+                tbl.freePairResplit[v][col] = tbl.pairResplit[v][col];
+            }
 
             remd[v] -= 2;
             c[v] += 2;
@@ -1837,7 +2160,7 @@ void CdEngine::ensureBasicStrategy() const {
 
         // 2. Soft 2-card hands (A, v) for v = 1..9 (Soft 12..20, incl. non-splittable A+A when hitSplitAces)
         for (int v = 1; v <= 9; ++v) {
-            if (v == 1 && c[1] < 2) continue;
+            if ((v == 1 && c[1] < 2) || (v > 1 && (c[1] < 1 || c[v] < 1))) continue;
             int t = 11 + v;
             c[1]--;
             c[v]--;
@@ -1848,11 +2171,20 @@ void CdEngine::ensureBasicStrategy() const {
             auto dAfter1 = buildAfter1(rem3);
 
             CompEval ce = evalCompositionOnCounts(1, v, up, c, rem3, rules_, false, false,
-                                                  2, 0, dRoot, dAfter1);
-            tbl.soft2[t][col] = bestOf(ce.evStand, ce.evHit, ce.evDbl, -1e9, ce.evSurr);
-            tbl.softNoSurr[t][col] = bestOf(ce.evStand, ce.evHit, ce.evDbl, -1e9, -1e9);
+                                                  2, 0, dRoot, dAfter1, false);
+            tbl.soft2[t][col] = bestOf(ce.evStand, ce.evHit, ce.evDbl, ce.evTriple, ce.evQuad, -1e9, ce.evSurr);
+            tbl.softNoSurr[t][col] = bestOf(ce.evStand, ce.evHit, ce.evDbl, ce.evTriple, ce.evQuad, -1e9, -1e9);
             tbl.softNoDbl[t][col] = (ce.evHit > ce.evStand) ? Action::Hit : Action::Stand;
-            tbl.softCode[t][col] = formatGridCode(tbl.soft2[t][col], ce.evStand, ce.evHit, -1e9);
+            tbl.softCode[t][col] = formatGridCode(tbl.soft2[t][col], ce.evStand, ce.evHit, -1e9, ce.freeDbl, false);
+
+            if (rules_.freeSplitNoTens) {
+                CompEval ceFree = evalCompositionOnCounts(1, v, up, c, rem3, rules_, false, true,
+                                                          2, 0, dRoot, dAfter1, true);
+                tbl.freeSoft2[t][col] = bestOf(ceFree.evStand, ceFree.evHit, ceFree.evDbl, -1e9, -1e9, -1e9, -1e9);
+                tbl.freeSoftNoDbl[t][col] = (ceFree.evHit > ceFree.evStand) ? Action::Hit : Action::Stand;
+                tbl.freeSoftCode[t][col] = formatGridCode(tbl.freeSoft2[t][col], ceFree.evStand, ceFree.evHit,
+                                                          -1e9, ceFree.freeDbl, false);
+            }
 
             // 3-card, 4-card, and 5-card soft hands for 6-Card Charlie Basic Strategy
             if (rules_.sixCardCharlie && v >= 2) {
@@ -1925,8 +2257,10 @@ void CdEngine::ensureBasicStrategy() const {
         // 3. Hard Totals 5..19 (frequency-weighted Total-Dependent average over all non-pair 2-card hands)
         for (int t = 5; t <= 19; ++t) {
             double wSum = 0.0;
-            double sumStand = 0.0, sumHit = 0.0, sumDbl = 0.0, sumSurr = 0.0;
-            bool surrValid = false;
+            double sumStand = 0.0, sumHit = 0.0, sumDbl = 0.0, sumTriple = 0.0, sumQuad = 0.0, sumSurr = 0.0;
+            bool dblValid = false, tripleValid = false, surrValid = false, anyFreeDbl = false;
+            double fSumStand = 0.0, fSumHit = 0.0, fSumDbl = 0.0;
+            bool fDblValid = false;
             for (int a = 2; a <= 9; ++a) {
                 int b = t - a;
                 if (b <= a || b > 10) continue;  // non-pair a < b
@@ -1941,14 +2275,24 @@ void CdEngine::ensureBasicStrategy() const {
                 auto dAfter1 = buildAfter1(rem3);
 
                 CompEval ce = evalCompositionOnCounts(a, b, up, c, rem3, rules_, false, false,
-                                                      2, 0, dRoot, dAfter1);
+                                                      2, 0, dRoot, dAfter1, false);
                 wSum += w;
                 sumStand += w * ce.evStand;
                 sumHit += w * ce.evHit;
-                sumDbl += w * ce.evDbl;
-                if (std::isfinite(ce.evSurr)) {
+                if (ce.evDbl > -1e8) { sumDbl += w * ce.evDbl; dblValid = true; }
+                if (ce.evTriple > -1e8) { sumTriple += w * ce.evTriple; sumQuad += w * ce.evQuad; tripleValid = true; }
+                if (ce.freeDbl) anyFreeDbl = true;
+                if (ce.evSurr > -1e8 && std::isfinite(ce.evSurr)) {
                     sumSurr += w * ce.evSurr;
                     surrValid = true;
+                }
+
+                if (rules_.freeSplitNoTens) {
+                    CompEval ceFree = evalCompositionOnCounts(a, b, up, c, rem3, rules_, false, true,
+                                                              2, 0, dRoot, dAfter1, true);
+                    fSumStand += w * ceFree.evStand;
+                    fSumHit += w * ceFree.evHit;
+                    if (ceFree.evDbl > -1e8) { fSumDbl += w * ceFree.evDbl; fDblValid = true; }
                 }
 
                 remd[a]--;
@@ -1959,12 +2303,23 @@ void CdEngine::ensureBasicStrategy() const {
             if (wSum > 0.0) {
                 double eS = sumStand / wSum;
                 double eH = sumHit / wSum;
-                double eD = sumDbl / wSum;
+                double eD = dblValid ? (sumDbl / wSum) : -1e9;
+                double eT = tripleValid ? (sumTriple / wSum) : -1e9;
+                double eQ = tripleValid ? (sumQuad / wSum) : -1e9;
                 double eR = surrValid ? (sumSurr / wSum) : -1e9;
-                tbl.hard2[t][col] = bestOf(eS, eH, eD, -1e9, eR);
-                tbl.hardNoSurr[t][col] = bestOf(eS, eH, eD, -1e9, -1e9);
+                tbl.hard2[t][col] = bestOf(eS, eH, eD, eT, eQ, -1e9, eR);
+                tbl.hardNoSurr[t][col] = bestOf(eS, eH, eD, eT, eQ, -1e9, -1e9);
                 tbl.hardNoDbl[t][col] = (eH > eS) ? Action::Hit : Action::Stand;
-                tbl.hardCode[t][col] = formatGridCode(tbl.hard2[t][col], eS, eH, -1e9);
+                tbl.hardCode[t][col] = formatGridCode(tbl.hard2[t][col], eS, eH, -1e9, anyFreeDbl, false);
+
+                if (rules_.freeSplitNoTens) {
+                    double fS = fSumStand / wSum;
+                    double fH = fSumHit / wSum;
+                    double fD = fDblValid ? (fSumDbl / wSum) : -1e9;
+                    tbl.freeHard2[t][col] = bestOf(fS, fH, fD, -1e9, -1e9, -1e9, -1e9);
+                    tbl.freeHardNoDbl[t][col] = (fH > fS) ? Action::Hit : Action::Stand;
+                    tbl.freeHardCode[t][col] = formatGridCode(tbl.freeHard2[t][col], fS, fH, -1e9, fDblValid, false);
+                }
             }
         }
 
@@ -2051,10 +2406,11 @@ Action CdEngine::basicStrategyAction(const Hand& playerHand, Rank dealerUp,
     if (ht.total == 21) return Action::Stand;
 
     const bool firstTwo = (playerHand.size() == 2);
-    const bool canSplit = isPair(playerHand) && (opts.splitsUsed < rules_.maxSplits) &&
-                          (!opts.isSplitHand || cardVal(playerHand[0]) != 1 || rules_.resplitAces);
+    const int pairVal = isPair(playerHand) ? cardVal(playerHand[0]) : 0;
+    const bool canSplit = (pairVal > 0) && canSplitPair(pairVal, opts.splitsUsed, opts.isSplitHand, rules_);
+    const bool splitAcesNoHit = (opts.isSplitHand && opts.splitOriginRank == R_ACE && !rules_.hitSplitAces);
 
-    if (opts.isSplitHand && opts.splitOriginRank == R_ACE && !rules_.hitSplitAces && !canSplit) {
+    if (splitAcesNoHit && !canSplit) {
         return Action::Stand;
     }
 
@@ -2064,17 +2420,24 @@ Action CdEngine::basicStrategyAction(const Hand& playerHand, Rank dealerUp,
     const int col = upValToCol(up);
     if (col < 0) return Action::None;
 
-    const bool canDouble = firstTwo && (!opts.isSplitHand ||
-                           (rules_.doubleAfterSplit && (opts.splitOriginRank != R_ACE || rules_.hitSplitAces)));
-    const bool canSurrender = !opts.isSplitHand && firstTwo && rules_.lateSurrender &&
+    const bool canDouble = canDoubleHand(ht.total, ht.isSoft, static_cast<int>(playerHand.size()),
+                                         opts.isSplitHand, splitAcesNoHit, opts.isFreeHand, rules_);
+    const bool canSurrender = !opts.isSplitHand && !opts.isFreeHand && firstTwo && rules_.lateSurrender &&
                               (!rules_.europeanNoHoleCard || dealerUp != R_ACE);
 
     if (canSplit) {
-        int pv = cardVal(playerHand[0]);
-        return opts.isSplitHand ? bs_.pairResplit[pv][col] : bs_.pairInitial[pv][col];
+        if (opts.isFreeHand) return bs_.freePairResplit[pairVal][col];
+        return opts.isSplitHand ? bs_.pairResplit[pairVal][col] : bs_.pairInitial[pairVal][col];
     }
 
     int t = std::clamp(ht.total, 4, 21);
+    if (opts.isFreeHand) {
+        if (ht.isSoft) {
+            return (firstTwo && canDouble) ? bs_.freeSoft2[t][col] : bs_.freeSoftNoDbl[t][col];
+        }
+        return (firstTwo && canDouble) ? bs_.freeHard2[t][col] : bs_.freeHardNoDbl[t][col];
+    }
+
     if (ht.isSoft) {
         if (firstTwo) {
             if (canSurrender && canDouble) return bs_.soft2[t][col];
@@ -2104,11 +2467,16 @@ std::string CdEngine::basicStrategyCode(const Hand& playerHand, Rank dealerUp,
     ensureBasicStrategy();
     const int col = upValToCol(cardVal(dealerUp));
     if (col < 0) return "—";
-    if (!opts.isSplitHand && isPair(playerHand) && rules_.maxSplits >= 1) {
+    if (!opts.isSplitHand && !opts.isFreeHand && isPair(playerHand) &&
+        canSplitPair(cardVal(playerHand[0]), opts.splitsUsed, false, rules_)) {
         return bs_.pairCode[cardVal(playerHand[0])][col];
     }
     auto ht = handTotal(playerHand);
     int t = std::clamp(ht.total, 4, 21);
+    if (opts.isFreeHand) {
+        if (ht.isSoft) return bs_.freeSoftCode[t][col];
+        return bs_.freeHardCode[t][col];
+    }
     if (ht.isSoft) return bs_.softCode[t][col];
     return bs_.hardCode[t][col];
 }
@@ -2118,6 +2486,7 @@ std::string CdEngine::basicStrategyCode(const Hand& playerHand, Rank dealerUp,
 // ---------------------------------------------------------------------------
 EvResult CdEngine::evaluate(const Hand& playerHand, Rank dealerUp, const HandOptions& opts) const {
     EvResult res{};
+    res.isFreeHand = opts.isFreeHand;
     Counts c = toValueCounts(deck_);
     int rem = deck_.totalRemaining();
     const double riskFrac = std::clamp(opts.riskBetFraction, 0.001, 0.25);
@@ -2125,8 +2494,8 @@ EvResult CdEngine::evaluate(const Hand& playerHand, Rank dealerUp, const HandOpt
         ? std::clamp(opts.insuranceRiskFraction, 0.001, 0.50)
         : riskFrac;
 
-    // Insurance is offered ONLY on the initial 2-card hand (never on 3+ cards or post-split hands).
-    if (dealerUp == R_ACE && rem > 0 && !opts.isSplitHand && playerHand.size() <= 2) {
+    // Insurance is offered ONLY on the initial 2-card hand (never on 3+ cards or post-split/free hands).
+    if (dealerUp == R_ACE && rem > 0 && !opts.isSplitHand && !opts.isFreeHand && playerHand.size() <= 2) {
         res.insuranceAvailable = true;
         res.dealerBjProb = static_cast<double>(c[10]) / rem;
         res.insuranceEv = 3.0 * res.dealerBjProb - 1.0;
@@ -2142,21 +2511,22 @@ EvResult CdEngine::evaluate(const Hand& playerHand, Rank dealerUp, const HandOpt
 
     auto ht = handTotal(playerHand);
     if (ht.total > 21) {
+        const double bustEv = opts.isFreeHand ? 0.0 : -1.0;
         res.best = Action::None;
-        res.bestEv = -1.0;
+        res.bestEv = bustEv;
         res.evMaxBest = Action::None;
-        res.evMaxBestEv = -1.0;
+        res.evMaxBestEv = bustEv;
         return res;
     }
 
     int upVal = cardVal(dealerUp);
     bool isCharlie = (rules_.sixCardCharlie && playerHand.size() >= 6);
-    bool isNaturalBj = (!opts.isSplitHand && playerHand.size() == 2 && ht.total == 21);
+    bool isNaturalBj = (!opts.isSplitHand && !opts.isFreeHand && playerHand.size() == 2 && ht.total == 21);
 
     if (isCharlie) {
         if (rules_.europeanNoHoleCard && (upVal == 1 || upVal == 10)) {
             DealerDist dFull = exactDealerDist(upVal, c, rem, rules_.dealerHitsSoft17, false, false);
-            EvVar sEv = standEvVar(ht.total, static_cast<int>(playerHand.size()), false, dFull, rules_);
+            EvVar sEv = standEvVar(ht.total, static_cast<int>(playerHand.size()), false, dFull, rules_, opts.isFreeHand);
             res.stand = sEv.ev;
             res.standVar = std::max(0.0, sEv.ex2 - sEv.ev * sEv.ev);
             res.bestEv = sEv.ev;
@@ -2217,12 +2587,14 @@ EvResult CdEngine::evaluate(const Hand& playerHand, Rank dealerUp, const HandOpt
     bool noDealerBj = !rules_.europeanNoHoleCard;
     DealerDist dRoot = exactDealerDist(upVal, c, rem, rules_.dealerHitsSoft17, noDealerBj, false);
 
-    EvVar evVarStand = standEvVar(ht.total, static_cast<int>(playerHand.size()), false, dRoot, rules_);
+    EvVar evVarStand = standEvVar(ht.total, static_cast<int>(playerHand.size()), false, dRoot, rules_, opts.isFreeHand);
     res.stand = evVarStand.ev;
     res.standVar = std::max(0.0, evVarStand.ex2 - evVarStand.ev * evVarStand.ev);
 
     EvVar evVarHit{-std::numeric_limits<double>::infinity(), 0.0, {}};
     EvVar evVarDouble{-std::numeric_limits<double>::infinity(), 0.0, {}};
+    EvVar evVarTriple{-std::numeric_limits<double>::infinity(), 0.0, {}};
+    EvVar evVarQuad{-std::numeric_limits<double>::infinity(), 0.0, {}};
     EvVar evVarSplit{-std::numeric_limits<double>::infinity(), 0.0, {}};
     EvVar evVarSurr{-std::numeric_limits<double>::infinity(), 0.0, {}};
 
@@ -2236,34 +2608,52 @@ EvResult CdEngine::evaluate(const Hand& playerHand, Rank dealerUp, const HandOpt
 
         evVarHit = hitEvVar(ht.total, ht.isSoft, static_cast<int>(playerHand.size()),
                             upVal, c, rem, rules_, noDealerBj, DealerEvalMode::Exact,
-                            &dRoot, nullptr, hitMemo, dealerByDrawn, drawn);
+                            &dRoot, nullptr, hitMemo, dealerByDrawn, drawn, 0, opts.isFreeHand);
         res.hit = evVarHit.ev;
         res.hitVar = std::max(0.0, evVarHit.ex2 - evVarHit.ev * evVarHit.ev);
 
-        bool canDouble = (playerHand.size() == 2) &&
-                         (!opts.isSplitHand ||
-                          (rules_.doubleAfterSplit && (opts.splitOriginRank != R_ACE || rules_.hitSplitAces)));
+        bool canDouble = canDoubleHand(ht.total, ht.isSoft, static_cast<int>(playerHand.size()),
+                                       opts.isSplitHand, splitAcesNoHit, opts.isFreeHand, rules_);
         if (canDouble) {
-            evVarDouble = doubleEvVar(ht.total, ht.isSoft, static_cast<int>(playerHand.size()),
-                                      upVal, c, rem, rules_, noDealerBj, DealerEvalMode::Exact,
-                                      &dRoot, nullptr, dealerByDrawn, drawn);
-            res.dbl = evVarDouble.ev;
-            res.dblVar = std::max(0.0, evVarDouble.ex2 - evVarDouble.ev * evVarDouble.ev);
+            if (isFreeDoubleHand(ht.total, ht.isSoft, static_cast<int>(playerHand.size()), rules_)) {
+                res.isFreeDouble = true;
+                evVarDouble = freeDoubleEvVar(ht.total, ht.isSoft, static_cast<int>(playerHand.size()),
+                                              upVal, c, rem, rules_, noDealerBj, DealerEvalMode::Exact,
+                                              &dRoot, nullptr, dealerByDrawn, drawn, opts.isFreeHand);
+                res.dbl = evVarDouble.ev;
+                res.dblVar = std::max(0.0, evVarDouble.ex2 - evVarDouble.ev * evVarDouble.ev);
+            } else {
+                EvVar s1 = oneCardStandEvVar(ht.total, ht.isSoft, static_cast<int>(playerHand.size()),
+                                             upVal, c, rem, rules_, noDealerBj, DealerEvalMode::Exact,
+                                             &dRoot, nullptr, dealerByDrawn, drawn);
+                evVarDouble = scalePaidMult(s1, 2);
+                res.dbl = evVarDouble.ev;
+                res.dblVar = std::max(0.0, evVarDouble.ex2 - evVarDouble.ev * evVarDouble.ev);
+                if (rules_.tripleQuadruple) {
+                    evVarTriple = scalePaidMult(s1, 3);
+                    res.triple = evVarTriple.ev;
+                    res.tripleVar = std::max(0.0, evVarTriple.ex2 - evVarTriple.ev * evVarTriple.ev);
+                    evVarQuad = scalePaidMult(s1, 4);
+                    res.quadruple = evVarQuad.ev;
+                    res.quadrupleVar = std::max(0.0, evVarQuad.ex2 - evVarQuad.ev * evVarQuad.ev);
+                }
+            }
         }
     }
 
-    bool canSplit = isPair(playerHand) && (opts.splitsUsed < rules_.maxSplits) &&
-                    (!opts.isSplitHand || cardVal(playerHand[0]) != 1 || rules_.resplitAces);
+    const int pairVal = isPair(playerHand) ? cardVal(playerHand[0]) : 0;
+    bool canSplit = (pairVal > 0) && canSplitPair(pairVal, opts.splitsUsed, opts.isSplitHand, rules_);
     if (canSplit) {
+        res.isFreeSplit = isFreeSplitPair(pairVal, rules_);
         int splitsRemaining = rules_.maxSplits - opts.splitsUsed;
-        evVarSplit = splitEvVar(cardVal(playerHand[0]), upVal, c, rem, rules_,
-                                noDealerBj, splitsRemaining, true, dRoot, nullptr);
+        evVarSplit = splitEvVar(pairVal, upVal, c, rem, rules_,
+                                noDealerBj, splitsRemaining, true, dRoot, nullptr, opts.isFreeHand);
         res.split = evVarSplit.ev;
         res.splitVar = std::max(0.0, evVarSplit.ex2 - evVarSplit.ev * evVarSplit.ev);
     }
 
-    bool canSurrender = !opts.isSplitHand && (playerHand.size() == 2) && rules_.lateSurrender &&
-                        (!rules_.europeanNoHoleCard || dealerUp != R_ACE);
+    bool canSurrender = !opts.isSplitHand && !opts.isFreeHand && (playerHand.size() == 2) &&
+                        rules_.lateSurrender && (!rules_.europeanNoHoleCard || dealerUp != R_ACE);
     if (canSurrender) {
         if (rules_.europeanNoHoleCard && upVal == 10 && rem > 0) {
             double pDealerBj = static_cast<double>(c[1]) / rem;
@@ -2283,10 +2673,12 @@ EvResult CdEngine::evaluate(const Hand& playerHand, Rank dealerUp, const HandOpt
 
     // Pick EV-maximizing action AND (if enabled) Risk-Averse action.
     struct Cand { Action a; EvVar v; };
-    Cand cands[5] = {
+    Cand cands[7] = {
         {Action::Stand, evVarStand},
         {Action::Hit, evVarHit},
         {Action::Double, evVarDouble},
+        {Action::Triple, evVarTriple},
+        {Action::Quadruple, evVarQuad},
         {Action::Split, evVarSplit},
         {Action::Surrender, evVarSurr}
     };
@@ -2346,8 +2738,8 @@ EvResult CdEngine::evaluate(const Hand& playerHand, Rank dealerUp, const HandOpt
             res.isDeviation = true;
             res.deviationGain = res.bestEv - basicEv;
             res.deviationNote = deviationLabel(ht.total, ht.isSoft, static_cast<int>(playerHand.size()),
-                                               canSplit, canSplit ? cardVal(playerHand[0]) : 0,
-                                               upVal, res.best, res.basicStrategy, rules_, false, res.evMaxBest);
+                                               canSplit, canSplit ? pairVal : 0,
+                                               upVal, res.best, res.basicStrategy, rules_, false, res.evMaxBest, opts.isFreeHand);
         } else if (isRaOverride && std::isfinite(basicEv)) {
             double basicCe = basicEv - 0.5 * riskFrac * basicVar;
             if (bestCe > basicCe + 1e-7) {
@@ -2355,8 +2747,8 @@ EvResult CdEngine::evaluate(const Hand& playerHand, Rank dealerUp, const HandOpt
                 res.isRiskAverseDeviation = true;
                 res.deviationGain = bestCe - basicCe;
                 res.deviationNote = deviationLabel(ht.total, ht.isSoft, static_cast<int>(playerHand.size()),
-                                                   canSplit, canSplit ? cardVal(playerHand[0]) : 0,
-                                                   upVal, res.best, res.basicStrategy, rules_, true, res.evMaxBest);
+                                                   canSplit, canSplit ? pairVal : 0,
+                                                   upVal, res.best, res.basicStrategy, rules_, true, res.evMaxBest, opts.isFreeHand);
             }
         }
     } else if (opts.riskAverse && res.best != res.evMaxBest && res.evMaxBest != Action::None) {
@@ -2591,7 +2983,7 @@ PreRoundMetrics CdEngine::preRoundMetrics(const BettingConfig& betting) const {
     const double bankroll = std::max(0.0, betting.bankroll);
     const double minBet = std::max(0.0, betting.minBet);
     const double maxBet = std::max(minBet, betting.maxBet);
-    const bool isInfinite = (rules_.preset == TablePreset::Infinite);
+    const bool isInfinite = isInfiniteFamilyPreset(rules_.preset);
     const int baseK = isInfinite ? 1 : std::clamp(betting.playerSeats, 1, 7);
     const int m = isInfinite ? 0 : std::clamp(betting.otherSeats, 0, 7 - baseK);
     const int availSeats = isInfinite ? 1 : (7 - m);
@@ -2909,7 +3301,7 @@ PlayAllProfile CdEngine::playAllProfile(const BettingConfig& betting) const {
     const double kellyFrac = std::clamp(betting.kellyFraction, 0.0, 1.0);
     const double pen = std::clamp(betting.penetration, 0.25, 0.90);
     const int D = std::max(1, rules_.decks);
-    const bool isInfinite = (rules_.preset == TablePreset::Infinite);
+    const bool isInfinite = isInfiniteFamilyPreset(rules_.preset);
     const int kSeats = isInfinite ? 1 : std::clamp(betting.playerSeats, 1, 7);
     const int mOther = isInfinite ? 0 : std::clamp(betting.otherSeats, 0, 7 - kSeats);
     const int availSeats = isInfinite ? 1 : (7 - mOther);
@@ -2935,7 +3327,8 @@ PlayAllProfile CdEngine::playAllProfile(const BettingConfig& betting) const {
 
     const int baseTotalSeats = baseKSeats + mOther;
     const double baseCardsPerRound = 2.7 * (1.0 + baseTotalSeats);
-    const double N0cards = 52.0 * D;
+    const double cpd = static_cast<double>(rules_.cardsPerDeck());
+    const double N0cards = cpd * D;
     const double maxDealt = pen * N0cards;
     const int fullNumRounds = std::max(1, static_cast<int>(std::ceil(maxDealt / baseCardsPerRound)));
     const double rhoFresh = std::clamp(freshShoeCov_ / std::max(0.5, freshShoeVar_), 0.0, 0.99);
@@ -2948,21 +3341,25 @@ PlayAllProfile CdEngine::playAllProfile(const BettingConfig& betting) const {
     out.avgActiveSeats = static_cast<double>(baseKSeats);
 
     // Exact calibrated full-rank CD edge response per +1 True Count unit (zero mode discontinuity!):
-    //   1-card exact EOR SD = 0.4550% (8D Infinite 6CC NDAS) vs 0.4688% (8D Classic DAS),
-    //   normalized by Hi-Lo step SD sqrt(10/13) = 0.87706 -> exact CD slope 0.519% (6CC) / 0.535% (Classic).
-    //   Exact Insurance gain above P(10) = 1/3 (TC = +3.33): ~0.080% per +1 TC above +3.33.
-    const double baseSlope = rules_.sixCardCharlie ? 0.00519 : 0.00535;
+    double baseSlope = rules_.sixCardCharlie ? 0.00519 : 0.00535;
+    if (rules_.tripleQuadruple && rules_.noNinesAndTens) {
+        baseSlope = 0.00585;  // Power BJ: 4x doubles amplify positive-count edge gain
+    } else if (rules_.dealerPush22) {
+        baseSlope = 0.00425;  // Free Bet BJ: Push 22 moderates high-TC dealer busts
+    }
     const double slope = (rules_.blackjackPayout >= 1.49) ? baseSlope : (baseSlope * 0.855);
     const double cdBonus = (D <= 2) ? 0.00022 : 0.00012;
+    const double insTcThresh = rules_.noNinesAndTens ? 4.80 : 3.33;
     const double insSlope = 0.00080;
 
     auto edgeAtTc = [&](double tc) -> double {
         double e = freshShoeEdge_ + slope * tc + cdBonus * tc * tc * 0.15;
-        if (tc > 3.33) e += insSlope * (tc - 3.33);
+        if (tc > insTcThresh) e += insSlope * (tc - insTcThresh);
         return e;
     };
     auto varAtTc = [&](double tc) -> double {
-        return std::max(0.9, freshShoeVar_ + 0.014 * tc);
+        const double vSlope = rules_.tripleQuadruple ? 0.045 : 0.014;
+        return std::max(0.9, freshShoeVar_ + vSlope * tc);
     };
 
     const bool wongInOnly = (betting.skipPolicy == SkipPolicy::WongInOnly);
@@ -2990,13 +3387,14 @@ PlayAllProfile CdEngine::playAllProfile(const BettingConfig& betting) const {
         std::array<std::array<double, kGH>, kNumRc> wHi{};
     };
 
+    const double stepVarPerCard = rules_.noNinesAndTens ? (10.0 / 11.0) : (10.0 / 13.0);
     std::vector<RoundGrid> rGrid(static_cast<size_t>(fullNumRounds));
     for (int r = 0; r < fullNumRounds; ++r) {
         double dealt = std::min(maxDealt, r * baseCardsPerRound);
         double rem = std::max(12.0, N0cards - dealt);
-        double dr = rem / 52.0;
+        double dr = rem / cpd;
         double mCards = std::min(baseCardsPerRound, std::max(1.0, rem - 1.0));
-        double stepVar = mCards * (10.0 / 13.0) * std::max(0.05, 1.0 - (mCards - 1.0) / std::max(1.0, rem - 1.0));
+        double stepVar = mCards * stepVarPerCard * std::max(0.05, 1.0 - (mCards - 1.0) / std::max(1.0, rem - 1.0));
         double stepSd = std::sqrt(stepVar);
 
         auto& rg = rGrid[static_cast<size_t>(r)];
@@ -3136,15 +3534,24 @@ PlayAllProfile CdEngine::playAllProfile(const BettingConfig& betting) const {
         static constexpr double kGLu[4] = {0.0694318442, 0.3300094782, 0.6699905218, 0.9305681558};
         static constexpr double kGLw[4] = {0.1739274226, 0.3260725774, 0.3260725774, 0.1739274226};
         constexpr double kInvSqrt2 = 0.7071067811865475244;
-        const double condSdFactor = std::sqrt(1.0 - kMainBustItEorCorr * kMainBustItEorCorr);
+        double sigmaBustFactor = 0.0;
+        double freshBustEvUse = kFreshBustItEv;
+        double corrMbUse = kMainBustItEorCorr;
+        if (rules_.noNinesAndTens) {
+            freshBustEvUse = -0.052893;
+            corrMbUse = -0.1973;
+        }
+        const double bust1dSdUse = rules_.noNinesAndTens ? 0.020311 : kBustItEor1dSd;
+        const double condSdFactor = std::sqrt(1.0 - corrMbUse * corrMbUse);
         bustItBuckets.reserve(static_cast<size_t>(fullNumRounds * 40));
 
         for (int r = 1; r < fullNumRounds; ++r) {
             double dealt = std::min(maxDealt, r * baseCardsPerRound);
             double rem = std::max(12.0, N0cards - dealt);
-            double sigmaBust = kBustItEor1dSd * std::sqrt((51.0 * 51.0 * dealt) / (rem * (N0cards - 1.0)));
+            double sigmaBust = bust1dSdUse * std::sqrt(((cpd - 1.0) * (cpd - 1.0) * dealt) / (rem * (N0cards - 1.0)));
+            (void)sigmaBustFactor;
             if (sigmaBust < 1e-5) continue;
-            double rcVar = std::max(1.0, dealt * (10.0 / 13.0) * (rem / (N0cards - 1.0)));
+            double rcVar = std::max(1.0, dealt * stepVarPerCard * (rem / (N0cards - 1.0)));
             double rcSd = std::sqrt(rcVar);
             double sdS = sigmaBust * condSdFactor;
 
@@ -3158,7 +3565,7 @@ PlayAllProfile CdEngine::playAllProfile(const BettingConfig& betting) const {
                 if (mPlay <= 1e-12 && mSkip <= 1e-12) continue;
 
                 double zM = static_cast<double>(ri - kMaxRc) / rcSd;
-                double muS = kFreshBustItEv + kMainBustItEorCorr * sigmaBust * zM;
+                double muS = freshBustEvUse + corrMbUse * sigmaBust * zM;
                 double a = -muS / sdS;
                 double pPos = 0.5 * std::erfc(a * kInvSqrt2);
                 if (pPos < 1e-5) continue;
@@ -3605,7 +4012,8 @@ ComputedSuitModel buildSuitModel(int D,
                                  const std::array<bj::RankSuitState, bj::R_COUNT>& rankSuits,
                                  const std::array<int, 4>& shoeExact,
                                  int shoeBlack,
-                                 int shoeRed) {
+                                 int shoeRed,
+                                 int ranksPerSuit = 13) {
     ComputedSuitModel m{};
     const double baseP2Same = (4 * D > 1) ? static_cast<double>(D - 1) / (4 * D - 1) : 0.0;
     const double baseP2Col  = (4 * D > 1) ? static_cast<double>(D) / (4 * D - 1) : 0.0;
@@ -3660,7 +4068,7 @@ ComputedSuitModel buildSuitModel(int D,
         std::array<int, 4> capS{};
         std::array<int, 4> U{};
         for (int s = 0; s < 4; ++s) {
-            capS[s] = std::max(0, 13 * D - perRankExact[s]);
+            capS[s] = std::max(0, ranksPerSuit * D - perRankExact[s]);
             U[s] = std::clamp(capS[s] - shoeExact[s], 0, capS[s]);
         }
         const int unclaimedB = std::max(0, U[0] + U[1] - perRankB);
@@ -3757,8 +4165,9 @@ ComputedSuitModel buildSuitModel(int D,
         }
 
         const auto& rs = rankSuits[r];
+        const int rankPerSuitCap = (ranksPerSuit == 11 && (r == bj::R_9 || r == bj::R_10)) ? 0 : D;
         std::array<int, 4> u{};
-        for (int s = 0; s < 4; ++s) u[s] = std::max(0, D - rs.exactDealt[s]);
+        for (int s = 0; s < 4; ++s) u[s] = std::max(0, rankPerSuitCap - rs.exactDealt[s]);
         const int uB = u[0] + u[1];
         const int uR = u[2] + u[3];
         const int poolB = std::clamp(uB - rs.blackDealt, 0, uB);
@@ -3818,9 +4227,10 @@ ComputedSuitModel buildSuitModel(int D,
 
 SuitTelemetry CdEngine::suitTelemetry() const {
     const int D = std::max(1, rules_.decks);
+    const int rps = rules_.ranksPerSuit();
     const int N = deck_.totalRemaining();
     ComputedSuitModel m = buildSuitModel(D, rankSuits_, shoeSuits_.exactDealt,
-                                         shoeSuits_.blackDealt, shoeSuits_.redDealt);
+                                         shoeSuits_.blackDealt, shoeSuits_.redDealt, rps);
 
     SuitTelemetry st{};
     st.active = m.active;
@@ -3832,7 +4242,7 @@ SuitTelemetry CdEngine::suitTelemetry() const {
     st.dealtRedOnly = m.totRedOnly;
 
     std::array<int, 4> U{};
-    for (int s = 0; s < 4; ++s) U[s] = std::max(0, 13 * D - m.totExact[s]);
+    for (int s = 0; s < 4; ++s) U[s] = std::max(0, rps * D - m.totExact[s]);
 
     // Track each suit's remaining count independently (13*D - exactDealt[s]).
     // Any color-only observations (R/B fallback) split 50/50 within their color
@@ -3926,8 +4336,9 @@ SuitTelemetry CdEngine::suitTelemetry() const {
         st.rankDealtExact[r] = rs.exactDealt;
         st.rankExact[r] = (rs.blackDealt == 0 && rs.redDealt == 0 && rs.unknownDealt == 0);
 
+        const int rankPerSuitCap = rules_.maxPerRank(static_cast<Rank>(r)) / 4;
         std::array<int, 4> u{};
-        for (int s = 0; s < 4; ++s) u[s] = std::max(0, D - rs.exactDealt[s]);
+        for (int s = 0; s < 4; ++s) u[s] = std::max(0, rankPerSuitCap - rs.exactDealt[s]);
         const int uB = u[0] + u[1];
         const int uR = u[2] + u[3];
         const int poolB = std::clamp(uB - rs.blackDealt, 0, uB);
@@ -4033,10 +4444,16 @@ inline double crraDeriv2(double M, double gamma) {
 }
 
 // 8-state Bust It net profit per unit wagered:
-//   0: Loss (-1), 1: Push/PlayerBJ (0), 2..7: 3c..8+c Bust (+1, +2, +9, +50, +100, +250)
-static constexpr std::array<double, 8> kBustNetPayoff = {
+//   0: Loss (-1), 1: Push/PlayerBJ (0), 2..7: 3c..8+c Bust
+static constexpr std::array<double, 8> kBustNetPayoffStd = {
     -1.0, 0.0, 1.0, 2.0, 9.0, 50.0, 100.0, 250.0
 };
+static constexpr std::array<double, 8> kBustNetPayoffPower = {
+    -1.0, 0.0, 1.0, 2.0, 8.0, 25.0, 100.0, 250.0
+};
+inline const std::array<double, 8>& bustNetPayoffForRules(const bj::Rules& r) {
+    return r.noNinesAndTens ? kBustNetPayoffPower : kBustNetPayoffStd;
+}
 
 struct JointState {
     double p = 0.0;
@@ -4254,13 +4671,25 @@ void CdEngine::ensureSideBetBase(Rank dealerUp, bool needMainCov) const {
     }
 
     SideBetResults sb{};
-    const bool isInfinite = (rules_.preset == TablePreset::Infinite);
+    const bool isInfinite = isInfiniteFamilyPreset(rules_.preset);
     const int D = std::max(1, rules_.decks);
+    const int rps = rules_.ranksPerSuit();
 
     const ComputedSuitModel sm = buildSuitModel(D, rankSuits_, shoeSuits_.exactDealt,
-                                                shoeSuits_.blackDealt, shoeSuits_.redDealt);
+                                                shoeSuits_.blackDealt, shoeSuits_.redDealt, rps);
 
-    // 1. Any Pair (25:1 suited, 8:1 unsuited) & Perfect Pairs (25:1, 12:1, 6:1)
+    const bool isPowerPay = rules_.noNinesAndTens;
+    const double apPaySuit   = isPowerPay ? 20.0 : 25.0;
+    const double apPayUnsuit = isPowerPay ? 7.0  : 8.0;
+    const double p21PayFl    = 5.0;
+    const double p21PayStr   = isPowerPay ? 8.0  : 10.0;
+    const double p21PayTr    = isPowerPay ? 25.0 : 30.0;
+    const double p21PaySf    = isPowerPay ? 35.0 : 40.0;
+    const double p21PaySt    = 100.0;
+    const auto& bustNetPay   = bustNetPayoffForRules(rules_);
+
+    // 1. Any Pair (Evo Infinite/FreeBet: 25:1/8:1 -> 95.90% RTP; Power 44c: 20:1/7:1 -> 96.58% RTP)
+    //    & Perfect Pairs (Classic: 25:1, 12:1, 6:1 -> 95.90% RTP)
     sb.anyPair.id = "anyPair";
     sb.anyPair.name = "Any Pair";
     sb.anyPair.applicable = isInfinite;
@@ -4286,14 +4715,16 @@ void CdEngine::ensureSideBetBase(Rank dealerUp, bool needMainCov) const {
         sb.pairProbMixed = pMixed;
 
         const double pUnsuited = pColored + pMixed;
-        const double retAP = pSuited * 26.0 + pUnsuited * 9.0;
-        const double ret2AP = pSuited * 26.0 * 26.0 + pUnsuited * 9.0 * 9.0;
+        const double retSuit = apPaySuit + 1.0;
+        const double retUnsuit = apPayUnsuit + 1.0;
+        const double retAP = pSuited * retSuit + pUnsuited * retUnsuit;
+        const double ret2AP = pSuited * retSuit * retSuit + pUnsuited * retUnsuit * retUnsuit;
         sb.anyPair.winProb = pWin;
         sb.anyPair.ev = retAP - 1.0;
         sb.anyPair.variance = std::max(0.01, ret2AP - retAP * retAP);
         sb.anyPair.profitable = (sb.anyPair.ev > 0.0);
         sb.anyPair.quadFullKelly = (sb.anyPair.ev > 0.0) ? (sb.anyPair.ev / sb.anyPair.variance) : 0.0;
-        DiscreteOutcome apOut[3] = {{pLose, -1.0}, {pUnsuited, 8.0}, {pSuited, 25.0}};
+        DiscreteOutcome apOut[3] = {{pLose, -1.0}, {pUnsuited, apPayUnsuit}, {pSuited, apPaySuit}};
         sb.anyPair.exactFullKelly = exactDiscreteKelly(apOut, 3);
 
         const double retPP = pSuited * 26.0 + pColored * 13.0 + pMixed * 7.0;
@@ -4386,24 +4817,27 @@ void CdEngine::ensureSideBetBase(Rank dealerUp, bool needMainCov) const {
                     const double p = ways / total3;
                     const bool isStr = (a < b && b < c && isStraightRanks(a, b, c));
 
-                    // 21+3 marginals
+                    // 21+3 marginals (Std: 100/40/30/10/5 -> 96.30%; Power 44c: 100/35/25/8/5 -> 96.09%)
                     if (a == b && b == c) {
                         win21 += p;
                         p21St += p * pFlush;
                         p21Tr += p * (1.0 - pFlush);
-                        ret21 += p * (pFlush * 101.0 + (1.0 - pFlush) * 31.0);
-                        ret2_21 += p * (pFlush * 101.0 * 101.0 + (1.0 - pFlush) * 31.0 * 31.0);
+                        const double rSt = p21PaySt + 1.0, rTr = p21PayTr + 1.0;
+                        ret21 += p * (pFlush * rSt + (1.0 - pFlush) * rTr);
+                        ret2_21 += p * (pFlush * rSt * rSt + (1.0 - pFlush) * rTr * rTr);
                     } else if (isStr) {
                         win21 += p;
                         p21Sf += p * pFlush;
                         p21Str += p * (1.0 - pFlush);
-                        ret21 += p * (pFlush * 41.0 + (1.0 - pFlush) * 11.0);
-                        ret2_21 += p * (pFlush * 41.0 * 41.0 + (1.0 - pFlush) * 11.0 * 11.0);
+                        const double rSf = p21PaySf + 1.0, rStr = p21PayStr + 1.0;
+                        ret21 += p * (pFlush * rSf + (1.0 - pFlush) * rStr);
+                        ret2_21 += p * (pFlush * rSf * rSf + (1.0 - pFlush) * rStr * rStr);
                     } else if (pFlush > 0.0) {
                         win21 += p * pFlush;
                         p21Fl += p * pFlush;
-                        ret21 += p * pFlush * 6.0;
-                        ret2_21 += p * pFlush * 36.0;
+                        const double rFl = p21PayFl + 1.0;
+                        ret21 += p * pFlush * rFl;
+                        ret2_21 += p * pFlush * rFl * rFl;
                     }
 
                     // Hot 3 marginals
@@ -4499,7 +4933,7 @@ void CdEngine::ensureSideBetBase(Rank dealerUp, bool needMainCov) const {
         {
             DiscreteOutcome o21[6] = {
                 {std::max(0.0, 1.0 - win21), -1.0},
-                {p21Fl, 5.0}, {p21Str, 10.0}, {p21Tr, 30.0}, {p21Sf, 40.0}, {p21St, 100.0}
+                {p21Fl, p21PayFl}, {p21Str, p21PayStr}, {p21Tr, p21PayTr}, {p21Sf, p21PaySf}, {p21St, p21PaySt}
             };
             sb.twentyOnePlus3.exactFullKelly = exactDiscreteKelly(o21, 6);
         }
@@ -4516,7 +4950,7 @@ void CdEngine::ensureSideBetBase(Rank dealerUp, bool needMainCov) const {
         sb.hot3Prob21Suited = pH3_21s;
         sb.hot3Prob21 = pH3_21u + pH3_21s;
         sb.hot3Prob777 = pH3_777;
-        sb.hot3FuelDensityDelta = static_cast<double>(deck_.remaining[R_7] + deck_.remaining[R_ACE]) / N - (2.0 / 13.0);
+        sb.hot3FuelDensityDelta = static_cast<double>(deck_.remaining[R_7] + deck_.remaining[R_ACE]) / N - (2.0 / rps);
         {
             DiscreteOutcome oH3[6] = {
                 {std::max(0.0, 1.0 - winH3), -1.0},
@@ -4526,10 +4960,10 @@ void CdEngine::ensureSideBetBase(Rank dealerUp, bool needMainCov) const {
         }
 
         // Compact non-zero joint 3-card slots & compute exact live pairwise + Main covariances!
-        static constexpr double kPairApPay[4] = {-1.0, 8.0, 8.0, 25.0};
+        const double kPairApPay[4] = {-1.0, apPayUnsuit, apPayUnsuit, apPaySuit};
         static constexpr double kPairPpPay[4] = {-1.0, 6.0, 12.0, 25.0};
         static constexpr double kH3Pay[6]     = {-1.0, 1.0, 2.0, 4.0, 20.0, 100.0};
-        static constexpr double k21Pay[6]     = {-1.0, 5.0, 10.0, 30.0, 40.0, 100.0};
+        const double k21Pay[6]     = {-1.0, p21PayFl, p21PayStr, p21PayTr, p21PaySf, p21PaySt};
 
         double ePair21 = 0.0, eH3_21 = 0.0, ePairH3 = 0.0;
         double eMainAp = 0.0, eMainPp = 0.0, eMainH3 = 0.0, eMain21 = 0.0;
@@ -4584,9 +5018,11 @@ void CdEngine::ensureSideBetBase(Rank dealerUp, bool needMainCov) const {
         }
     }
 
-    // 3. Bust It (Evolution Infinite BJ: 3c 1:1, 4c 2:1, 5c 9:1, 6c 50:1, 7c 100:1, 8+ 250:1)
+    // 3. Bust It (Std: 3c 1:1, 4c 2:1, 5c 9:1, 6c 50:1, 7c 100:1, 8+ 250:1 -> 94.12% RTP;
+    //             Power 44c: 3c 1:1, 4c 2:1, 5c 8:1, 6c 25:1, 7c 100:1, 8+ 250:1 -> 94.71% RTP)
     // Exact Player-Blackjack Push rule + exact 8-state discrete Kelly + exact live Cov(Main, BustIt)
-    static constexpr double BUST_RETURN[9] = {0, 0, 0, 2.0, 3.0, 10.0, 51.0, 101.0, 251.0};
+    double BUST_RETURN[9] = {0.0, 0.0, 0.0};
+    for (int kc = 3; kc <= 8; ++kc) BUST_RETURN[kc] = bustNetPay[kc - 1] + 1.0;
     sb.bustIt.id = "bustIt";
     sb.bustIt.name = "Bust It";
     sb.bustIt.applicable = isInfinite;
@@ -4673,7 +5109,7 @@ void CdEngine::ensureSideBetBase(Rank dealerUp, bool needMainCov) const {
         sb.bustProb7c = byAdj[7];
         sb.bustProb8Plus = byAdj[8];
         sb.bustProb6Plus = byAdj[6] + byAdj[7] + byAdj[8];
-        sb.bustLowDensityDelta = static_cast<double>(deck_.remaining[R_ACE] + deck_.remaining[R_2] + deck_.remaining[R_3]) / N - (3.0 / 13.0);
+        sb.bustLowDensityDelta = static_cast<double>(deck_.remaining[R_ACE] + deck_.remaining[R_2] + deck_.remaining[R_3]) / N - (3.0 / rps);
 
         double sumWinP = 0.0;
         for (int kc = 3; kc <= 8; ++kc) {
@@ -4684,7 +5120,7 @@ void CdEngine::ensureSideBetBase(Rank dealerUp, bool needMainCov) const {
         cachedBustProbs_[0] = std::max(0.0, 1.0 - pPlayerBj - sumWinP);
 
         DiscreteOutcome bOut[8];
-        for (int s = 0; s < 8; ++s) bOut[s] = {cachedBustProbs_[s], kBustNetPayoff[s]};
+        for (int s = 0; s < 8; ++s) bOut[s] = {cachedBustProbs_[s], bustNetPay[s]};
         sb.bustIt.exactFullKelly = exactDiscreteKelly(bOut, 8);
 
         if (hasMainCov) {
@@ -4787,7 +5223,7 @@ SideBetResults CdEngine::sideBets(Rank dealerUp, const BettingConfig& betting,
     ensureSideBetBase(dealerUp, N >= 12);
     SideBetResults sb = cachedSideBets_;
 
-    const bool isInfinite = (rules_.preset == TablePreset::Infinite);
+    const bool isInfinite = isInfiniteFamilyPreset(rules_.preset);
     const double bankroll = std::max(0.0, betting.bankroll);
     const double minBet = std::max(0.0, betting.minBet);
     const double maxBet = std::max(minBet, betting.maxBet);
@@ -4910,6 +5346,7 @@ SideBetResults CdEngine::sideBets(Rank dealerUp, const BettingConfig& betting,
 
     // Helper: build exact joint states for any subset of active side bets
     // Bet type codes: 0=Pair(AP/PP), 1=Hot3, 2=21+3, 3=BustIt
+    const auto& bustNetPayLive = bustNetPayoffForRules(rules_);
     auto buildJointStates = [&](const std::array<int, 4>& types, int K,
                                 double bSeat, double bTot, double mVar) -> std::vector<JointState> {
         bool has3 = false, hasBust = false;
@@ -4966,7 +5403,7 @@ SideBetResults CdEngine::sideBets(Rank dealerUp, const BettingConfig& betting,
             for (int t = 0; t < 8; ++t) {
                 if (cachedBustProbs_[t] <= 1e-15) continue;
                 std::array<double, 4> xs{};
-                for (int i = 0; i < K; ++i) xs[i] = kBustNetPayoff[t];
+                for (int i = 0; i < K; ++i) xs[i] = bustNetPayLive[t];
                 double muCond = muM + bSeat * (cachedBustMainEv_[t] - cachedPreRoundEv_);
                 pushSplit(cachedBustProbs_[t], muCond, sigRes, xs);
             }
@@ -4990,7 +5427,7 @@ SideBetResults CdEngine::sideBets(Rank dealerUp, const BettingConfig& betting,
                     if (q <= 1e-15) continue;
                     std::array<double, 4> xs{};
                     for (int i = 0; i < K; ++i) {
-                        xs[i] = (types[i] == 3) ? kBustNetPayoff[t] : val3(o, types[i]);
+                        xs[i] = (types[i] == 3) ? bustNetPayLive[t] : val3(o, types[i]);
                     }
                     double muCond = muM + dm3 + bSeat * (cachedBustMainEv_[t] - cachedPreRoundEv_);
                     pushSplit(o.prob * q, muCond, sigRes, xs);
@@ -5374,6 +5811,15 @@ StrategyGrid CdEngine::strategyGrid(bool riskAverse, double riskBetFraction,
         Rank upRank = kDealerCols[col];
         int upVal = cardVal(upRank);
         auto ht = handTotal(h);
+        const int pairVal = isPair(h) ? cardVal(h[0]) : 0;
+
+        // In Power Blackjack (noNinesAndTens), physical 9s do not exist: Dealer 9, A,9, and 9,9 never occur
+        if (rules_.noNinesAndTens &&
+            (upVal == 9 || pairVal == 9 || (ht.isSoft && ht.total == 20))) {
+            cell.code = "—";
+            cell.basicCode = "—";
+            return cell;
+        }
 
         Counts c = cBase;
         int rem = remBase;
@@ -5425,23 +5871,41 @@ StrategyGrid CdEngine::strategyGrid(bool riskAverse, double riskBetFraction,
 
         const DealerDist& dCol = *dColPtr;
 
-        // Pass 1: Depth-1 Exact (exact 1st-card dealer update for Hit, Double, AND Split!)
-        EvVar evStand = standEvVar(ht.total, 2, false, dCol, rules_);
+        // Pass 1: Depth-1 Exact (exact 1st-card dealer update for Hit, Double/Triple/Quad, AND Split!)
+        EvVar evStand = standEvVar(ht.total, 2, false, dCol, rules_, false);
         FastMap<EvVar> hm(256);
         FastMap<DealerDist> dummy(16);
         std::array<int, 11> drawn{};
         EvVar evHit = hitEvVar(ht.total, ht.isSoft, 2, upVal, c, rem, rules_, noDealerBj,
                                DealerEvalMode::AfterFirstCard, &dCol, dAfter1Ptr,
-                               hm, dummy, drawn);
-        EvVar evDbl = doubleEvVar(ht.total, ht.isSoft, 2, upVal, c, rem, rules_, noDealerBj,
-                                  DealerEvalMode::AfterFirstCard, &dCol, dAfter1Ptr,
-                                  dummy, drawn);
+                               hm, dummy, drawn, 0, false);
+        EvVar evDbl{-std::numeric_limits<double>::infinity(), 0.0, {}};
+        EvVar evTriple{-std::numeric_limits<double>::infinity(), 0.0, {}};
+        EvVar evQuad{-std::numeric_limits<double>::infinity(), 0.0, {}};
+        const bool freeDbl = isFreeDoubleHand(ht.total, ht.isSoft, 2, rules_);
+        if (canDoubleHand(ht.total, ht.isSoft, 2, false, false, false, rules_)) {
+            if (freeDbl) {
+                evDbl = freeDoubleEvVar(ht.total, ht.isSoft, 2, upVal, c, rem, rules_, noDealerBj,
+                                        DealerEvalMode::AfterFirstCard, &dCol, dAfter1Ptr,
+                                        dummy, drawn, false);
+            } else {
+                EvVar s1 = oneCardStandEvVar(ht.total, ht.isSoft, 2, upVal, c, rem, rules_, noDealerBj,
+                                             DealerEvalMode::AfterFirstCard, &dCol, dAfter1Ptr,
+                                             dummy, drawn);
+                evDbl = scalePaidMult(s1, 2);
+                if (rules_.tripleQuadruple) {
+                    evTriple = scalePaidMult(s1, 3);
+                    evQuad = scalePaidMult(s1, 4);
+                }
+            }
+        }
 
         EvVar evSplit{-std::numeric_limits<double>::infinity(), 0.0, {}};
-        const bool pairAllowed = isPair(h) && rules_.maxSplits >= 1;
+        const bool pairAllowed = (pairVal > 0) && canSplitPair(pairVal, 0, false, rules_);
+        const bool freeSpl = pairAllowed && isFreeSplitPair(pairVal, rules_);
         if (pairAllowed) {
-            evSplit = splitEvVar(cardVal(h[0]), upVal, c, rem, rules_, noDealerBj,
-                                 rules_.maxSplits, false, dCol, dAfter1Ptr);
+            evSplit = splitEvVar(pairVal, upVal, c, rem, rules_, noDealerBj,
+                                 rules_.maxSplits, false, dCol, dAfter1Ptr, false);
         }
 
         EvVar evSurr{-std::numeric_limits<double>::infinity(), 0.0, {}};
@@ -5468,8 +5932,9 @@ StrategyGrid CdEngine::strategyGrid(bool riskAverse, double riskBetFraction,
         };
 
         auto findTopTwoGap = [&]() -> double {
-            double scores[5] = {
+            double scores[7] = {
                 scoreCand(evStand), scoreCand(evHit), scoreCand(evDbl),
+                scoreCand(evTriple), scoreCand(evQuad),
                 scoreCand(evSplit), scoreCand(evSurr)
             };
             double first = -1e18, second = -1e18;
@@ -5480,8 +5945,7 @@ StrategyGrid CdEngine::strategyGrid(bool riskAverse, double riskBetFraction,
             return first - second;
         };
 
-        // Pass 2: Adaptive Exact Upgrade for borderline cells (< 0.5% primary gap OR
-        // < 0.5% Hit-vs-Stand EV or RA-CE gap so 3+ card Rh/Rs and D/Ds fallbacks are 100% exact!)
+        // Pass 2: Adaptive Exact Upgrade for borderline cells
         const double initGap = findTopTwoGap();
         if (initGap < 0.005 || std::fabs(evHit.ev - evStand.ev) < 0.005 ||
             (riskAverse && std::fabs(scoreCand(evHit) - scoreCand(evStand)) < 0.005) ||
@@ -5491,7 +5955,7 @@ StrategyGrid CdEngine::strategyGrid(bool riskAverse, double riskBetFraction,
             if (!preDeal) {
                 evHit = hitEvVar(ht.total, ht.isSoft, 2, upVal, c, rem, rules_, noDealerBj,
                                  DealerEvalMode::Exact, &dCol, nullptr,
-                                 exactHm, postDealExactCache[col], exactDrawn);
+                                 exactHm, postDealExactCache[col], exactDrawn, 0, false);
             } else {
                 FastMap<DealerDist> exactDealerMap(512);
                 exactDealerMap.insert(0ULL, dCol);
@@ -5503,19 +5967,21 @@ StrategyGrid CdEngine::strategyGrid(bool riskAverse, double riskBetFraction,
                 }
                 evHit = hitEvVar(ht.total, ht.isSoft, 2, upVal, c, rem, rules_, noDealerBj,
                                  DealerEvalMode::Exact, &dCol, nullptr,
-                                 exactHm, exactDealerMap, exactDrawn);
+                                 exactHm, exactDealerMap, exactDrawn, 0, false);
             }
             if (pairAllowed && rules_.maxSplits == 1) {
-                evSplit = splitEvVar(cardVal(h[0]), upVal, c, rem, rules_, noDealerBj,
-                                     rules_.maxSplits, true, dCol, dAfter1Ptr);
+                evSplit = splitEvVar(pairVal, upVal, c, rem, rules_, noDealerBj,
+                                     rules_.maxSplits, true, dCol, dAfter1Ptr, false);
             }
         }
 
         struct Cand { Action a; EvVar v; };
-        Cand cands[5] = {
+        Cand cands[7] = {
             {Action::Stand, evStand},
             {Action::Hit, evHit},
             {Action::Double, evDbl},
+            {Action::Triple, evTriple},
+            {Action::Quadruple, evQuad},
             {Action::Split, evSplit},
             {Action::Surrender, evSurr}
         };
@@ -5542,7 +6008,7 @@ StrategyGrid CdEngine::strategyGrid(bool riskAverse, double riskBetFraction,
         const double hScore = scoreCand(evHit);
         const double pScore = scoreCand(evSplit);
         cell.hitStandMargin = evStand.ev - evHit.ev;
-        cell.code = formatGridCode(cell.best, sScore, hScore, pScore);
+        cell.code = formatGridCode(cell.best, sScore, hScore, pScore, freeDbl, freeSpl);
         cell.basic = basicStrategyAction(h, upRank);
         cell.basicCode = basicStrategyCode(h, upRank);
 
@@ -5659,14 +6125,30 @@ StrategyGrid CdEngine::strategyGrid(bool riskAverse, double riskBetFraction,
                         altRem[v]--; cAlt[v]++;
                     }
                 }
-                EvVar aS = standEvVar(ht.total, 2, false, dAlt, rules_);
+                EvVar aS = standEvVar(ht.total, 2, false, dAlt, rules_, false);
                 FastMap<EvVar> aHm(128);
                 FastMap<DealerDist> aDum(16);
                 std::array<int, 11> aDr{};
                 EvVar aH = hitEvVar(ht.total, false, 2, upVal, cAlt, remAlt, rules_, noDealerBj,
-                                    DealerEvalMode::AfterFirstCard, &dAlt, &dAlt1, aHm, aDum, aDr);
-                EvVar aD = doubleEvVar(ht.total, false, 2, upVal, cAlt, remAlt, rules_, noDealerBj,
-                                       DealerEvalMode::AfterFirstCard, &dAlt, &dAlt1, aDum, aDr);
+                                    DealerEvalMode::AfterFirstCard, &dAlt, &dAlt1, aHm, aDum, aDr, 0, false);
+                EvVar aD{-std::numeric_limits<double>::infinity(), 0.0, {}};
+                EvVar aT{-std::numeric_limits<double>::infinity(), 0.0, {}};
+                EvVar aQ{-std::numeric_limits<double>::infinity(), 0.0, {}};
+                const bool altFreeDbl = isFreeDoubleHand(ht.total, false, 2, rules_);
+                if (canDoubleHand(ht.total, false, 2, false, false, false, rules_)) {
+                    if (altFreeDbl) {
+                        aD = freeDoubleEvVar(ht.total, false, 2, upVal, cAlt, remAlt, rules_, noDealerBj,
+                                             DealerEvalMode::AfterFirstCard, &dAlt, &dAlt1, aDum, aDr, false);
+                    } else {
+                        EvVar as1 = oneCardStandEvVar(ht.total, false, 2, upVal, cAlt, remAlt, rules_, noDealerBj,
+                                                      DealerEvalMode::AfterFirstCard, &dAlt, &dAlt1, aDum, aDr);
+                        aD = scalePaidMult(as1, 2);
+                        if (rules_.tripleQuadruple) {
+                            aT = scalePaidMult(as1, 3);
+                            aQ = scalePaidMult(as1, 4);
+                        }
+                    }
+                }
                 EvVar aR{-std::numeric_limits<double>::infinity(), 0.0, {}};
                 if (rules_.lateSurrender && (!rules_.europeanNoHoleCard || upRank != R_ACE)) {
                     if (rules_.europeanNoHoleCard && upVal == 10 && remAlt > 0) {
@@ -5676,7 +6158,7 @@ StrategyGrid CdEngine::strategyGrid(bool riskAverse, double riskBetFraction,
                         aR.ev = -0.5; aR.ex2 = 0.25;
                     }
                 }
-                double aScores[4] = {scoreCand(aS), scoreCand(aH), scoreCand(aD), scoreCand(aR)};
+                double aScores[6] = {scoreCand(aS), scoreCand(aH), scoreCand(aD), scoreCand(aT), scoreCand(aQ), scoreCand(aR)};
                 double a1 = -1e18, a2 = -1e18;
                 for (double sc : aScores) {
                     if (sc > a1) { a2 = a1; a1 = sc; }
@@ -5694,9 +6176,12 @@ StrategyGrid CdEngine::strategyGrid(bool riskAverse, double riskBetFraction,
                         exDr[v] = 0;
                     }
                     aH = hitEvVar(ht.total, false, 2, upVal, cAlt, remAlt, rules_, noDealerBj,
-                                  DealerEvalMode::Exact, &dAlt, nullptr, exHm, exD, exDr);
+                                  DealerEvalMode::Exact, &dAlt, nullptr, exHm, exD, exDr, 0, false);
                 }
-                Cand aCands[4] = {{Action::Stand, aS}, {Action::Hit, aH}, {Action::Double, aD}, {Action::Surrender, aR}};
+                Cand aCands[6] = {
+                    {Action::Stand, aS}, {Action::Hit, aH}, {Action::Double, aD},
+                    {Action::Triple, aT}, {Action::Quadruple, aQ}, {Action::Surrender, aR}
+                };
                 Action altBest = Action::Stand;
                 double altBestCe = -1e18, altBestEv = -1e18;
                 Action altEvMax = Action::Stand;
@@ -5708,7 +6193,7 @@ StrategyGrid CdEngine::strategyGrid(bool riskAverse, double riskBetFraction,
                     if (sc > altBestCe) { altBestCe = sc; altBest = ac.a; altBestEv = ac.v.ev; }
                 }
                 if (altBest != cell.best) {
-                    std::string altCode = formatGridCode(altBest, scoreCand(aS), scoreCand(aH), -1e9);
+                    std::string altCode = formatGridCode(altBest, scoreCand(aS), scoreCand(aH), -1e9, altFreeDbl, false);
                     std::string compLbl = std::to_string(b) + "+" + std::to_string(a);
                     std::string splitTag = "CD Split: " + compLbl + " → " + altCode;
                     if (cell.note.empty()) cell.note = splitTag;
@@ -5747,8 +6232,8 @@ StrategyGrid CdEngine::strategyGrid(bool riskAverse, double riskBetFraction,
     struct RowDef { const char* label; Rank r1; Rank r2; };
     static const RowDef kHardRows[12] = {
         {"<=7", R_2, R_5}, {"8", R_6, R_2}, {"9", R_7, R_2}, {"10", R_6, R_4},
-        {"11", R_6, R_5}, {"12", R_10, R_2}, {"13", R_10, R_3}, {"14", R_10, R_4},
-        {"15", R_10, R_5}, {"16", R_10, R_6}, {"17", R_10, R_7}, {"18+", R_10, R_8}
+        {"11", R_6, R_5}, {"12", R_K, R_2}, {"13", R_K, R_3}, {"14", R_K, R_4},
+        {"15", R_K, R_5}, {"16", R_K, R_6}, {"17", R_K, R_7}, {"18+", R_K, R_8}
     };
     static const RowDef kSoftRows[8] = {
         {"A,2", R_ACE, R_2}, {"A,3", R_ACE, R_3}, {"A,4", R_ACE, R_4}, {"A,5", R_ACE, R_5},
@@ -5757,7 +6242,7 @@ StrategyGrid CdEngine::strategyGrid(bool riskAverse, double riskBetFraction,
     static const RowDef kPairRows[10] = {
         {"2,2", R_2, R_2}, {"3,3", R_3, R_3}, {"4,4", R_4, R_4}, {"5,5", R_5, R_5},
         {"6,6", R_6, R_6}, {"7,7", R_7, R_7}, {"8,8", R_8, R_8}, {"9,9", R_9, R_9},
-        {"10,10", R_10, R_10}, {"A,A", R_ACE, R_ACE}
+        {"10,10", R_K, R_K}, {"A,A", R_ACE, R_ACE}
     };
 
     auto buildGroup = [&](const RowDef* defs, size_t count, std::vector<GridRow>& out) {
@@ -5776,6 +6261,197 @@ StrategyGrid CdEngine::strategyGrid(bool riskAverse, double riskBetFraction,
     buildGroup(kHardRows, 12, grid.hard);
     buildGroup(kSoftRows, 8, grid.soft);
     buildGroup(kPairRows, 10, grid.pairs);
+
+    // Live Post-Free-Split Free-Hand Strategy Grid & Deviations (Free Bet Blackjack mode)
+    if (rules_.freeSplitNoTens) {
+        static const RowDef kFreeHandRows[] = {
+            {"Free 9",   R_7, R_2},
+            {"Free 10",  R_6, R_4},
+            {"Free 11",  R_6, R_5},
+            {"Free 12",  R_K, R_2},
+            {"Free 13",  R_K, R_3},
+            {"Free 14",  R_K, R_4},
+            {"Free 15",  R_K, R_5},
+            {"Free 16",  R_K, R_6},
+            {"Free 17",  R_K, R_7},
+            {"Free A,5", R_ACE, R_5},
+            {"Free A,6", R_ACE, R_6},
+            {"Free A,7", R_ACE, R_7},
+            {"Free A,8", R_ACE, R_8},
+        };
+        HandOptions freeOpts{};
+        freeOpts.isSplitHand = true;
+        freeOpts.isFreeHand = true;
+        freeOpts.splitsUsed = rules_.maxSplits; // post-split terminal free hand
+
+        auto evalFreeCell = [&](const RowDef& def, size_t col) -> GridCell {
+            GridCell cell{};
+            Rank upRank = kDealerCols[col];
+            int upVal = cardVal(upRank);
+            Hand h{def.r1, def.r2};
+            auto ht = handTotal(h);
+
+            Counts c = cBase;
+            int rem = remBase;
+            std::array<int, 11> cellRemoved{};
+            if (preDeal) {
+                int v1 = cardVal(def.r1), v2 = cardVal(def.r2);
+                bool ok = true;
+                if (c[upVal] > 0) { c[upVal]--; rem--; } else ok = false;
+                if (ok && c[v1] > 0) { c[v1]--; rem--; cellRemoved[v1]++; } else ok = false;
+                if (ok && c[v2] > 0) { c[v2]--; rem--; cellRemoved[v2]++; } else ok = false;
+                if (!ok) { c = cBase; rem = remBase; cellRemoved.fill(0); }
+            }
+
+            DealerDist dColLocal;
+            std::array<DealerDist, 11> dAfter1Local{};
+            const DealerDist* dColPtr = nullptr;
+            const std::array<DealerDist, 11>* dAfter1Ptr = nullptr;
+            if (!preDeal) {
+                dColPtr = &dByCol[col];
+                dAfter1Ptr = &dColAfter1[col];
+            } else {
+                auto getPreD = [&](int curRem) -> DealerDist {
+                    uint64_t k = packDrawnKey(cellRemoved);
+                    if (auto* f = preDealCache[col].find(k)) return *f;
+                    DealerDist d = exactDealerDist(upVal, c, curRem, rules_.dealerHitsSoft17, noDealerBj, false);
+                    preDealCache[col].insert(k, d);
+                    return d;
+                };
+                dColLocal = getPreD(rem);
+                if (canPlayerDraw(c, rem, upVal, noDealerBj)) {
+                    for (int v = 1; v <= 10; ++v) {
+                        if (c[v] <= 0) continue;
+                        c[v]--; cellRemoved[v]++;
+                        dAfter1Local[v] = getPreD(rem - 1);
+                        cellRemoved[v]--; c[v]++;
+                    }
+                }
+                dColPtr = &dColLocal;
+                dAfter1Ptr = &dAfter1Local;
+            }
+            const DealerDist& dCol = *dColPtr;
+
+            auto scoreCand = [&](const EvVar& v) -> double {
+                if (!std::isfinite(v.ev)) return -std::numeric_limits<double>::infinity();
+                if (!riskAverse) return v.ev;
+                double var = std::max(0.0, v.ex2 - v.ev * v.ev);
+                return v.ev - 0.5 * riskFrac * var;
+            };
+
+            EvVar evStand = standEvVar(ht.total, 2, false, dCol, rules_, true);
+            FastMap<EvVar> hm(128);
+            FastMap<DealerDist> dummy(16);
+            std::array<int, 11> drawn{};
+            EvVar evHit = hitEvVar(ht.total, ht.isSoft, 2, upVal, c, rem, rules_, noDealerBj,
+                                   DealerEvalMode::AfterFirstCard, &dCol, dAfter1Ptr,
+                                   hm, dummy, drawn, 0, true);
+            EvVar evDbl{-std::numeric_limits<double>::infinity(), 0.0, {}};
+            const bool freeDbl = isFreeDoubleHand(ht.total, ht.isSoft, 2, rules_);
+            if (canDoubleHand(ht.total, ht.isSoft, 2, true, false, true, rules_) && freeDbl) {
+                evDbl = freeDoubleEvVar(ht.total, ht.isSoft, 2, upVal, c, rem, rules_, noDealerBj,
+                                        DealerEvalMode::AfterFirstCard, &dCol, dAfter1Ptr,
+                                        dummy, drawn, true);
+            }
+
+            if (std::fabs(evHit.ev - evStand.ev) < 0.005 ||
+                (riskAverse && std::fabs(scoreCand(evHit) - scoreCand(evStand)) < 0.005)) {
+                FastMap<EvVar> exactHm(256);
+                std::array<int, 11> exDr{};
+                if (!preDeal) {
+                    evHit = hitEvVar(ht.total, ht.isSoft, 2, upVal, c, rem, rules_, noDealerBj,
+                                     DealerEvalMode::Exact, &dCol, nullptr,
+                                     exactHm, postDealExactCache[col], exDr, 0, true);
+                } else {
+                    FastMap<DealerDist> exD(256);
+                    exD.insert(0ULL, dCol);
+                    for (int v = 1; v <= 10; ++v) {
+                        if (c[v] <= 0) continue;
+                        exDr[v] = 1;
+                        exD.insert(packDrawnKey(exDr), (*dAfter1Ptr)[v]);
+                        exDr[v] = 0;
+                    }
+                    evHit = hitEvVar(ht.total, ht.isSoft, 2, upVal, c, rem, rules_, noDealerBj,
+                                     DealerEvalMode::Exact, &dCol, nullptr,
+                                     exactHm, exD, exDr, 0, true);
+                }
+            }
+
+            struct Cand { Action a; EvVar v; };
+            Cand cands[3] = {{Action::Stand, evStand}, {Action::Hit, evHit}, {Action::Double, evDbl}};
+            double bestCe = -std::numeric_limits<double>::infinity();
+            Action evMaxBest = Action::None;
+            double evMaxBestEv = -std::numeric_limits<double>::infinity();
+            for (const auto& cand : cands) {
+                if (!std::isfinite(cand.v.ev)) continue;
+                if (cand.v.ev > evMaxBestEv) { evMaxBestEv = cand.v.ev; evMaxBest = cand.a; }
+                double ce = scoreCand(cand.v);
+                if (ce > bestCe) { bestCe = ce; cell.best = cand.a; cell.bestEv = cand.v.ev; }
+            }
+
+            const double sSc = scoreCand(evStand);
+            const double hSc = scoreCand(evHit);
+            cell.hitStandMargin = evStand.ev - evHit.ev;
+            cell.code = formatGridCode(cell.best, sSc, hSc, -1e9, freeDbl, false);
+            cell.basic = basicStrategyAction(h, upRank, freeOpts);
+            cell.basicCode = basicStrategyCode(h, upRank, freeOpts);
+
+            bool primaryDiff = (cell.best != Action::None && cell.basic != Action::None && cell.best != cell.basic);
+            bool fallbackDiff = (!primaryDiff && !cell.basicCode.empty() && cell.basicCode != "—" && cell.code != cell.basicCode);
+            if (primaryDiff) {
+                double basicEv = -std::numeric_limits<double>::infinity();
+                double basicCe = -std::numeric_limits<double>::infinity();
+                for (const auto& cand : cands) {
+                    if (cand.a == cell.basic) { basicEv = cand.v.ev; basicCe = scoreCand(cand.v); break; }
+                }
+                bool isRaOverride = riskAverse && (cell.best != evMaxBest);
+                if (std::isfinite(basicEv) && cell.bestEv > basicEv + 1e-6) {
+                    cell.isDeviation = true;
+                    cell.evGain = cell.bestEv - basicEv;
+                    cell.note = deviationLabel(ht.total, ht.isSoft, 2, false, 0, upVal,
+                                               cell.best, cell.basic, rules_, false, evMaxBest, true);
+                } else if (isRaOverride && std::isfinite(basicCe) && bestCe > basicCe + 1e-6) {
+                    cell.isDeviation = true;
+                    cell.isRiskAverseDev = true;
+                    cell.evGain = bestCe - basicCe;
+                    cell.note = deviationLabel(ht.total, ht.isSoft, 2, false, 0, upVal,
+                                               cell.best, cell.basic, rules_, true, evMaxBest, true);
+                }
+            } else if (fallbackDiff) {
+                double scoreDiff = std::fabs(sSc - hSc);
+                if (scoreDiff > 1e-5) {
+                    cell.isDeviation = true;
+                    Action fbAct = (sSc > hSc) ? Action::Stand : Action::Hit;
+                    Action fbBasic = (fbAct == Action::Stand) ? Action::Hit : Action::Stand;
+                    cell.evGain = std::fabs(evStand.ev - evHit.ev);
+                    cell.note = "Free-Hand 3+ Card Fallback: " + cell.code + " vs " + cell.basicCode + " (" +
+                                deviationLabel(ht.total, ht.isSoft, 3, false, 0, upVal,
+                                               fbAct, fbBasic, rules_, false, fbAct, true) + ")";
+                }
+            }
+
+            if (cell.isDeviation) {
+                ++grid.deviationCount;
+                ++grid.freeHandDeviationCount;
+                grid.activeDeviations.push_back(ActiveDeviation{
+                    def.label, kColLabels[col], cell.code, cell.basicCode,
+                    cell.evGain, cell.note, cell.isRiskAverseDev,
+                    cell.isRiskAverseDev ? "ra" : "free_hand"
+                });
+            }
+            return cell;
+        };
+
+        grid.freeHand.reserve(sizeof(kFreeHandRows) / sizeof(kFreeHandRows[0]));
+        for (const auto& def : kFreeHandRows) {
+            GridRow row;
+            row.label = def.label;
+            for (size_t col = 0; col < 10; ++col) {
+                row.cells[col] = evalFreeCell(def, col);
+            }
+            grid.freeHand.push_back(std::move(row));
+        }
+    }
 
     // Live 4-Card & 5-Card 6-Card Charlie rows (Infinite Blackjack / 6CC mode only)
     if (rules_.sixCardCharlie) {
@@ -5803,6 +6479,11 @@ StrategyGrid CdEngine::strategyGrid(bool riskAverse, double riskBetFraction,
             GridCell cell{};
             Rank upRank = kDealerCols[col];
             int upVal = cardVal(upRank);
+            if (rules_.noNinesAndTens && upVal == 9) {
+                cell.code = "—";
+                cell.basicCode = "—";
+                return cell;
+            }
             auto ht = handTotal(def.cards);
             int pCards = static_cast<int>(def.cards.size());
 

@@ -666,8 +666,37 @@ async function testServerPersistence(serverUrl) {
         const summary = JSON.parse((await httpReq(serverUrl, 'GET', '/api/scanner/models')).body.toString());
         assert.strictEqual(summary.infinite.inboxCount, 2);
         assert.strictEqual(summary.classic.inboxCount, 0, 'Classic inbox strictly isolated from Infinite');
+
+        // 5. Third-party ONNX binary/meta storage, YOLO frame export & vendored WASM MIME type
+        const fakeOnnx = Buffer.from('ONNX_FAKE_HEADER_' + '0123456789ABCDEF'.repeat(8));
+        const oPut = await httpReq(serverUrl, 'PUT', '/api/scanner/classic/onnx/model.onnx', fakeOnnx, 'application/octet-stream');
+        assert.strictEqual(oPut.status, 200, 'ONNX binary PUT succeeds');
+        const mPut = await httpReq(serverUrl, 'PUT', '/api/scanner/classic/onnx/meta', JSON.stringify({ mode: 'corner-52', inputW: 640, inputH: 320 }));
+        assert.strictEqual(mPut.status, 200, 'ONNX meta PUT succeeds');
+
+        const oStatus = JSON.parse((await httpReq(serverUrl, 'GET', '/api/scanner/classic/onnx')).body.toString());
+        assert.strictEqual(oStatus.hasOnnx, true, 'ONNX status reports hasOnnx=true');
+        assert.strictEqual(oStatus.onnxBytes, fakeOnnx.length, 'ONNX byte length matches');
+        assert.strictEqual(oStatus.meta && oStatus.meta.mode, 'corner-52', 'ONNX meta round-tripped');
+
+        const oBin = await httpReq(serverUrl, 'GET', '/api/scanner/classic/onnx/model.onnx');
+        assert.strictEqual(oBin.status, 200);
+        assert(oBin.body.equals(fakeOnnx), 'ONNX binary stream round-tripped byte-for-byte');
+
+        const yfPutImg = await httpReq(serverUrl, 'PUT', '/api/scanner/classic/yolo-frames/test_frame_1.png', fakePng, 'image/png');
+        const yfPutTxt = await httpReq(serverUrl, 'PUT', '/api/scanner/classic/yolo-frames/test_frame_1.txt', '0 0.5 0.5 0.1 0.1\n', 'text/plain');
+        assert.strictEqual(yfPutImg.status, 200);
+        assert.strictEqual(yfPutTxt.status, 200);
+        const yfList = JSON.parse((await httpReq(serverUrl, 'GET', '/api/scanner/classic/yolo-frames')).body.toString());
+        assert(yfList.files.includes('test_frame_1.png') && yfList.imageCount >= 1, 'YOLO frame listed cleanly');
+
+        const wasmRes = await httpReq(serverUrl, 'GET', '/vendor/ort/ort.webgpu.min.js');
+        assert.strictEqual(wasmRes.status, 200, 'Vendored onnxruntime-web bundle served by C++ server');
     } finally {
         // Restore original configs & active profile and remove temporary test files
+        await httpReq(serverUrl, 'DELETE', '/api/scanner/classic/onnx').catch(() => {});
+        await httpReq(serverUrl, 'DELETE', '/api/scanner/classic/yolo-frames/test_frame_1.png').catch(() => {});
+        await httpReq(serverUrl, 'DELETE', '/api/scanner/classic/yolo-frames/test_frame_1.txt').catch(() => {});
         await httpReq(serverUrl, 'DELETE', '/api/scanner/infinite/profiles/test_prof_1').catch(() => {});
         await httpReq(serverUrl, 'DELETE', '/api/scanner/infinite/patches/test_patch_1.png').catch(() => {});
         await httpReq(serverUrl, 'DELETE', '/api/scanner/infinite/inbox').catch(() => {});
@@ -4381,6 +4410,166 @@ function testClassic7ZeroShadowPilesAndFlushDealerFans(ctx) {
     console.log('  [PASS] Classic 7-Seat zero-shadow concave-notch/mixed-color/flush-pile splitting, ink-valley dealer fans & barcode/felt-text immunity verified');
 }
 
+function testClassic7OnnxYoloIntegration(ctx) {
+    const { clsCfg, hydratedCls } = ctx;
+
+    // 1. Class-label normalizer across Roboflow / Ultralytics / verbose third-party naming conventions
+    assert.strictEqual(M.DEFAULT_YOLO_52_CLASSES.length, 52, 'DEFAULT_YOLO_52_CLASSES has 52 cards');
+    assert.deepStrictEqual(M.normalizeCardClassName('10C'), { kind: 'card', rank: '10', suit: 'C', color: 'B', inverted: false });
+    assert.deepStrictEqual(M.normalizeCardClassName('tc'), { kind: 'card', rank: '10', suit: 'C', color: 'B', inverted: false });
+    assert.deepStrictEqual(M.normalizeCardClassName('KH'), { kind: 'card', rank: 'K', suit: 'H', color: 'R', inverted: false });
+    assert.deepStrictEqual(M.normalizeCardClassName('Ace of Spades'), { kind: 'card', rank: 'A', suit: 'S', color: 'B', inverted: false });
+    assert.deepStrictEqual(M.normalizeCardClassName('queen-diamonds'), { kind: 'card', rank: 'Q', suit: 'D', color: 'R', inverted: false });
+    assert.deepStrictEqual(M.normalizeCardClassName('7♥'), { kind: 'card', rank: '7', suit: 'H', color: 'R', inverted: false });
+    assert.deepStrictEqual(M.normalizeCardClassName('s10'), { kind: 'card', rank: '10', suit: 'S', color: 'B', inverted: false });
+    assert.strictEqual(M.normalizeCardClassName('card_back').kind, 'back');
+    assert.strictEqual(M.normalizeCardClassName('card').kind, 'generic');
+    assert.strictEqual(M.normalizeCardClassName('card_inverted').inverted, true);
+
+    // 2. Rectangular letterbox RGBA -> NCHW Float32 [1, 3, 320, 640]
+    const srcW = 320, srcH = 100;
+    const dummyRgba = createRgba(srcW, srcH, [255, 128, 0]);
+    const lb = M.letterboxRgbaToNchw(dummyRgba, srcW, srcH, 640, 320, 114);
+    assert.deepStrictEqual(lb.dims, [1, 3, 320, 640]);
+    assert.strictEqual(lb.scale, 2);
+    assert.strictEqual(lb.padX, 0);
+    assert.strictEqual(lb.padY, 60);
+    // Center pixel at (320, 160) should be pure orange [1.0, ~0.502, 0.0]
+    const midOff = 160 * 640 + 320;
+    const plane = 640 * 320;
+    assert(Math.abs(lb.data[midOff] - 1.0) < 0.02, 'R channel preserved in letterbox');
+    assert(Math.abs(lb.data[plane + midOff] - 128 / 255) < 0.02, 'G channel preserved in letterbox');
+    assert(Math.abs(lb.data[2 * plane + midOff]) < 0.02, 'B channel preserved in letterbox');
+    // Top letterbox padding pixel at (10, 10) should be padVal 114/255
+    assert(Math.abs(lb.data[10 * 640 + 10] - 114 / 255) < 0.01, 'Top letterbox padding = 114/255');
+
+    // 3. YOLOv8/YOLO11 [1, 4+53, N] tensor decode + NMS + card_back suppression + un-letterbox
+    const numAnchors = 4;
+    const stride = 4 + 53; // 52 cards + card_back (idx 52)
+    const yoloBuf = new Float32Array(stride * numAnchors);
+    const setAnchor = (aIdx, cx, cy, bw, bh, clsId, score) => {
+        yoloBuf[0 * numAnchors + aIdx] = cx;
+        yoloBuf[1 * numAnchors + aIdx] = cy;
+        yoloBuf[2 * numAnchors + aIdx] = bw;
+        yoloBuf[3 * numAnchors + aIdx] = bh;
+        yoloBuf[(4 + clsId) * numAnchors + aIdx] = score;
+    };
+    const cidKS = M.DEFAULT_YOLO_52_CLASSES.indexOf('KS');
+    const cid5H = M.DEFAULT_YOLO_52_CLASSES.indexOf('5H');
+    // Anchor 0: K♠ at src (100, 50, w=30, h=24) -> in letterboxed 640x320: cx=200, cy=160, w=60, h=48
+    setAnchor(0, 200, 160, 60, 48, cidKS, 0.91);
+    // Anchor 1: Duplicate slightly shifted K♠ (should be suppressed by NMS!)
+    setAnchor(1, 204, 162, 60, 48, cidKS, 0.68);
+    // Anchor 2: 5♥ at src (160, 45, w=30, h=24) -> cx=320, cy=150, w=60, h=48
+    setAnchor(2, 320, 150, 60, 48, cid5H, 0.87);
+    // Anchor 3: face-down dealer card_back (idx 52) -> must be dropped cleanly!
+    setAnchor(3, 460, 150, 60, 48, 52, 0.95);
+
+    const decoded = M.decodeYoloTensor(yoloBuf, [1, stride, numAnchors], {
+        mode: 'box-52', layout: 'yolov8', classes: M.DEFAULT_YOLO_52_CLASSES.concat(['card_back'])
+    }, lb, srcW, srcH, { confThresh: 0.35, iouThresh: 0.45 });
+    assert.strictEqual(decoded.length, 2, `Expected 2 cards after NMS & card_back drop (got ${decoded.length})`);
+    assert.strictEqual(decoded[0].cls.rank + decoded[0].cls.suit, 'KS');
+    assert(Math.abs(decoded[0].box.x - 85) <= 1 && Math.abs(decoded[0].box.y - 38) <= 1, `Un-letterboxed K♠ box exact (${JSON.stringify(decoded[0].box)})`);
+    assert.strictEqual(decoded[1].cls.rank + decoded[1].cls.suit, '5H');
+
+    // 4. YOLO-OBB [1, 5+2, N] angle decoding & baked-NMS [1, K, 6] decoding
+    const obbBuf = new Float32Array(7 * 1);
+    obbBuf[0] = 200; obbBuf[1] = 160; obbBuf[2] = 60; obbBuf[3] = 48; obbBuf[4] = 0.88; obbBuf[5] = 0.02; obbBuf[6] = 0.35;
+    const obbDets = M.decodeYoloTensor(obbBuf, [1, 7, 1], { mode: 'obb-hybrid', isObb: true, classes: ['card', 'card_back'] }, lb, srcW, srcH);
+    assert.strictEqual(obbDets.length, 1);
+    assert(Math.abs(obbDets[0].angleRad - 0.35) < 1e-4, 'OBB angleRad decoded accurately');
+
+    const nmsBuf = new Float32Array([170, 136, 230, 184, 0.92, cidKS]);
+    const nmsDets = M.decodeYoloTensor(nmsBuf, [1, 1, 6], { mode: 'box-52', layout: 'nms', classes: M.DEFAULT_YOLO_52_CLASSES }, lb, srcW, srcH);
+    assert.strictEqual(nmsDets.length, 1);
+    assert.strictEqual(nmsDets[0].cls.rank + nmsDets[0].cls.suit, 'KS');
+
+    // 5. Dual-corner merger (`corner-52`): merges 2 diagonal corners of ONE card, preserves 3 corners of a stacked PAIR!
+    const mkCorner = (x, y, r, s, conf) => ({
+        box: { x, y, w: 14, h: 16 },
+        conf,
+        classId: M.DEFAULT_YOLO_52_CLASSES.indexOf(r + s),
+        angleRad: 0,
+        cls: M.normalizeCardClassName(r + s)
+    });
+    const singleTwoCorners = [mkCorner(80, 40, 'K', 'S', 0.80), mkCorner(102, 58, 'K', 'S', 0.75)];
+    const mergedSingle = M.mergeDualCornerDetections(singleTwoCorners, 32, 36, 640, false);
+    assert.strictEqual(mergedSingle.length, 1, '2 opposite corners of single uncovered K♠ merge into 1 card');
+    assert(mergedSingle[0].conf > 0.90, `Combined dual-corner confidence boosted (got ${mergedSingle[0].conf.toFixed(3)})`);
+
+    // Stacked pair [4♠, 4♠]: bottom 4♠ exposes 1 corner, top 4♠ exposes 2 corners = 3 corners -> MUST yield 2 cards!
+    const stackedPairCorners = [
+        mkCorner(80, 72, '4', 'S', 0.82), // bottom 4♠ exposed corner
+        mkCorner(84, 42, '4', 'S', 0.88), // top 4♠ TL corner
+        mkCorner(102, 56, '4', 'S', 0.84) // top 4♠ BR corner
+    ];
+    const mergedPair = M.mergeDualCornerDetections(stackedPairCorners, 32, 36, 640, false);
+    assert.strictEqual(mergedPair.length, 2, `Stacked pair [4♠,4♠] (3 corners) must remain 2 distinct cards (got ${mergedPair.length})`);
+
+    // 6. Hybrid mode (`onnx-hybrid`): external tight YOLO boxes classified via trained Classic 7 MLP+Prototype model
+    {
+        const s1 = renderClassicRotatedCardScene(180, 140, 62, 70, 44, 60, 'K', 'S', 12);
+        const s2 = renderClassicRotatedCardScene(180, 140, 126, 70, 44, 60, '5', 'H', 12);
+        // Composite both non-overlapping tilted cards onto one felt canvas
+        const scene = new Uint8ClampedArray(s1.scene);
+        for (let p = 0; p < 180 * 140; p++) {
+            const i = p * 4;
+            if (s2.scene[i] > 80 || s2.scene[i + 1] > 140 || s2.scene[i + 2] > 80) {
+                scene[i] = s2.scene[i]; scene[i + 1] = s2.scene[i + 1]; scene[i + 2] = s2.scene[i + 2]; scene[i + 3] = 255;
+            }
+        }
+        const extBoxes = [
+            { box: s1.box, conf: 0.94, angleRad: (12 * Math.PI) / 180, cls: { kind: 'generic' } },
+            { box: s2.box, conf: 0.91, angleRad: (12 * Math.PI) / 180, cls: { kind: 'generic' } }
+        ];
+        const hybridCards = M.classifyClassicExternalBoxes(scene, 180, 140, 960, 720, extBoxes, hydratedCls, clsCfg, { isDealerFelt: false });
+        assert.strictEqual(hybridCards.length, 2, `onnx-hybrid must classify both external YOLO boxes (got ${hybridCards.length})`);
+        const tags = hybridCards.map(c => c.rank + c.suit).sort();
+        assert.deepStrictEqual(tags, ['5H', 'KS'], `onnx-hybrid exact cards expected ['5H','KS'], got ${JSON.stringify(tags)}`);
+    }
+
+    // 7. Classic 7 Tracker ONNX path (`shouldRunDetector` motion gate + `stepZoneWithDetections` 2-frame consensus & 0 dups)
+    {
+        const trCfg = M.mergeConfig('classic', { visionBackend: 'onnx-52' });
+        trCfg.tracker.confirmFrames = 2;
+        const tr = M.createClassicSeatTracker(() => trCfg, () => hydratedCls);
+        const felt = createRgba(240, 120, [28, 72, 46]);
+        const cardFrame = new Uint8ClampedArray(felt);
+        drawInfiniteCard(cardFrame, 240, 120, 90, 36, 40, 50, 'Q', 'D', 240);
+        // Frame 1 (motion jump from empty -> card): shouldRunDetector returns run=false
+        const g0 = tr.shouldRunDetector('playerArc', felt, 240, 120, 100);
+        assert.strictEqual(g0.run, false, 'Empty felt must not run ONNX');
+        const g1 = tr.shouldRunDetector('playerArc', cardFrame, 240, 120, 200);
+        assert.strictEqual(g1.run, false, 'Motion transition frame must gate ONNX');
+        const g2 = tr.shouldRunDetector('playerArc', cardFrame, 240, 120, 300);
+        assert.strictEqual(g2.run, false, 'Settling frame 1 of 2 must still gate ONNX');
+        const g3 = tr.shouldRunDetector('playerArc', cardFrame, 240, 120, 400);
+        assert.strictEqual(g3.run, true, 'Settled card frame must trigger ONNX');
+
+        const detGhost = M.buildClassicDetectionsFromYolo52(cardFrame, 240, 120, 825, 462, [mkCorner(20, 20, '2', 'C', 0.60)], trCfg, {});
+        const detReal = M.buildClassicDetectionsFromYolo52(cardFrame, 240, 120, 825, 462, [{
+            box: { x: 90, y: 36, w: 40, h: 50 }, conf: 0.92, classId: 0, angleRad: 0, cls: M.normalizeCardClassName('QD')
+        }], trCfg, {});
+
+        // Frame A: Real QD (vote 1) + 1-frame transient ghost 2C (vote 1) -> neither emits yet!
+        const rA = tr.stepZoneWithDetections('playerArc', cardFrame, 240, 120, detReal.concat(detGhost), 400, { solidCount: g3.solidCount });
+        assert.strictEqual(rA.emitted.length, 0, '1-frame detections wait for 2-frame consensus');
+        // Frame B: Real QD confirmed (vote 2), ghost vanished -> ONLY QD emits!
+        const rB = tr.stepZoneWithDetections('playerArc', cardFrame, 240, 120, detReal, 500, { solidCount: g3.solidCount });
+        assert.strictEqual(rB.emitted.length, 1, 'Confirmed 2-frame QD emits once');
+        assert.strictEqual(rB.emitted[0].rank + rB.emitted[0].suit, 'QD');
+        // Frame C: Slightly nudged QD box -> 0 duplicates!
+        const detNudged = M.buildClassicDetectionsFromYolo52(cardFrame, 240, 120, 825, 462, [{
+            box: { x: 93, y: 38, w: 40, h: 50 }, conf: 0.90, classId: 0, angleRad: 0, cls: M.normalizeCardClassName('QD')
+        }], trCfg, {});
+        const rC = tr.stepZoneWithDetections('playerArc', cardFrame, 240, 120, detNudged, 700, { solidCount: g3.solidCount });
+        assert.strictEqual(rC.emitted.length, 0, 'Nudged QD must emit 0 duplicates');
+    }
+
+    console.log('  [PASS] Classic 7 ONNX/YOLO decode (v8/11/OBB/NMS), dual-corner pair merge, hybrid MLP classification & motion-gated 2-frame tracker verified');
+}
+
 async function main() {
     console.log('=== Running Scanner Vision, ML, Anti-Duplicate & Persistence Suite ===');
     testExportsAndFeatureExtraction();
@@ -4396,6 +4585,7 @@ async function main() {
     testClassic7Chroma420RedInkAndTiltTraining();
     testClassic7TightPilesAndDealerShadowRecognition(ctx);
     testClassic7ZeroShadowPilesAndFlushDealerFans(ctx);
+    testClassic7OnnxYoloIntegration(ctx);
     await testBackgroundLiveFrameBridge();
 
     const srvArgIdx = process.argv.indexOf('--server-url');

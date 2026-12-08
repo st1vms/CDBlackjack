@@ -2281,6 +2281,306 @@ int main() {
               "Exact snipe accepts SKIP override when €1 main + Bust It yields net +EV and positive CRRA growth");
     }
 
+    // =========================================================================
+    // 25. Evolution Power Blackjack (44-card 8D, 2x/3x/4x incl. DAS, CD Deviations)
+    // =========================================================================
+    {
+        std::cout << "\n[25] Evolution Power Blackjack (8D No 9s/10s, 2x/3x/4x & CD Deviations)\n";
+        CdEngine pwr(Rules::powerPreset());
+        BettingConfig cfg{5000.0, 0.25, 5.0, 100.0, 0.50, 1, 0};
+
+        // A. 44-card deck structure, 0-sum balanced count, and R_9/R_10 rejection
+        check(pwr.deck().totalRemaining() == 352, "Power BJ fresh 8D shoe has 352 cards (44/deck)");
+        check(pwr.deck().remaining[R_9] == 0 && pwr.deck().remaining[R_10] == 0,
+              "Power BJ fresh shoe has zero 9s and zero 10s");
+        check(pwr.deck().remaining[R_J] == 32 && pwr.deck().remaining[R_Q] == 32 &&
+              pwr.deck().remaining[R_K] == 32,
+              "Power BJ retains 32 Jacks, 32 Queens, and 32 Kings (96 ten-value cards)");
+        check(!pwr.recordCard(R_9) && !pwr.recordCard(R_10),
+              "Power BJ rejects recording R_9 and R_10");
+        check(pwr.runningCount() == 0 && std::abs(pwr.decksRemaining() - 8.0) < 1e-9,
+              "Power BJ fresh shoe has RC == 0 and decksRemaining == 8.0 (44c/deck)");
+        {
+            int sumTag = 0;
+            for (int r = R_ACE; r < R_COUNT; ++r) {
+                sumTag += pwr.deck().remaining[r] * hiLoTag(static_cast<Rank>(r), true);
+            }
+            check(sumTag == 0, "Power BJ 44-card Hi-Lo tags (with 8 = -1) are strictly 0-sum balanced");
+        }
+
+        // B. Published Evolution Power Blackjack fresh-shoe RTP (~98.80%, edge ~ -1.20%)
+        auto pmPwr = pwr.preRoundMetrics(cfg);
+        std::cout << std::fixed << std::setprecision(4)
+                  << "  [Sec25] Power BJ Fresh 8D Base Edge: " << pmPwr.edge * 100.0
+                  << "% (RTP " << (1.0 + pmPwr.edge) * 100.0 << "%)\n";
+        check(pmPwr.edge > -0.0130 && pmPwr.edge < -0.0110,
+              "Power BJ fresh 8D optimal edge matches published ~ -1.20% (98.80% RTP)");
+
+        // B2. Published Evolution Power Blackjack 44-card side-bet RTPs (lowered paytables prevent +EV default!)
+        {
+            auto sbPwr = pwr.sideBets(R_NONE, 0.25);
+            check(!sbPwr.anySideBetProfitable && !sbPwr.anyPair.profitable &&
+                  !sbPwr.twentyOnePlus3.profitable && !sbPwr.hot3.profitable && !sbPwr.bustIt.profitable,
+                  "Power BJ fresh 8D shoe has zero +EV side bets using Evolution's adjusted 44-card paytables");
+            checkNear(sbPwr.anyPair.ev,        -0.034188, 0.0005, "Power BJ Any Pair (20:1 / 7:1) EV = -3.42% (96.58% RTP)");
+            checkNear(sbPwr.twentyOnePlus3.ev, -0.039072, 0.0005, "Power BJ 21+3 (100/35/25/8/5) EV = -3.91% (96.09% RTP)");
+            checkNear(sbPwr.hot3.ev,           -0.037944, 0.0005, "Power BJ Hot 3 (100/20/4/2/1) EV = -3.79% (96.21% RTP)");
+            checkNear(sbPwr.bustIt.ev,         -0.052893, 0.0005, "Power BJ Bust It (250/100/25/8/2/1 w/ Push) EV = -5.29% (94.71% RTP)");
+        }
+
+        // C. Exact 2x / 3x / 4x EV & Variance scaling on positive-EV 1-card draw (Hard 11 vs 6)
+        auto ev11v6 = pwr.evaluate({R_6, R_5}, R_6);
+        check(ev11v6.dbl > 0.0 && ev11v6.best == Action::Quadruple,
+              "Hard 11 vs 6 in Power BJ selects Quadruple (4x) under EV-maximization");
+        checkNear(ev11v6.triple, 1.5 * ev11v6.dbl, 1e-10,
+                  "Power BJ Triple EV == 1.5 * Double EV (3 * mu_1)");
+        checkNear(ev11v6.quadruple, 2.0 * ev11v6.dbl, 1e-10,
+                  "Power BJ Quadruple EV == 2.0 * Double EV (4 * mu_1)");
+        checkNear(ev11v6.tripleVar, 2.25 * ev11v6.dblVar, 1e-10,
+                  "Power BJ Triple Variance == (3/2)^2 * Double Variance (9 * v_1)");
+        checkNear(ev11v6.quadrupleVar, 4.0 * ev11v6.dblVar, 1e-10,
+                  "Power BJ Quadruple Variance == 4 * Double Variance (16 * v_1)");
+
+        // D. Negative 1-card draw (mu_1 < 0): exact ordering 0 > mu_1 >= 2x > 3x > 4x and Hit >= mu_1 > 2x
+        {
+            auto evNeg = pwr.evaluate({R_8, R_4}, R_K); // Hard 12 vs K: mu_1 < 0
+            double mu1Neg = 0.5 * evNeg.dbl;
+            check(mu1Neg < 0.0 && evNeg.dbl > evNeg.triple && evNeg.triple > evNeg.quadruple,
+                  "Negative 1-card EV (mu_1 < 0) strictly orders Double (2x) > Triple (3x) > Quadruple (4x)");
+            check(evNeg.hit >= mu1Neg - 1e-12 && evNeg.hit > evNeg.dbl && evNeg.best == Action::Hit,
+                  "Since Hit >= mu_1 > 2*mu_1 whenever mu_1 < 0, EV-max selects Hit over 2x/3x/4x");
+        }
+
+        // E. Risk-Averse smooth step-down from 4x -> 3x -> 2x as riskBetFraction increases
+        {
+            auto evBase = pwr.evaluate({R_6, R_5}, R_6); // Hard 11 vs 6: mu_1 > 0, Hit == 1-card Stand
+            double mu1 = 0.5 * evBase.dbl;
+            double v1  = 0.25 * evBase.dblVar;
+            check(mu1 > 0.0 && evBase.best == Action::Quadruple, "Hard 11 vs 6 has mu1 > 0 and EV-max 4x");
+            // Continuous peak M* = mu1 / (r * v1):
+            //   r = mu1/(3*v1) -> CE(3)=1.5*mu1 > CE(4)=CE(2)=1.333*mu1 > CE(Hit)=0.833*mu1
+            //   r = mu1/(2*v1) -> CE(2)=1.0*mu1 > CE(3)=CE(Hit)=0.75*mu1 > CE(4)=0
+            HandOptions ra3{};
+            ra3.riskAverse = true;
+            ra3.riskBetFraction = mu1 / (3.0 * v1);
+            auto evRa3 = pwr.evaluate({R_6, R_5}, R_6, ra3);
+            check(evRa3.best == Action::Triple && evRa3.evMaxBest == Action::Quadruple && evRa3.isRiskAverseDeviation,
+                  "Risk-Averse Power BJ smoothly steps down from 4x Quadruple to 3x Triple at M* = 3");
+
+            HandOptions ra2{};
+            ra2.riskAverse = true;
+            ra2.riskBetFraction = mu1 / (2.0 * v1);
+            auto evRa2 = pwr.evaluate({R_6, R_5}, R_6, ra2);
+            check(evRa2.best == Action::Double && evRa2.evMaxBest == Action::Quadruple && evRa2.isRiskAverseDeviation,
+                  "Risk-Averse Power BJ smoothly steps down from 4x Quadruple to 2x Double at M* = 2");
+        }
+
+        // F. Post-split 4x Quadruple (DAS) & Strategy Grid impossible-9 cells + live CD Deviations
+        {
+            Rules noMult = Rules::powerPreset();
+            noMult.tripleQuadruple = false;
+            CdEngine pwr2xOnly(noMult);
+            auto sp4x = pwr.evaluate({R_8, R_8}, R_6);
+            auto sp2x = pwr2xOnly.evaluate({R_8, R_8}, R_6);
+            check(sp4x.split > sp2x.split + 0.05,
+                  "Post-split 4x Quadruple (DAS) strictly boosts 8,8 vs 6 Split EV over 2x-only DAS");
+
+            auto gridFresh = pwr.strategyGrid(false, 0.01, true);
+            // On a fresh 8D Power BJ shoe, Total-Dependent Basic Strategy for Hard 10 vs 8 is Hit (H),
+            // while canonical 6+4 vs 8 (removing two low cards 6 & 4 and zero 8s) is a genuine fresh-shoe
+            // Composition-Dependent 4x play (+0.14% EV) with CD Split 8+2 -> H; all other 299 cells == 0 devs!
+            check(gridFresh.deviationCount == 1 &&
+                  gridFresh.activeDeviations.size() == 1 &&
+                  gridFresh.activeDeviations[0].hand == "10" &&
+                  gridFresh.activeDeviations[0].dealer == "8" &&
+                  gridFresh.activeDeviations[0].basicCode == "H" &&
+                  gridFresh.activeDeviations[0].cdCode == "4x",
+                  "Fresh Power BJ Pre-Deal grid matches TD Basic Strategy on 299/300 cells and detects exact 6+4 vs 8+2 CD split on 10 vs 8");
+            // Column index 7 is dealer '9'; pair row "9,9" and soft row "A,9" must be "—"
+            check(gridFresh.hard[0].cells[7].code == "—", "Power BJ Strategy Grid marks dealer 9 column as '—'");
+            bool checkedA9 = false, checked99 = false;
+            for (const auto& row : gridFresh.soft) {
+                if (row.label == "A,9") {
+                    checkedA9 = true;
+                    check(row.cells[0].code == "—", "Power BJ Strategy Grid marks impossible A,9 row as '—'");
+                } else if (row.label == "A,8") {
+                    check(row.cells[0].code != "—", "Power BJ Strategy Grid evaluates valid A,8 row");
+                }
+            }
+            for (const auto& row : gridFresh.pairs) {
+                if (row.label == "9,9") {
+                    checked99 = true;
+                    check(row.cells[0].code == "—", "Power BJ Strategy Grid marks impossible 9,9 row as '—'");
+                }
+            }
+            check(checkedA9 && checked99, "Found A,9 and 9,9 rows in Power BJ Strategy Grid");
+
+            // Verify Post-Deal grid matches evaluate() 100% across all valid Power BJ cells
+            {
+                auto gPost = pwr.strategyGrid(false, 0.01, false);
+                static const Rank colsP[10] = {R_2, R_3, R_4, R_5, R_6, R_7, R_8, R_9, R_K, R_ACE};
+                static const std::pair<Rank, Rank> hDefs[12] = {
+                    {R_2, R_5}, {R_6, R_2}, {R_7, R_2}, {R_6, R_4},
+                    {R_6, R_5}, {R_K, R_2}, {R_K, R_3}, {R_K, R_4},
+                    {R_K, R_5}, {R_K, R_6}, {R_K, R_7}, {R_K, R_8}
+                };
+                int mism = 0;
+                for (int i = 0; i < 12; ++i) {
+                    for (int c = 0; c < 10; ++c) {
+                        if (c == 7) continue; // dealer 9 impossible
+                        if (pwr.evaluate({hDefs[i].first, hDefs[i].second}, colsP[c]).best != gPost.hard[i].cells[c].best) ++mism;
+                    }
+                }
+                check(mism == 0, "Power BJ Post-Deal Strategy Grid matches evaluate() 100%");
+            }
+
+            // High-count Power BJ shoe triggers live 4x / Stand / Insurance CD deviations
+            CdEngine pwrHot(Rules::powerPreset());
+            for (Rank low : {R_2, R_3, R_4, R_5, R_6}) {
+                for (int k = 0; k < 22; ++k) pwrHot.recordCard(low);
+            }
+            auto pmHot = pwrHot.preRoundMetrics(cfg);
+            auto gridHot = pwrHot.strategyGrid(false, 0.01, false);
+            check(pwrHot.runningCount() == 110 && pmHot.edge > 0.02,
+                  "High-count Power BJ shoe achieves strong +EV player edge (> +2%)");
+            check(gridHot.deviationCount > 5 && gridHot.takeInsurance,
+                  "High-count Power BJ shoe triggers live CD strategy deviations and +EV Insurance");
+        }
+    }
+
+    // =========================================================================
+    // 26. Evolution & Vegas Free Bet Blackjack (Push 22, Free Dbl/Split, Free-Hand CD)
+    // =========================================================================
+    {
+        std::cout << "\n[26] Evolution & Vegas Free Bet Blackjack (Push 22, Free Dbl/Split & Free-Hand CD)\n";
+        CdEngine fbEvo(Rules::freeBetPreset(true));   // Evolution: 8D, S17, Push 22, 6CC, Free Dbl 9-11 only, Free Split A-9 only
+        CdEngine fbVeg(Rules::freeBetPreset(false));  // Vegas Geoff Hall: 8D, H17, Push 22, no 6CC, Paid Dbl others, Paid Split 10s
+        BettingConfig cfg{5000.0, 0.25, 5.0, 100.0, 0.50, 1, 0};
+
+        // A. Published fresh-shoe RTPs: Evolution S17 (~98.45%, edge ~ -1.55%) & Vegas H17 (~98.96%, edge ~ -1.04%)
+        auto pmEvo = fbEvo.preRoundMetrics(cfg);
+        auto pmVeg = fbVeg.preRoundMetrics(cfg);
+        std::cout << std::fixed << std::setprecision(4)
+                  << "  [Sec26] Free Bet Evo S17 Edge: " << pmEvo.edge * 100.0 << "% (RTP " << (1.0 + pmEvo.edge) * 100.0 << "%)"
+                  << " | Vegas H17 Edge: " << pmVeg.edge * 100.0 << "% (RTP " << (1.0 + pmVeg.edge) * 100.0 << "%)\n";
+        check(pmEvo.edge > -0.0170 && pmEvo.edge < -0.0140,
+              "Evolution Free Bet Blackjack fresh 8D edge matches published ~ -1.55% (98.45% RTP)");
+        check(pmVeg.edge > -0.0115 && pmVeg.edge < -0.0095,
+              "Vegas H17 Free Bet Blackjack fresh 8D edge matches Geoff Hall published ~ -1.04% (98.96% RTP)");
+
+        // B. Exact Push 22 behavior: standing 20 pushes dealer 22 (lower EV than non-Push-22), while 6CC auto-wins 1:1
+        {
+            CdEngine infStd(Rules::infinitePreset());
+            auto st20Fb  = fbEvo.evaluate({R_K, R_Q}, R_6);
+            auto st20Std = infStd.evaluate({R_K, R_Q}, R_6);
+            check(st20Fb.stand < st20Std.stand - 0.05,
+                  "Dealer 22 Push lowers Stand 20 vs 6 EV by exact P(dealer = 22 | up = 6)");
+
+            auto charlie6 = fbEvo.evaluate({R_2, R_2, R_3, R_3, R_4, R_5}, R_K);
+            checkNear(charlie6.bestEv, 1.0, 1e-12,
+                      "6-Card Charlie in Evolution Free Bet Blackjack still auto-wins +1.0 unaffected by Push 22");
+        }
+
+        // C. Free Double (+2 / 0 / -1 on Real Hand, +2 / 0 / 0 on Free Hand) & Evolution paid-double restriction
+        {
+            auto fd9v7 = fbEvo.evaluate({R_5, R_4}, R_7);
+            check(fd9v7.isFreeDouble && fd9v7.best == Action::Double,
+                  "Free Bet BJ: Hard 9 vs 7 is a Free Double and optimal (unlike standard BJ Hit)");
+
+            HandOptions freeOpt{};
+            freeOpt.isSplitHand = true;
+            freeOpt.isFreeHand = true;
+            freeOpt.splitOriginRank = R_5;
+            freeOpt.splitsUsed = 1;
+            auto fdFreeEvo = fbEvo.evaluate({R_5, R_4}, R_K, freeOpt);
+            auto fdFreeVeg = fbVeg.evaluate({R_5, R_4}, R_K, freeOpt);
+            check(!std::isfinite(fdFreeEvo.dbl),
+                  "Evolution Free Bet (NDAS) disables doubling after split");
+            check(fdFreeVeg.isFreeHand && fdFreeVeg.isFreeDouble && fdFreeVeg.dbl >= 0.0 &&
+                  fdFreeVeg.best == Action::Double,
+                  "Vegas Free Bet (DAS) Post-Free-Split Free Hand on Hard 9 vs 10 gets Free Double (+2/0/0)");
+
+            // Soft 18 (A,7) vs 6: doubling blocked on Evolution strict preset, allowed as Paid Double on Vegas preset
+            auto s18Evo = fbEvo.evaluate({R_ACE, R_7}, R_6);
+            auto s18Veg = fbVeg.evaluate({R_ACE, R_7}, R_6);
+            check(!std::isfinite(s18Evo.dbl) && !s18Evo.isFreeDouble,
+                  "Evolution Free Bet restricts doubling on Soft 18 (only Hard 9/10/11 can double)");
+            check(std::isfinite(s18Veg.dbl) && !s18Veg.isFreeDouble && s18Veg.best == Action::Double,
+                  "Vegas Free Bet allows Paid Double on Soft 18 vs 6");
+        }
+
+        // D. Free Split (1 Real + 1 Free hand, non-10 pairs) & 10,10 restriction vs Vegas Paid Split
+        {
+            auto sp55 = fbEvo.evaluate({R_5, R_5}, R_6);
+            // Note: on 5,5 vs 6, Free Double on Hard 10 vs Free Split on 5,5 are both evaluated; Free Double wins!
+            check(sp55.isFreeDouble && sp55.isFreeSplit && sp55.best == Action::Double && sp55.dbl > sp55.split,
+                  "Free Bet 5,5 vs 6 evaluates BOTH Free Double and Free Split and chooses Free Double");
+
+            auto sp99v7 = fbEvo.evaluate({R_9, R_9}, R_7);
+            check(sp99v7.isFreeSplit && sp99v7.best == Action::Split,
+                  "Free Bet 9,9 vs 7 chooses Free Split (unlike standard BJ Stand on 18)");
+
+            auto spTT_Evo = fbEvo.evaluate({R_K, R_K}, R_6);
+            auto spTT_Veg = fbVeg.evaluate({R_K, R_K}, R_6);
+            check(!std::isfinite(spTT_Evo.split), "Evolution Free Bet blocks splitting 10,10");
+            check(std::isfinite(spTT_Veg.split) && !spTT_Veg.isFreeSplit && spTT_Veg.best == Action::Stand,
+                  "Vegas Free Bet evaluates 10,10 as Paid Split (and Stands on fresh shoe)");
+        }
+
+        // E. Post-Free-Split Free-Hand Strategy (0 loss on bust!) & Live Free-Hand Strategy Grid + Deviations
+        {
+            HandOptions realSplitOpt{};
+            realSplitOpt.isSplitHand = true;
+            realSplitOpt.isFreeHand = false;
+            realSplitOpt.splitOriginRank = R_8;
+            realSplitOpt.splitsUsed = 1;
+
+            HandOptions freeSplitOpt = realSplitOpt;
+            freeSplitOpt.isFreeHand = true;
+
+            // Push-22 Real-Hand shift vs Standard BJ, plus Free-Hand (0 loss on bust!) vs Real-Hand shifts:
+            //   - Hard 12 (8+4) vs 4 & Hard 14 (8+6) vs 2: Push 22 shifts even Real Hand to Hit (vs Stand in standard BJ)
+            //   - Hard 17 (K+7) vs Dealer 8: Real hand Stands (-0.44), Free hand Hits (+0.205 > +0.185; 0 bust penalty)!
+            //   - Soft 18 (A+7) vs Dealer 8: Real hand Stands (+0.046), Free hand Hits (+0.393 > +0.313)!
+            CdEngine infStd2(Rules::infinitePreset());
+            check(infStd2.evaluate({R_8, R_4}, R_4).best == Action::Stand &&
+                  fbEvo.evaluate({R_8, R_4}, R_4).best == Action::Hit,
+                  "Dealer 22 Push shifts Real-Hand Basic Strategy on Hard 12 vs 4 from Stand to Hit");
+
+            auto real17v8 = fbEvo.evaluate({R_K, R_7}, R_8, realSplitOpt);
+            auto free17v8 = fbEvo.evaluate({R_K, R_7}, R_8, freeSplitOpt);
+            check(real17v8.best == Action::Stand && free17v8.best == Action::Hit &&
+                  free17v8.hit > free17v8.stand && free17v8.stand > 0.0,
+                  "Post-Free-Split Free Hand hits Hard 17 vs 8 (0 bust penalty; 18..21 needed to beat pat dealer)");
+
+            auto realS18v8 = fbEvo.evaluate({R_ACE, R_7}, R_8, realSplitOpt);
+            auto freeS18v8 = fbEvo.evaluate({R_ACE, R_7}, R_8, freeSplitOpt);
+            check(realS18v8.best == Action::Stand && freeS18v8.best == Action::Hit,
+                  "Post-Free-Split Free Hand hits Soft 18 vs 8 while Real Hand stands");
+
+            auto gridFbFresh = fbEvo.strategyGrid(false, 0.01, true);
+            check(gridFbFresh.freeHandDeviationCount == 0,
+                  "Fresh Free Bet BJ Pre-Deal shoe has 0 false deviations on the Free-Hand strategy grid");
+            check(gridFbFresh.deviationCount == gridFbFresh.cdSplitDeviationCount + 1,
+                  "Fresh Free Bet BJ Pre-Deal grid only flags genuine Push-22 2-card CD splits (13v3, 14v2, 12v5)");
+            check(!gridFbFresh.freeHand.empty(),
+                  "Free Bet BJ populates dedicated Post-Free-Split Free-Hand strategy grid");
+
+            // Deplete low cards to trigger live Real-Hand AND Free-Hand CD deviations!
+            CdEngine fbHot(Rules::freeBetPreset(true));
+            for (Rank low : {R_2, R_3, R_4, R_5, R_6}) {
+                for (int k = 0; k < 24; ++k) fbHot.recordCard(low);
+            }
+            auto gridFbHot = fbHot.strategyGrid(false, 0.01, false);
+            bool hasFreeDev = false;
+            for (const auto& d : gridFbHot.activeDeviations) {
+                if (d.category == "free_hand") { hasFreeDev = true; break; }
+            }
+            check(gridFbHot.deviationCount > 5 && gridFbHot.freeHandDeviationCount > 0 && hasFreeDev,
+                  "High-count Free Bet shoe surfaces both Real-Hand and Free-Hand live CD deviations");
+        }
+    }
+
     std::cout << "All " << g_passed << " verification checks passed!\n";
     return 0;
 }

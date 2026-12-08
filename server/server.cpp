@@ -246,6 +246,7 @@ struct SessionState {
     bj::Rank splitOriginRank = bj::R_NONE;
     int splitsUsed = 0;
     std::vector<bj::Hand> splitHands;
+    std::vector<bool> splitHandIsFree;
 
     std::vector<CardAction> actionLog;
     int nextActionSeq = 1;
@@ -259,7 +260,7 @@ struct SessionState {
     bool gridPreDeal = false;  // false = Post-Deal (Streamed), true = Pre-Deal (Next Hand)
 
     void syncSeatsToBetting() {
-        if (engine.rules().preset == bj::TablePreset::Infinite) {
+        if (bj::isInfiniteFamilyPreset(engine.rules().preset)) {
             betting.playerSeats = 1;
             betting.otherSeats = 0;
             return;
@@ -285,6 +286,7 @@ struct SessionState {
         splitOriginRank = bj::R_NONE;
         splitsUsed = 0;
         splitHands.clear();
+        splitHandIsFree.clear();
         if (clearLogNonTable) {
             actionLog.erase(
                 std::remove_if(actionLog.begin(), actionLog.end(),
@@ -379,6 +381,10 @@ std::string buildTelemetryJson(const SessionState& st) {
     bj::Hand hand = st.activePlayerHand();
     bj::HandOptions opts{};
     opts.isSplitHand = st.splitActive;
+    opts.isFreeHand = (st.splitActive && st.activeSplitIdx >= 0 &&
+                       st.activeSplitIdx < static_cast<int>(st.splitHandIsFree.size()))
+                          ? st.splitHandIsFree[st.activeSplitIdx]
+                          : false;
     opts.splitOriginRank = st.splitOriginRank;
     opts.splitsUsed = st.splitsUsed;
     opts.riskAverse = st.riskAverse;
@@ -413,9 +419,11 @@ std::string buildTelemetryJson(const SessionState& st) {
             lbl += bj::rankLabel(st.splitHands[i][j]);
         }
         auto sht = bj::handTotal(st.splitHands[i]);
+        const bool isFree = (i < st.splitHandIsFree.size()) && st.splitHandIsFree[i];
         splitHandsJson += "{\"cards\":\"" + jsonEscape(lbl) + "\",\"total\":" +
                           std::to_string(sht.total) + ",\"soft\":" +
-                          (sht.isSoft ? "true" : "false") + "}";
+                          (sht.isSoft ? "true" : "false") + ",\"free\":" +
+                          (isFree ? "true" : "false") + "}";
     }
     splitHandsJson += "]";
 
@@ -435,8 +443,13 @@ std::string buildTelemetryJson(const SessionState& st) {
     out += "\"hit\":" + jsonNum(t.ev.hit);
     out += ",\"stand\":" + jsonNum(t.ev.stand);
     out += ",\"double\":" + jsonNum(t.ev.dbl);
+    out += ",\"triple\":" + jsonNum(t.ev.triple);
+    out += ",\"quadruple\":" + jsonNum(t.ev.quadruple);
     out += ",\"split\":" + jsonNum(t.ev.split);
     out += ",\"surrender\":" + jsonNum(t.ev.surrender);
+    out += ",\"isFreeDouble\":" + std::string(t.ev.isFreeDouble ? "true" : "false");
+    out += ",\"isFreeSplit\":" + std::string(t.ev.isFreeSplit ? "true" : "false");
+    out += ",\"isFreeHand\":" + std::string(t.ev.isFreeHand ? "true" : "false");
     out += "}";
     out += ",\"best\":\"" + std::string(bj::actionName(t.ev.best)) + "\"";
     out += ",\"bestEv\":" + jsonNum(t.ev.bestEv);
@@ -621,6 +634,13 @@ std::string buildTelemetryJson(const SessionState& st) {
     out += ",\"maxSplits\":" + std::to_string(r.maxSplits);
     out += ",\"hitSplitAces\":" + std::string(r.hitSplitAces ? "true" : "false");
     out += ",\"resplitAces\":" + std::string(r.resplitAces ? "true" : "false");
+    out += ",\"noNinesAndTens\":" + std::string(r.noNinesAndTens ? "true" : "false");
+    out += ",\"tripleQuadruple\":" + std::string(r.tripleQuadruple ? "true" : "false");
+    out += ",\"dealerPush22\":" + std::string(r.dealerPush22 ? "true" : "false");
+    out += ",\"freeDouble\":" + std::string(r.freeDouble9_10_11 ? "true" : "false");
+    out += ",\"restrictPaidDouble\":" + std::string(r.freeBetRestrictPaidDbl ? "true" : "false");
+    out += ",\"freeSplit\":" + std::string(r.freeSplitNoTens ? "true" : "false");
+    out += ",\"restrictSplitTens\":" + std::string(r.freeBetRestrictSplitTens ? "true" : "false");
     out += "}";
 
     out += ",\"split\":{";
@@ -628,7 +648,8 @@ std::string buildTelemetryJson(const SessionState& st) {
     out += ",\"activeIdx\":" + std::to_string(st.activeSplitIdx);
     out += ",\"canSplit\":" + std::string(
         bj::isPair(hand) && (st.splitsUsed < r.maxSplits) &&
-        (!st.splitActive || bj::cardVal(hand[0]) != 1 || r.resplitAces)
+        (!st.splitActive || bj::cardVal(hand[0]) != 1 || r.resplitAces) &&
+        !(bj::cardVal(hand[0]) == 10 && r.freeSplitNoTens && r.freeBetRestrictSplitTens)
         ? "true" : "false");
     out += ",\"hands\":" + splitHandsJson;
     out += "}";
@@ -657,11 +678,13 @@ std::string buildTelemetryJson(const SessionState& st) {
     out += ",\"deviationCount\":" + std::to_string(grid.deviationCount);
     out += ",\"charlieDeviationCount\":" + std::to_string(grid.charlieDeviationCount);
     out += ",\"cdSplitDeviationCount\":" + std::to_string(grid.cdSplitDeviationCount);
+    out += ",\"freeHandDeviationCount\":" + std::to_string(grid.freeHandDeviationCount);
     out += ",\"activeDeviations\":" + activeDevsJson(grid.activeDeviations);
     out += ",\"hard\":" + gridRowsJson(grid.hard);
     out += ",\"soft\":" + gridRowsJson(grid.soft);
     out += ",\"pairs\":" + gridRowsJson(grid.pairs);
     out += ",\"charlie\":" + gridRowsJson(grid.charlie);
+    out += ",\"freeHand\":" + gridRowsJson(grid.freeHand);
     out += "}";
     out += ",\"suits\":{";
     out += "\"active\":" + std::string(t.suits.active ? "true" : "false");
@@ -852,6 +875,27 @@ std::string buildScannerModelSummaryJson(const std::string& model) {
         }
     }
 
+    bool hasOnnx = fs::is_regular_file(base / "onnx" / "model.onnx", ec);
+    uintmax_t onnxBytes = hasOnnx ? fs::file_size(base / "onnx" / "model.onnx", ec) : 0;
+    if (ec) onnxBytes = 0;
+    long long onnxMtime = 0;
+    if (hasOnnx) {
+        auto ftime = fs::last_write_time(base / "onnx" / "model.onnx", ec);
+        if (!ec) {
+            auto sctp = std::chrono::time_point_cast<std::chrono::seconds>(
+                ftime - fs::file_time_type::clock::now() + std::chrono::system_clock::now());
+            onnxMtime = static_cast<long long>(sctp.time_since_epoch().count());
+        }
+    }
+    size_t yoloFrameCount = 0;
+    if (fs::is_directory(base / "yolo_frames", ec)) {
+        for (const auto& entry : fs::directory_iterator(base / "yolo_frames", ec)) {
+            if (!entry.is_regular_file(ec)) continue;
+            auto ext = entry.path().extension();
+            if (ext == ".png" || ext == ".jpg") ++yoloFrameCount;
+        }
+    }
+
     std::string out = "{";
     out += "\"model\":\"" + jsonEscape(model) + "\"";
     out += ",\"hasConfig\":" + std::string(hasConfig ? "true" : "false");
@@ -863,6 +907,10 @@ std::string buildScannerModelSummaryJson(const std::string& model) {
     out += ",\"clipCount\":" + std::to_string(clipCount);
     out += ",\"inboxCount\":" + std::to_string(inboxCount);
     out += ",\"profileCount\":" + std::to_string(profileCount);
+    out += ",\"hasOnnx\":" + std::string(hasOnnx ? "true" : "false");
+    out += ",\"onnxBytes\":" + std::to_string(onnxBytes);
+    out += ",\"onnxMtime\":" + std::to_string(onnxMtime);
+    out += ",\"yoloFrameCount\":" + std::to_string(yoloFrameCount);
     out += "}";
     return out;
 }
@@ -876,6 +924,10 @@ int main(int argc, char** argv) {
     }
 
     httplib::Server server;
+    server.set_payload_max_length(64 * 1024 * 1024); // Allow uploading ONNX models up to 64 MB
+    server.set_file_extension_and_mimetype_mapping("wasm", "application/wasm");
+    server.set_file_extension_and_mimetype_mapping("mjs", "text/javascript");
+    server.set_file_extension_and_mimetype_mapping("onnx", "application/octet-stream");
     server.set_base_dir("./static");
 
     auto state = std::make_shared<SessionState>();
@@ -1066,8 +1118,10 @@ int main(int argc, char** argv) {
                 bj::Hand hand = state->activePlayerHand();
                 const bj::Rules& rules = state->engine.rules();
                 bool allowed = bj::isPair(hand) && (state->splitsUsed < rules.maxSplits) &&
-                               (!state->splitActive || bj::cardVal(hand[0]) != 1 || rules.resplitAces);
+                               (!state->splitActive || bj::cardVal(hand[0]) != 1 || rules.resplitAces) &&
+                               !(bj::cardVal(hand[0]) == 10 && rules.freeSplitNoTens && rules.freeBetRestrictSplitTens);
                 if (allowed) {
+                    const bool freeSpl = rules.freeSplitNoTens && (bj::cardVal(hand[0]) != 10);
                     if (!state->splitActive) {
                         state->splitActive = true;
                         state->splitOriginRank = hand[0];
@@ -1075,12 +1129,23 @@ int main(int argc, char** argv) {
                         state->splitHands.clear();
                         state->splitHands.push_back({hand[0]});
                         state->splitHands.push_back({hand[1]});
+                        state->splitHandIsFree = {false, freeSpl};
                         state->activeSplitIdx = 0;
                     } else {
                         bj::Rank r0 = hand[0];
                         bj::Rank r1 = hand[1];
+                        const bool wasFree = (state->activeSplitIdx >= 0 &&
+                                              state->activeSplitIdx < static_cast<int>(state->splitHandIsFree.size()))
+                                                 ? state->splitHandIsFree[state->activeSplitIdx]
+                                                 : false;
                         state->splitHands[state->activeSplitIdx] = {r0};
                         state->splitHands.insert(state->splitHands.begin() + state->activeSplitIdx + 1, {r1});
+                        if (state->splitHandIsFree.size() < state->splitHands.size() - 1) {
+                            state->splitHandIsFree.resize(state->splitHands.size() - 1, false);
+                        }
+                        state->splitHandIsFree.insert(
+                            state->splitHandIsFree.begin() + state->activeSplitIdx + 1,
+                            wasFree || freeSpl);
                         state->splitsUsed++;
                     }
                 }
@@ -1097,6 +1162,7 @@ int main(int argc, char** argv) {
                     state->splitHands[1].size() == 1) {
                     state->splitActive = false;
                     state->splitHands.clear();
+                    state->splitHandIsFree.clear();
                     state->activeSplitIdx = 0;
                     state->splitsUsed = 0;
                     state->splitOriginRank = bj::R_NONE;
@@ -1104,9 +1170,10 @@ int main(int argc, char** argv) {
             } else if (type == "preset") {
                 std::string name;
                 jsonGetString(msg, "name", name);
-                bj::Rules next = (name == "classic")
-                    ? bj::Rules::classicPreset(false, 1)
-                    : bj::Rules::infinitePreset();
+                bj::Rules next = bj::Rules::infinitePreset();
+                if (name == "classic") next = bj::Rules::classicPreset(false, 1);
+                else if (name == "power") next = bj::Rules::powerPreset();
+                else if (name == "freebet") next = bj::Rules::freeBetPreset(true);
                 state->betting.penetration = bj::defaultPenetrationForPreset(next.preset);
                 if (state->engine.setRules(next)) {
                     state->clearRoundHands(false);
@@ -1134,6 +1201,8 @@ int main(int argc, char** argv) {
                 std::string preset;
                 if (jsonGetString(msg, "preset", preset)) {
                     if (preset == "classic") rules.preset = bj::TablePreset::Classic;
+                    else if (preset == "power") rules.preset = bj::TablePreset::Power;
+                    else if (preset == "freebet") rules.preset = bj::TablePreset::FreeBet;
                     else rules.preset = bj::TablePreset::Infinite;
                 }
                 int decks = rules.decks;
@@ -1148,6 +1217,13 @@ int main(int argc, char** argv) {
                 if (jsonGetBool(msg, "sixCardCharlie", b)) rules.sixCardCharlie = b;
                 if (jsonGetBool(msg, "hitSplitAces", b)) rules.hitSplitAces = b;
                 if (jsonGetBool(msg, "resplitAces", b)) rules.resplitAces = b;
+                if (jsonGetBool(msg, "noNinesAndTens", b)) rules.noNinesAndTens = b;
+                if (jsonGetBool(msg, "tripleQuadruple", b)) rules.tripleQuadruple = b;
+                if (jsonGetBool(msg, "dealerPush22", b)) rules.dealerPush22 = b;
+                if (jsonGetBool(msg, "freeDouble", b)) rules.freeDouble9_10_11 = b;
+                if (jsonGetBool(msg, "restrictPaidDouble", b)) rules.freeBetRestrictPaidDbl = b;
+                if (jsonGetBool(msg, "freeSplit", b)) rules.freeSplitNoTens = b;
+                if (jsonGetBool(msg, "restrictSplitTens", b)) rules.freeBetRestrictSplitTens = b;
                 int ms = rules.maxSplits;
                 if (jsonGetInt(msg, "maxSplits", ms)) {
                     rules.maxSplits = std::clamp(ms, 1, 3);
@@ -1798,6 +1874,222 @@ int main(int argc, char** argv) {
         std::lock_guard<std::mutex> lock(scannerMutex);
         std::error_code ec;
         fs::remove(scannerModelDir(model) / "clips" / fname, ec);
+        res.set_content(R"({"ok":true})", "application/json");
+    });
+
+    // --- Third-party ONNX model storage & YOLO training frame export ---
+    server.Get("/api/scanner/:model/onnx", [&scannerMutex](const httplib::Request& req, httplib::Response& res) {
+        auto it = req.path_params.find("model");
+        const std::string model = (it != req.path_params.end()) ? it->second : "";
+        if (!isValidScannerModel(model)) {
+            res.status = 400;
+            res.set_content(R"({"error":"invalid model"})", "application/json");
+            return;
+        }
+        std::lock_guard<std::mutex> lock(scannerMutex);
+        res.set_header("Cache-Control", "no-store");
+        fs::path onnxDir = scannerModelDir(model) / "onnx";
+        fs::path modelPath = onnxDir / "model.onnx";
+        std::error_code ec;
+        bool hasOnnx = fs::is_regular_file(modelPath, ec);
+        uintmax_t onnxBytes = hasOnnx ? fs::file_size(modelPath, ec) : 0;
+        if (ec) onnxBytes = 0;
+        long long onnxMtime = 0;
+        if (hasOnnx) {
+            auto ftime = fs::last_write_time(modelPath, ec);
+            if (!ec) {
+                auto sctp = std::chrono::time_point_cast<std::chrono::seconds>(
+                    ftime - fs::file_time_type::clock::now() + std::chrono::system_clock::now());
+                onnxMtime = static_cast<long long>(sctp.time_since_epoch().count());
+            }
+        }
+        std::string metaJson = "null";
+        std::string rawMeta;
+        if (readFileBytes(onnxDir / "meta.json", rawMeta) && !rawMeta.empty()) {
+            metaJson = rawMeta;
+        }
+        std::string out = "{\"hasOnnx\":" + std::string(hasOnnx ? "true" : "false")
+            + ",\"onnxBytes\":" + std::to_string(onnxBytes)
+            + ",\"onnxMtime\":" + std::to_string(onnxMtime)
+            + ",\"meta\":" + metaJson + "}";
+        res.set_content(out, "application/json");
+    });
+
+    server.Get("/api/scanner/:model/onnx/model.onnx", [&scannerMutex](const httplib::Request& req, httplib::Response& res) {
+        auto it = req.path_params.find("model");
+        const std::string model = (it != req.path_params.end()) ? it->second : "";
+        if (!isValidScannerModel(model)) {
+            res.status = 400;
+            res.set_content(R"({"error":"invalid model"})", "application/json");
+            return;
+        }
+        std::lock_guard<std::mutex> lock(scannerMutex);
+        fs::path modelPath = scannerModelDir(model) / "onnx" / "model.onnx";
+        std::string content;
+        if (!readFileBytes(modelPath, content) || content.empty()) {
+            res.status = 404;
+            res.set_content(R"({"error":"onnx model not found"})", "application/json");
+            return;
+        }
+        res.set_header("Cache-Control", "no-store");
+        res.set_content(content, "application/octet-stream");
+    });
+
+    server.Put("/api/scanner/:model/onnx/model.onnx", [&scannerMutex](const httplib::Request& req, httplib::Response& res) {
+        auto it = req.path_params.find("model");
+        const std::string model = (it != req.path_params.end()) ? it->second : "";
+        if (!isValidScannerModel(model)) {
+            res.status = 400;
+            res.set_content(R"({"error":"invalid model"})", "application/json");
+            return;
+        }
+        if (req.body.empty()) {
+            res.status = 400;
+            res.set_content(R"({"error":"empty onnx payload"})", "application/json");
+            return;
+        }
+        std::lock_guard<std::mutex> lock(scannerMutex);
+        ensureScannerDirs(model);
+        if (!writeFileBytes(scannerModelDir(model) / "onnx" / "model.onnx", req.body)) {
+            res.status = 500;
+            res.set_content(R"({"error":"write failed"})", "application/json");
+            return;
+        }
+        res.set_content("{\"ok\":true,\"bytes\":" + std::to_string(req.body.size()) + "}", "application/json");
+    });
+
+    server.Put("/api/scanner/:model/onnx/meta", [&scannerMutex](const httplib::Request& req, httplib::Response& res) {
+        auto it = req.path_params.find("model");
+        const std::string model = (it != req.path_params.end()) ? it->second : "";
+        if (!isValidScannerModel(model)) {
+            res.status = 400;
+            res.set_content(R"({"error":"invalid model"})", "application/json");
+            return;
+        }
+        if (req.body.empty()) {
+            res.status = 400;
+            res.set_content(R"({"error":"empty meta payload"})", "application/json");
+            return;
+        }
+        std::lock_guard<std::mutex> lock(scannerMutex);
+        ensureScannerDirs(model);
+        if (!writeFileBytes(scannerModelDir(model) / "onnx" / "meta.json", req.body)) {
+            res.status = 500;
+            res.set_content(R"({"error":"write failed"})", "application/json");
+            return;
+        }
+        res.set_content(R"({"ok":true})", "application/json");
+    });
+
+    server.Delete("/api/scanner/:model/onnx", [&scannerMutex](const httplib::Request& req, httplib::Response& res) {
+        auto it = req.path_params.find("model");
+        const std::string model = (it != req.path_params.end()) ? it->second : "";
+        if (!isValidScannerModel(model)) {
+            res.status = 400;
+            res.set_content(R"({"error":"invalid model"})", "application/json");
+            return;
+        }
+        std::lock_guard<std::mutex> lock(scannerMutex);
+        std::error_code ec;
+        fs::remove(scannerModelDir(model) / "onnx" / "model.onnx", ec);
+        fs::remove(scannerModelDir(model) / "onnx" / "meta.json", ec);
+        res.set_content(R"({"ok":true})", "application/json");
+    });
+
+    server.Get("/api/scanner/:model/yolo-frames", [&scannerMutex](const httplib::Request& req, httplib::Response& res) {
+        auto it = req.path_params.find("model");
+        const std::string model = (it != req.path_params.end()) ? it->second : "";
+        if (!isValidScannerModel(model)) {
+            res.status = 400;
+            res.set_content(R"({"error":"invalid model"})", "application/json");
+            return;
+        }
+        std::lock_guard<std::mutex> lock(scannerMutex);
+        res.set_header("Cache-Control", "no-store");
+        fs::path dir = scannerModelDir(model) / "yolo_frames";
+        std::vector<std::string> files;
+        std::error_code ec;
+        if (fs::is_directory(dir, ec)) {
+            for (const auto& entry : fs::directory_iterator(dir, ec)) {
+                if (entry.is_regular_file(ec)) {
+                    files.push_back(entry.path().filename().string());
+                }
+            }
+        }
+        std::sort(files.begin(), files.end());
+        size_t imgCount = 0;
+        std::string out = "{\"files\":[";
+        for (size_t i = 0; i < files.size(); ++i) {
+            if (i) out += ",";
+            out += "\"" + jsonEscape(files[i]) + "\"";
+            if (files[i].size() >= 4 &&
+                (files[i].substr(files[i].size() - 4) == ".png" || files[i].substr(files[i].size() - 4) == ".jpg")) {
+                ++imgCount;
+            }
+        }
+        out += "],\"imageCount\":" + std::to_string(imgCount) + "}";
+        res.set_content(out, "application/json");
+    });
+
+    server.Get("/api/scanner/:model/yolo-frames/:file", [&scannerMutex](const httplib::Request& req, httplib::Response& res) {
+        auto mIt = req.path_params.find("model");
+        auto fIt = req.path_params.find("file");
+        const std::string model = (mIt != req.path_params.end()) ? mIt->second : "";
+        const std::string file = (fIt != req.path_params.end()) ? fIt->second : "";
+        if (!isValidScannerModel(model) || !isValidSafeFilename(file)) {
+            res.status = 400;
+            res.set_content(R"({"error":"invalid path"})", "application/json");
+            return;
+        }
+        std::lock_guard<std::mutex> lock(scannerMutex);
+        std::string content;
+        if (!readFileBytes(scannerModelDir(model) / "yolo_frames" / file, content)) {
+            res.status = 404;
+            res.set_content(R"({"error":"not found"})", "application/json");
+            return;
+        }
+        std::string mime = "application/octet-stream";
+        if (file.size() >= 4 && file.substr(file.size() - 4) == ".png") mime = "image/png";
+        else if (file.size() >= 4 && file.substr(file.size() - 4) == ".jpg") mime = "image/jpeg";
+        else if (file.size() >= 4 && file.substr(file.size() - 4) == ".txt") mime = "text/plain";
+        else if (file.size() >= 5 && file.substr(file.size() - 5) == ".json") mime = "application/json";
+        res.set_header("Cache-Control", "no-store");
+        res.set_content(content, mime);
+    });
+
+    server.Put("/api/scanner/:model/yolo-frames/:file", [&scannerMutex](const httplib::Request& req, httplib::Response& res) {
+        auto mIt = req.path_params.find("model");
+        auto fIt = req.path_params.find("file");
+        const std::string model = (mIt != req.path_params.end()) ? mIt->second : "";
+        const std::string file = (fIt != req.path_params.end()) ? fIt->second : "";
+        if (!isValidScannerModel(model) || !isValidSafeFilename(file)) {
+            res.status = 400;
+            res.set_content(R"({"error":"invalid path"})", "application/json");
+            return;
+        }
+        std::lock_guard<std::mutex> lock(scannerMutex);
+        ensureScannerDirs(model);
+        if (!writeFileBytes(scannerModelDir(model) / "yolo_frames" / file, req.body)) {
+            res.status = 500;
+            res.set_content(R"({"error":"write failed"})", "application/json");
+            return;
+        }
+        res.set_content(R"({"ok":true})", "application/json");
+    });
+
+    server.Delete("/api/scanner/:model/yolo-frames/:file", [&scannerMutex](const httplib::Request& req, httplib::Response& res) {
+        auto mIt = req.path_params.find("model");
+        auto fIt = req.path_params.find("file");
+        const std::string model = (mIt != req.path_params.end()) ? mIt->second : "";
+        const std::string file = (fIt != req.path_params.end()) ? fIt->second : "";
+        if (!isValidScannerModel(model) || !isValidSafeFilename(file)) {
+            res.status = 400;
+            res.set_content(R"({"error":"invalid path"})", "application/json");
+            return;
+        }
+        std::lock_guard<std::mutex> lock(scannerMutex);
+        std::error_code ec;
+        fs::remove(scannerModelDir(model) / "yolo_frames" / file, ec);
         res.set_content(R"({"ok":true})", "application/json");
     });
 

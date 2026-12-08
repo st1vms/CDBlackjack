@@ -1,11 +1,13 @@
 # Blackjack CD Advantage Engine
 
 A real-time, **Composition-Dependent (CD)** blackjack strategy engine and web
-dashboard focused on maximizing profitability for **Evolution Infinite Blackjack
-(8D, 50% pen)** and **Classic 8D Live Blackjack (Evolution / Sisal, 50% pen)**.
+dashboard focused on maximizing profitability for **Evolution Infinite Blackjack**,
+**Evolution Power Blackjack**, **Evolution Free Bet Blackjack**, and **Classic 8D
+Live Blackjack (Evolution / Sisal)** (8D, 50% pen).
 Type or click cards as they are dealt at the table and the engine computes exact
-combinatorial EVs & variances, complete live deviations (including live 4-card &
-5-card 6-Card Charlie plays), exact Insurance/Even Money predictions, pre-round
+combinatorial EVs & variances, complete live deviations (including Power `2×/3×/4×`
+multipliers, Free Bet `Free Double / Free Split` & post-split Free-Hand plays, and
+4-card / 5-card 6-Card Charlie plays), exact Insurance/Even Money predictions, pre-round
 shoe edge, exact Min-RoR / Max-SCORE Optimal Ramp & Kelly bet sizing, anti-kick
 skip tracking, and side-bet `+EV` moments.
 
@@ -31,9 +33,11 @@ vanilla-JS frontend — no external runtime dependencies.
     Post-Deal, `tens / (rem - 1)` in Pre-Deal, exact `3×10s − N` margin,
     Pre-Deal 0/1/2-Ten conditional EVs, and exact multi-seat Risk-Averse
     Insurance/Even Money).
-- **Two Focused 8D 50% Penetration Table Modes** — switchable before or during a session:
-  - **Infinite (Evo 8D 50%)**: 8D, S17, NDAS, 1 Split, 6-Card Charlie, Peek, 50% pen (Any Pair + Bust It w/ BJ push + Hot 3 + 21+3).
-  - **Classic (8D 50%)**: 8D, S17, DAS, 1 Split, Peek, 50% pen (Perfect Pairs + 21+3, 7-seat multi-hand covariance bar).
+- **Four Focused 8D 50% Penetration Table Modes** — switchable before or during a session:
+  - **Infinite (Evo 8D)**: 8D (416c), S17, NDAS, 1 Split, 6-Card Charlie, Peek, 50% pen (Any Pair + Bust It w/ BJ push + Hot 3 + 21+3).
+  - **Power BJ (Evo 8D)**: 8D with **9s & 10s removed** (`J/Q/K` remain, 44c/deck = 352c, `98.80%` RTP), S17, **2× / 3× / 4× Double/Triple/Quadruple** on any 2 cards including after split (`DAS`), 1 Split, Peek, 0-sum balanced count (`8 = -1`), exact defensive `2×` vs `4×` & Risk-Averse `2×/3×/4×` selection (Evolution 44-card side-bet paytables: Any Pair `20/7` 96.58%, 21+3 `100/35/25/8/5` 96.09%, Hot 3 `100/20/4/2/1` 96.21%, Bust It `250/100/25/8/2/1` 94.71%).
+  - **Free Bet (Evo 8D)**: 8D (416c, `98.45%` RTP), S17, NDAS (Vegas DAS configurable), **Dealer 22 Push**, **Free Double** (`FD/FDs`) on 2-card Hard `9–11`, **Free Split** (`FP`) on non-10 pairs (`A..9`), 6-Card Charlie, Peek, dedicated live **Post-Free-Split Free-Hand Strategy Grid & CD Deviations** (`0` risk on bust/loss), plus configurable Vegas H17 / DAS / Paid-Double / Paid-Split-10s rules (Any Pair + Bust It + Hot 3 + 21+3).
+  - **Classic (8D 50%)**: 8D (416c), S17, DAS, 1 Split, Peek, 50% pen (Perfect Pairs + 21+3, 7-seat multi-hand covariance bar).
 - **Exact Min-RoR / Max-SCORE Optimal Ramp, Kelly & Anti-Kick (`1-in-2`) Profitability Engine**:
   - Supports **Optimal Ramp (Non-Kelly)** (calibrated Markov shoe solver using dense log sweep + exact Lagrangian fixed point `c*_MinRoR = Var / (2·EV)` and `c*_MaxSCORE = Var / EV` + local discrete chip refinement to strictly minimize RoR across `[Min Bet, Max Bet]`), **Kelly (Bankroll-Scaled)**, and **Max-EV Step (Bang-Bang)** sizing.
   - Supports **Table Presence / Anti-Kick Policies** (`Play-All`, `1-in-2 Anti-Kick`, `1-in-3`, `Wong-In Only`) with a live `Played (Z)` / `Skipped (X)` tracker (`SKIP HAND` vs `MIN BET (MUST PLAY)`), **Smart Adaptive Shoe-Age Wong-Out** (tighter early exit to avoid 25–35 rounds of `-EV` grinding, smoothly relaxed near the 50% cut card to avoid pointless late-shoe hops, alongside fixed thresholds), **Combined Main + `Bust It` Covariance-Aware Sizing & RoR** on Infinite 8D (`Cov(Main, BustIt) = +0.8834`, automatic `SNIPE BUST IT` skip override when net `+EV`, and Markov shoe-level combined EV/RoR modeling), and exact Gambler's Ruin `P(2x)` telemetry.

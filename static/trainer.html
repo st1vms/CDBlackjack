@@ -193,6 +193,48 @@
                         <div class="tr-slider-grid" id="classicSeatAnglesGrid"></div>
                     </div>
 
+                    <div id="classicOnnxBox" style="display:none; margin-top:14px; padding-top:12px; border-top:1px solid var(--panel-border);">
+                        <div class="panel-hdr-row" style="margin-bottom:8px;">
+                            <h3 style="margin:0;">Third-Party Vision Model (YOLO / ONNX)</h3>
+                            <span class="ts-pill" id="lblClassicOnnxStatus">Built-in CV</span>
+                        </div>
+                        <div class="tr-toolbar" style="margin-bottom:8px;">
+                            <label class="pen-select" style="display:inline-flex; align-items:center; gap:6px; flex:1;">
+                                <span>Backend:</span>
+                                <select id="selClassicVisionBackend" class="pen-select" style="border:none; padding:2px 4px; flex:1;">
+                                    <option value="builtin">Built-in CV + MLP (Default)</option>
+                                    <option value="onnx-52">ONNX YOLO (52-Class / Corner Detector)</option>
+                                    <option value="onnx-hybrid">ONNX Hybrid (YOLO Boxes + Built-in Classifier)</option>
+                                </select>
+                            </label>
+                        </div>
+                        <div class="tr-toolbar" style="margin-bottom:8px; flex-wrap:wrap;">
+                            <input type="file" id="inpOnnxModelFile" accept=".onnx" style="display:none;">
+                            <input type="file" id="inpOnnxMetaFile" accept=".json" style="display:none;">
+                            <button type="button" class="act-btn act-primary" id="btnUploadOnnxModel" title="Upload an Ultralytics YOLOv8/YOLO11 playing-card .onnx model">Upload .onnx Model</button>
+                            <button type="button" class="act-btn" id="btnUploadOnnxMeta" title="Optional meta.json specifying mode (corner-52 / box-52 / box-hybrid / obb-hybrid) and class names">Upload meta.json</button>
+                            <button type="button" class="act-btn act-danger" id="btnDeleteOnnxModel" style="display:none;">Delete ONNX</button>
+                            <span class="suit-meta" id="lblYoloFrameCount" style="margin-left:auto;">0 YOLO frames saved</span>
+                        </div>
+                        <div class="tr-slider-grid" style="margin-bottom:8px;">
+                            <label class="tr-slider-item" title="Minimum YOLO detection confidence (0.10–0.85)">
+                                <span class="tr-slider-hdr"><span>ONNX Conf Thresh</span><b id="valOnnxConf">0.35</b></span>
+                                <input type="range" id="sldOnnxConf" min="0.10" max="0.85" step="0.02" value="0.35">
+                            </label>
+                            <label class="tr-slider-item" title="Non-Maximum Suppression IoU threshold (0.20–0.75)">
+                                <span class="tr-slider-hdr"><span>ONNX NMS IoU</span><b id="valOnnxIou">0.45</b></span>
+                                <input type="range" id="sldOnnxIou" min="0.20" max="0.75" step="0.02" value="0.45">
+                            </label>
+                        </div>
+                        <label class="scan-chk">
+                            <input type="checkbox" id="chkOnnxWebGpu" checked>
+                            <span>Prefer WebGPU acceleration (auto-fallback to WASM SIMD CPU)</span>
+                        </label>
+                        <div class="calib-hint" style="margin-top:6px;">
+                            Drop in any Ultralytics 52-card <code>.onnx</code> above, or fine-tune a custom Play Lounge <code>YOLO11n</code> model locally with <code>tools/yolo_classic/</code> using your saved patches + Tab 2 YOLO frames.
+                        </div>
+                    </div>
+
                     <div id="infiniteHoleOptBox" style="margin-top:12px;">
                         <label class="scan-chk">
                             <input type="checkbox" id="chkTrMonitorHole" checked>
@@ -247,6 +289,7 @@
                         <button type="button" class="act-btn" id="btnRecordBurst" title="Record an 8-second frame burst from live stream to step through deals &amp; test deduplication">Record 8s Burst Clip</button>
                         <button type="button" class="act-btn" id="btnRedetectFrame" title="Re-run candidate detection on current frozen frame">Re-Detect Boxes</button>
                         <button type="button" class="act-btn act-played" id="btnAcceptHighConf" title="Save all auto-detected boxes on this frame with ≥85% Rank &amp; Suit confidence">Accept All ≥85% Conf</button>
+                        <button type="button" class="act-btn" id="btnExportYoloFrame" style="display:none;" title="Export this frozen Classic 7 frame + corrected boxes as PNG + YOLO .txt/.json into data/scanner/classic/yolo_frames/">Save Frame for YOLO</button>
                         <label class="pen-select" style="margin-left:auto; display:inline-flex; align-items:center; gap:6px;">
                             <span>Draw Zone:</span>
                             <select id="selManualZone" class="pen-select" style="border:none; padding:0;">
@@ -644,6 +687,13 @@
                     </label>
 
                     <div class="tr-toolbar">
+                        <select id="selBenchBackend" class="pen-select" style="display:none;" title="Choose which Classic 7 vision backend to benchmark on this clip">
+                            <option value="active">Active Backend</option>
+                            <option value="builtin">Built-in CV + MLP</option>
+                            <option value="onnx-52">ONNX 52-Class</option>
+                            <option value="onnx-hybrid">ONNX Hybrid</option>
+                            <option value="compare">Compare Built-in vs ONNX</option>
+                        </select>
                         <button type="button" class="act-btn act-primary" id="btnRunClipBenchmark">Run Deterministic Replay Benchmark</button>
                     </div>
 
@@ -655,7 +705,8 @@
         </div>
     </div>
 
-    <script src="scanner_model.js?v=83"></script>
-    <script src="trainer.js?v=77"></script>
+    <script src="scanner_model.js?v=84"></script>
+    <script src="scanner_onnx_client.js?v=2"></script>
+    <script src="trainer.js?v=79"></script>
 </body>
 </html>

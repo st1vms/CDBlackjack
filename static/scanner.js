@@ -109,6 +109,39 @@
         () => configs.classic,
         () => models.classic
     );
+    const classicOnnxClient = (typeof window !== 'undefined' && window.BJOnnxClient)
+        ? window.BJOnnxClient.createOnnxClient({ workerUrl: 'scanner_onnx_worker.js?v=2' })
+        : null;
+    const classicOnnxTickInFlight = { dealerFelt: false, playerArc: false };
+    const classicOnnxPreviewInFlight = { dealerFelt: false, playerArc: false };
+    const classicOnnxPreviewCache = {
+        dealerFelt: { cards: [], ts: 0, inferMs: 0, provider: '' },
+        playerArc: { cards: [], ts: 0, inferMs: 0, provider: '' }
+    };
+
+    function shouldUseClassicOnnx() {
+        const cfg = configs.classic;
+        if (!cfg || !cfg.visionBackend || cfg.visionBackend === 'builtin') return false;
+        if (!classicOnnxClient) return false;
+        const st = classicOnnxClient.getStatus();
+        return !!st.ready;
+    }
+
+    async function syncClassicOnnxModel(force) {
+        if (!classicOnnxClient) return;
+        const cfg = configs.classic || {};
+        const wantOnnx = cfg.visionBackend && cfg.visionBackend !== 'builtin';
+        if (!wantOnnx) {
+            await classicOnnxClient.refreshStatus('classic').catch(() => {});
+            await classicOnnxClient.unload().catch(() => {});
+            notifyUi();
+            return;
+        }
+        const preferWebGpu = !(cfg.onnx && cfg.onnx.preferWebGpu === false);
+        await classicOnnxClient.loadForModel('classic', { force: !!force, preferWebGpu }).catch(() => {});
+        notifyUi();
+        if (calibOpen) renderCalibrationPreview();
+    }
 
     let lastOverlayTickMs = 0;
     let lastDealerTickMs = 0;
@@ -368,6 +401,9 @@
                     models[mType] = null;
                     modelMeta[mType] = { trained: false, rankSamples: 0, suitSamples: 0, rankValAcc: null, suitValAcc: null, trainedAt: null };
                 }
+            }
+            if (mType === 'classic') {
+                syncClassicOnnxModel(false);
             }
             if (calibOpen) {
                 syncModalControls();
@@ -650,7 +686,9 @@
             broadcastChan = new BroadcastChannel('bj_scanner_model_updates');
             broadcastChan.onmessage = (ev) => {
                 const data = ev.data || {};
-                if (data.modelType === 'infinite' || data.modelType === 'classic') {
+                if (data.kind === 'onnx' && (data.modelType === 'classic' || !data.modelType)) {
+                    fetchServerModelAndConfig('classic').then(() => syncClassicOnnxModel(true));
+                } else if (data.modelType === 'infinite' || data.modelType === 'classic') {
                     fetchServerModelAndConfig(data.modelType);
                 } else {
                     fetchServerModelAndConfig('infinite');
@@ -1263,27 +1301,56 @@
                     }
                 }
             } else {
-                if (cfg.zones.dealerFelt) {
-                    const dz = extractZonePixels(gameRect, cfg.zones.dealerFelt, zoneCanvas, zoneCtx, 280);
-                    const resD = classicTracker.stepZone('dealerFelt', dz.rgba, dz.w, dz.h, dz.refGameW, dz.refGameH, nowMs, Object.assign({ includePatchRgba: true }, opts));
-                    for (const c of resD.emitted) {
-                        const thumbUrl = (c.cropRgba && c.cropW && c.cropH)
-                            ? makeThumbnailFromRgba(c.cropRgba, c.cropW, c.cropH)
-                            : makeThumbnailDataUrl(zoneCanvas, c.box);
-                        emitConfirmedCard(c, 'dealer', thumbUrl);
+                const useOnnx = shouldUseClassicOnnx();
+                const runClassicZone = (zoneKey, maxDim, emitZone) => {
+                    if (!cfg.zones[zoneKey]) return;
+                    const zp = extractZonePixels(gameRect, cfg.zones[zoneKey], zoneCanvas, zoneCtx, maxDim);
+                    const isDealer = (zoneKey === 'dealerFelt');
+                    if (useOnnx) {
+                        const gate = classicTracker.shouldRunDetector(zoneKey, zp.rgba, zp.w, zp.h, nowMs);
+                        if (!isDealer && gate.cleared && syncMode === 'paired') flushPairedQueueToShoe();
+                        if (!gate.run || classicOnnxTickInFlight[zoneKey]) return;
+                        classicOnnxTickInFlight[zoneKey] = true;
+                        const rgbaSnap = new Uint8ClampedArray(zp.rgba);
+                        const sw = zp.w, sh = zp.h, rW = zp.refGameW, rH = zp.refGameH, sCnt = gate.solidCount;
+                        const tickNow = nowMs;
+                        classicOnnxClient.detectClassicZone(
+                            rgbaSnap, sw, sh, rW, rH, models.classic, cfg,
+                            Object.assign({ isDealerFelt: isDealer, includePatchRgba: true, dropIfBusy: false }, opts)
+                        ).then((res) => {
+                            classicOnnxTickInFlight[zoneKey] = false;
+                            if (!res || !res.ok) return;
+                            classicOnnxPreviewCache[zoneKey] = {
+                                cards: res.cards || [],
+                                ts: performance.now(),
+                                inferMs: res.inferMs || 0,
+                                provider: res.provider || ''
+                            };
+                            const trRes = classicTracker.stepZoneWithDetections(
+                                zoneKey, rgbaSnap, sw, sh, res.cards || [], tickNow, { solidCount: sCnt }
+                            );
+                            for (const c of trRes.emitted) {
+                                const thumbUrl = (c.cropRgba && c.cropW && c.cropH)
+                                    ? makeThumbnailFromRgba(c.cropRgba, c.cropW, c.cropH)
+                                    : '';
+                                emitConfirmedCard(c, emitZone, thumbUrl);
+                            }
+                        }).catch(() => {
+                            classicOnnxTickInFlight[zoneKey] = false;
+                        });
+                    } else {
+                        const res = classicTracker.stepZone(zoneKey, zp.rgba, zp.w, zp.h, zp.refGameW, zp.refGameH, nowMs, Object.assign({ includePatchRgba: true }, opts));
+                        if (!isDealer && res.cleared && syncMode === 'paired') flushPairedQueueToShoe();
+                        for (const c of res.emitted) {
+                            const thumbUrl = (c.cropRgba && c.cropW && c.cropH)
+                                ? makeThumbnailFromRgba(c.cropRgba, c.cropW, c.cropH)
+                                : makeThumbnailDataUrl(zoneCanvas, c.box);
+                            emitConfirmedCard(c, emitZone, thumbUrl);
+                        }
                     }
-                }
-                if (cfg.zones.playerArc) {
-                    const pz = extractZonePixels(gameRect, cfg.zones.playerArc, zoneCanvas, zoneCtx, 640);
-                    const resP = classicTracker.stepZone('playerArc', pz.rgba, pz.w, pz.h, pz.refGameW, pz.refGameH, nowMs, Object.assign({ includePatchRgba: true }, opts));
-                    if (resP.cleared && syncMode === 'paired') flushPairedQueueToShoe();
-                    for (const c of resP.emitted) {
-                        const thumbUrl = (c.cropRgba && c.cropW && c.cropH)
-                            ? makeThumbnailFromRgba(c.cropRgba, c.cropW, c.cropH)
-                            : makeThumbnailDataUrl(zoneCanvas, c.box);
-                        emitConfirmedCard(c, 'seat', thumbUrl);
-                    }
-                }
+                };
+                runClassicZone('dealerFelt', 280, 'dealer');
+                runClassicZone('playerArc', 640, 'seat');
             }
         }
     }
@@ -2335,15 +2402,55 @@
             if (hObs.present && hObs.card) cards = [hObs.card];
         } else {
             const isD = (zoneKey === 'dealerFelt');
-            const bg = classicTracker.getBg(zoneKey);
-            const { solid } = ModelCore.buildClassicFeltSolidMask(zp.rgba, zp.w, zp.h, bg, cfg);
-            cards = ModelCore.detectClassicFeltZone(zp.rgba, zp.w, zp.h, zp.refGameW, zp.refGameH, solid, mod, cfg,
-                Object.assign({ isDealerFelt: isD }, opts));
+            if (shouldUseClassicOnnx()) {
+                const cache = classicOnnxPreviewCache[zoneKey];
+                cards = (cache && (performance.now() - cache.ts) < 1500) ? cache.cards : [];
+                if (!classicOnnxPreviewInFlight[zoneKey]) {
+                    classicOnnxPreviewInFlight[zoneKey] = true;
+                    const rgbaSnap = new Uint8ClampedArray(zp.rgba);
+                    const sw = zp.w, sh = zp.h, rW = zp.refGameW, rH = zp.refGameH;
+                    classicOnnxClient.detectClassicZone(
+                        rgbaSnap, sw, sh, rW, rH, mod, cfg,
+                        Object.assign({ isDealerFelt: isD, dropIfBusy: true }, opts)
+                    ).then((res) => {
+                        classicOnnxPreviewInFlight[zoneKey] = false;
+                        if (res && res.ok) {
+                            classicOnnxPreviewCache[zoneKey] = {
+                                cards: res.cards || [],
+                                ts: performance.now(),
+                                inferMs: res.inferMs || 0,
+                                provider: res.provider || ''
+                            };
+                        }
+                    }).catch(() => { classicOnnxPreviewInFlight[zoneKey] = false; });
+                }
+            } else {
+                const bg = classicTracker.getBg(zoneKey);
+                const { solid } = ModelCore.buildClassicFeltSolidMask(zp.rgba, zp.w, zp.h, bg, cfg);
+                cards = ModelCore.detectClassicFeltZone(zp.rgba, zp.w, zp.h, zp.refGameW, zp.refGameH, solid, mod, cfg,
+                    Object.assign({ isDealerFelt: isD }, opts));
+            }
         }
 
         const rx = normZone[0] * zw, ry = normZone[1] * zh;
         const scaleX = (normZone[2] * zw) / zp.w;
         const scaleY = (normZone[3] * zh) / zp.h;
+        if ((zoneKey === 'playerArc' || zoneKey === 'dealerFelt') && shouldUseClassicOnnx()) {
+            const st = classicOnnxClient.getStatus();
+            const cMeta = classicOnnxPreviewCache[zoneKey];
+            const msTxt = (cMeta && cMeta.inferMs) ? `${Math.round(cMeta.inferMs)}ms` : 'ready';
+            const badge = `ONNX · ${(st.provider || 'wasm').toUpperCase()} · ${msTxt}`;
+            ctx.save();
+            ctx.font = 'bold 10px monospace';
+            const bw = Math.ceil(ctx.measureText(badge).width) + 10;
+            const bx = rx + normZone[2] * zw - bw - 3;
+            const by = Math.max(2, ry - 15);
+            ctx.fillStyle = 'rgba(16, 185, 129, 0.90)';
+            ctx.fillRect(bx, by, bw, 14);
+            ctx.fillStyle = '#071a13';
+            ctx.fillText(badge, bx + 5, by + 10);
+            ctx.restore();
+        }
         const boxes = cards.map(c => ({
             c,
             x: rx + c.box.x * scaleX,
@@ -2899,6 +3006,7 @@
             configDirty: !!configDirty[presetMode],
             profileCount: (serverProfiles[presetMode] || []).length,
             modelInfo: Object.assign({}, modelMeta[presetMode]),
+            onnxStatus: classicOnnxClient ? classicOnnxClient.getStatus() : null,
             confirmQueue: confirmQueue.slice(),
             pairedQueue: pairedQueue.slice(),
             recentDetections: recentDetections.slice(),

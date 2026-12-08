@@ -71,6 +71,13 @@
                 },
                 seats: buildDefaultClassicSeats(),
                 useExplicitSeats: false,
+                visionBackend: 'builtin', // 'builtin' | 'onnx-52' | 'onnx-hybrid'
+                onnx: {
+                    confThresh: 0.35,
+                    iouThresh: 0.45,
+                    preferWebGpu: true,
+                    fallbackToBuiltin: true
+                },
                 colorCalib: {
                     paperLumMin: 186,
                     paperSatMax: 38,
@@ -177,6 +184,13 @@
         if (typeof partial.monitorHole === 'boolean') base.monitorHole = partial.monitorHole;
         if (typeof partial.pauseHoleOnBets === 'boolean') base.pauseHoleOnBets = partial.pauseHoleOnBets;
         if (typeof partial.useExplicitSeats === 'boolean') base.useExplicitSeats = partial.useExplicitSeats;
+        if (typeof partial.visionBackend === 'string' &&
+            (partial.visionBackend === 'builtin' || partial.visionBackend === 'onnx-52' || partial.visionBackend === 'onnx-hybrid')) {
+            base.visionBackend = partial.visionBackend;
+        }
+        if (partial.onnx && typeof partial.onnx === 'object' && base.onnx) {
+            Object.assign(base.onnx, partial.onnx);
+        }
         if (partial.zones && typeof partial.zones === 'object') {
             for (const k of Object.keys(base.zones)) {
                 if (Array.isArray(partial.zones[k]) && partial.zones[k].length === 4) {
@@ -987,7 +1001,8 @@
         const cfg = o.config || createDefaultConfig(o.modelType || 'infinite');
         const cc = cfg.colorCalib || {};
         const zoneKey = o.zoneKey || o.zone || 'player';
-        const isInfiniteFourCorner = (cfg.modelType !== 'classic' && (zoneKey === 'dealer' || zoneKey === 'player' || zoneKey === 'hole'));
+        const isClassicMode = (cfg.modelType === 'classic');
+        const isInfiniteFourCorner = (!isClassicMode && (zoneKey === 'dealer' || zoneKey === 'player' || zoneKey === 'hole'));
         const excludeBox = o.excludeBox || null;
         const deskewAngle = typeof o.deskewAngle === 'number' ? o.deskewAngle : 0;
 
@@ -1018,6 +1033,9 @@
         const paperLumMin = typeof cc.paperLumMin === 'number' ? cc.paperLumMin : 178;
         const paperSatMax = typeof cc.paperSatMax === 'number' ? cc.paperSatMax : 44;
         const feltGreenDelta = typeof cc.feltGreenDelta === 'number' ? cc.feltGreenDelta : 12;
+        const checkFelt = (r, g, b, lum) => isClassicMode
+            ? isTableFeltColor(r, g, b, lum, feltGreenDelta)
+            : (g > r + feltGreenDelta && g > b + 6);
 
         const whiteMask = sharedScratch.u8('ef_white', area);
         const inkMap = sharedScratch.f32('ef_ink', area);
@@ -1054,7 +1072,7 @@
                 if (lum >= 92) {
                     const mx = r > g ? (r > b ? r : b) : (g > b ? g : b);
                     const mn = r < g ? (r < b ? r : b) : (g < b ? g : b);
-                    const isFelt = isTableFeltColor(r, g, b, lum, feltGreenDelta);
+                    const isFelt = checkFelt(r, g, b, lum);
                     const isSkin = (r > g + 16 && (r - b) > 30 && lum < 205);
                     if ((mx - mn) <= dimSatMax && !isFelt && !isSkin) {
                         const binL = Math.max(0, Math.min(255, Math.round(lum)));
@@ -1070,6 +1088,7 @@
         }
 
         const isPhysicalZone = (zoneKey === 'hole' || zoneKey === 'dealerFelt' || zoneKey === 'seat' || zoneKey === 'playerArc');
+        const isClassicPhysicalZone = (isClassicMode && isPhysicalZone);
 
         // Adaptive local paper normalization for dimmed / sitting-out / dealer-shadowed cards
         // where card paper drops to lum ~104-176 instead of bright ~235 white.
@@ -1100,7 +1119,7 @@
                         const idx = (y * lw + x) * 4;
                         const r = localRgba[idx], g = localRgba[idx + 1], b = localRgba[idx + 2];
                         const lum = lums[p];
-                        const isFelt = isTableFeltColor(r, g, b, lum, feltGreenDelta);
+                        const isFelt = checkFelt(r, g, b, lum);
                         const isSkin = (r > g + 16 && (r - b) > 30 && lum < 205);
                         if (!isFelt && !isSkin && isWhitePaper(r, g, b, effPaperLumMin, dimSatMax)) {
                             whiteMask[p] = 1;
@@ -1121,7 +1140,7 @@
         // shadowed neutral paper sheets into whiteMask and build a local paper-luminance map so shadowed
         // white paper never turns into a giant black ink blob and ink inside the shadow stays crisp!
         let localPaperMap = null;
-        if (isPhysicalZone && whiteFrac >= 0.10) {
+        if (isClassicPhysicalZone && whiteFrac >= 0.10) {
             const shCand = sharedScratch.u8('ef_shc', area);
             const shLumMin = Math.max(92, paperLumMin - 86);
             const shSatMax = Math.min(26, Math.max(18, paperSatMax - 8));
@@ -1266,7 +1285,7 @@
         // exterior table felt, felt gaps across adjacent cards/text, and 1px AA card borders are 100% masked!
         const exteriorMask = sharedScratch.u8('ef_ext', area);
         let extCount = 0;
-        {
+        if (isClassicMode) {
             const blockFlood = sharedScratch.u8('ef_bfl', area);
             const isFeltPx = sharedScratch.u8('ef_felt', area);
             const whiteWallLumMin = Math.max(88, Math.min(Math.round(paperLum - 22), Math.round(paperLum - 56)));
@@ -1538,8 +1557,10 @@
                         // Bright glossy pink fingernails (e.g. [244,196,200], [205,167,174]) can exceed paperLum
                         // or pass whiteMask while still having redness 22..82 and high G/R, B/R ratios;
                         // clean white card paper stops at redness < 22 and crimson card ink stops at g < 0.64*r!
-                        const isGlossyNail = (r >= 165 && g >= r * 0.64 && b >= r * 0.62 &&
-                            g >= b - 14 && redness >= 22 && redness <= 82);
+                        const isGlossyNail = (r >= 165 && redness >= 20 && redness <= 88 && (
+                            (g >= r * 0.64 && b >= r * 0.62 && g >= b - 14) ||
+                            (g >= r * 0.50 && b >= r * 0.60 && b >= g + 8)
+                        ));
                         const isWarmTip = (!whiteMask[np] && r >= 132 && g >= r * 0.54 && b >= r * 0.48 &&
                             g >= b - 14 && redness >= 22 && redness <= 88 && lums[np] < paperLum - 4);
                         if (isFlesh || isGlossyNail || isWarmTip) {
@@ -1594,7 +1615,7 @@
                 const idx = (y * lw + x) * 4;
                 const r = localRgba[idx], g = localRgba[idx + 1], b = localRgba[idx + 2];
                 const lum = lums[p];
-                if (isTableFeltColor(r, g, b, lum, feltGreenDelta)) continue;
+                if (checkFelt(r, g, b, lum)) continue;
                 if (isGoldCoinOrSparkle(r, g, b)) continue;
 
                 const maxGB = g > b ? g : b;
@@ -1629,7 +1650,7 @@
                     const locLumaDenom = localPaperMap ? Math.max(36, locPaper - Math.round(70 * locDimScale)) : redLumaDenom;
                     const wChr = Math.min(1.0, Math.max(0.35, (redness - (locRednessMin - 10)) / locRedDenom));
                     let w = wChr;
-                    if (isPhysicalZone) {
+                    if (isClassicPhysicalZone) {
                         const wLuma = Math.min(1.0, Math.max(0, locPaper - lum) / locLumaDenom);
                         w = Math.min(1.0, Math.max(wLuma * 0.92, Math.min(wChr, wLuma * 1.40)));
                     }
@@ -1697,7 +1718,7 @@
                 const idx = (y * lw + x) * 4;
                 const r = localRgba[idx], g = localRgba[idx + 1], b = localRgba[idx + 2];
                 const lum = lums[p];
-                if (isTableFeltColor(r, g, b, lum, feltGreenDelta)) continue;
+                if (checkFelt(r, g, b, lum)) continue;
                 if (isGoldCoinOrSparkle(r, g, b)) continue;
                 const redness = r - (g > b ? g : b);
                 const locP = localPaperMap ? localPaperMap[p] : paperLum;
@@ -1705,7 +1726,7 @@
                 if (color === 'R') {
                     const rCut = localPaperMap
                         ? (locP - Math.max(18, Math.round(24 * locDs)))
-                        : (isPhysicalZone ? physRedBinLumMax : redLumMax);
+                        : (isClassicPhysicalZone ? physRedBinLumMax : redLumMax);
                     const locRMin = localPaperMap ? Math.max(58, Math.round(baseRedMinR * locDs)) : redMinR;
                     const locRedMin = localPaperMap ? Math.max(14, Math.round(baseRednessMin * locDs)) : rednessMin;
                     const locCoreCut = localPaperMap ? (locP - Math.max(36, Math.round(52 * locDs))) : redDarkCoreLumCut;
@@ -1714,7 +1735,7 @@
                     const locLumaDen = localPaperMap ? Math.max(36, locP - Math.round(70 * locDs)) : redLumaDenom;
                     if (r >= locRMin && redness >= locRedMin && lum < rCut) {
                         bin[p] = 1;
-                    } else if (isPhysicalZone && r >= locCoreRMin && redness >= locCoreRedMin && lum <= locCoreCut) {
+                    } else if (isClassicPhysicalZone && r >= locCoreRMin && redness >= locCoreRedMin && lum <= locCoreCut) {
                         // Rescue 4:2:0 chroma-weak dark red cores & thin red digit strokes (e.g. '3' arch)
                         // while rejecting neutral black ink (redness <= 6) and grey barcodes!
                         bin[p] = 1;
@@ -1723,7 +1744,7 @@
                     }
                 } else {
                     const isCardPerimeter = atYEdge || lx === 0 || lx === rw - 1 ||
-                        !cardInterior[p - rw] || !cardInterior[p + rw] || !cardInterior[p - 1] || !cardInterior[p + 1];
+                        (isClassicMode && (!cardInterior[p - rw] || !cardInterior[p + rw] || !cardInterior[p - 1] || !cardInterior[p + 1]));
                     const locBinBlk = localPaperMap ? (locP - Math.max(20, Math.round(blackLumOff * locDs))) : binBlkCut;
                     const locDarkBlk = localPaperMap ? Math.min(154, locP - Math.max(28, Math.round((blackLumOff + 14) * locDs))) : darkInkCutoff;
                     const cut = isCardPerimeter ? Math.min(locBinBlk, locDarkBlk) : locBinBlk;
@@ -1950,7 +1971,7 @@
                         const idx = (y * lw + x) * 4;
                         const r = localRgba[idx], g = localRgba[idx + 1], b = localRgba[idx + 2];
                         const lum = lums[p];
-                        if (isTableFeltColor(r, g, b, lum, feltGreenDelta)) continue;
+                        if (checkFelt(r, g, b, lum)) continue;
                         if (isGoldCoinOrSparkle(r, g, b)) continue;
                         const maxGB = g > b ? g : b;
                         const redness = r - maxGB;
@@ -2002,7 +2023,7 @@
             const idx = (y * lw + x) * 4;
             const r = localRgba[idx], g = localRgba[idx + 1], b = localRgba[idx + 2];
             const lum = lums[p];
-            if (isTableFeltColor(r, g, b, lum, feltGreenDelta)) return { ink: 0, chr: 0 };
+            if (checkFelt(r, g, b, lum)) return { ink: 0, chr: 0 };
             if (isGoldCoinOrSparkle(r, g, b)) return { ink: 0, chr: 0 };
             const maxGB = g > b ? g : b;
             const redness = r - maxGB;
@@ -2012,12 +2033,12 @@
             const isRedPx = (r >= redMinR && redness >= rednessMin && sat >= redSatMin && lum < redLumMax);
             const touchesExt = (lx > 0 && exteriorMask[p - 1]) || (lx + 1 < rw && exteriorMask[p + 1]) ||
                 (ly > 0 && exteriorMask[p - rw]) || (ly + 1 < rh && exteriorMask[p + rw]);
-            const isRedDarkCore = (isPhysicalZone && !touchesExt &&
+            const isRedDarkCore = (isClassicPhysicalZone && !touchesExt &&
                 r >= redDarkCoreMinR && redness >= redDarkCoreRedMin && lum <= redDarkCoreLumCut);
             const blkCut = touchesExt ? darkInkCutoff : inkLumCutoff;
             const isBlkPx = (lum <= blkCut && redness < rednessMin);
             if ((explicitTargetColor === 'R' || allowAnyInk) && (isRedPx || isRedDarkCore)) {
-                if (isPhysicalZone) {
+                if (isClassicPhysicalZone) {
                     const lumaDrop = Math.max(0, paperLum - lum);
                     const wLuma = Math.min(1.0, lumaDrop / redLumaDenom);
                     if (isRedPx) {
@@ -2255,7 +2276,7 @@
             // Exclude pixels belonging to OTHER neighboring blobs (e.g. adjacent suit pip corner)
             // intruding into the axis-aligned auto-detected rankBox!
             let rankForeign = null;
-            if (!usedExplicitRankAnchor && rankBlobs.length > 0 && blobs.length > rankBlobs.length) {
+            if (isClassicMode && !usedExplicitRankAnchor && rankBlobs.length > 0 && blobs.length > rankBlobs.length) {
                 const ownM = new Uint8Array(gw * gh);
                 for (const rb of rankBlobs) {
                     const px = rb.pixels;
@@ -2297,7 +2318,7 @@
                     if (rankForeign && rankForeign[subIdx]) continue;
                     const lx = sx0 + xx, ly = sy0 + yy;
                     const p = ly * rw + lx;
-                    const softScale = isPhysicalZone ? 0.68 : 0.40;
+                    const softScale = isClassicPhysicalZone ? 0.68 : 0.40;
                     const val = usedExplicitRankAnchor
                         ? sampleExplicitPixel(lx, ly, false).ink
                         : (bin[p] ? Math.max(0.72, inkMap[p]) : Math.min(0.82, inkMap[p] * softScale));
@@ -2312,7 +2333,7 @@
                     }
                 }
             }
-            if (isPhysicalZone || usedExplicitRankAnchor) {
+            if (isClassicMode && (isClassicPhysicalZone || usedExplicitRankAnchor)) {
                 const extSub = extCount > 0 ? new Uint8Array(gw * gh) : null;
                 if (extSub) {
                     for (let yy = 0; yy < gh; yy++) {
@@ -2504,7 +2525,7 @@
             let suitSubMass = 0;
             // Exclude pixels belonging to OTHER neighboring blobs intruding into auto-detected suitBox
             let suitForeign = null;
-            if (!usedExplicitSuitAnchor && bestPip && blobs.length > 1) {
+            if (isClassicMode && !usedExplicitSuitAnchor && bestPip && blobs.length > 1) {
                 const ownM = new Uint8Array(sw * sh);
                 const px = bestPip.pixels;
                 for (let k = 0; k < px.length; k += 2) {
@@ -2551,7 +2572,7 @@
                         subChr[subIdx] = sp.chr;
                         suitSubMass += sp.ink;
                     } else {
-                        const binFloor = (isPhysicalZone && color === 'R') ? 0.42 : 0.65;
+                        const binFloor = (isClassicPhysicalZone && color === 'R') ? 0.42 : 0.65;
                         const val = bin[p] ? Math.max(binFloor, inkMap[p]) : (inkMap[p] * 0.45);
                         sub[subIdx] = val;
                         subChr[subIdx] = redChromaMap[p];
@@ -2568,7 +2589,7 @@
                     }
                 }
             }
-            if (isPhysicalZone || usedExplicitSuitAnchor) {
+            if (isClassicMode && (isClassicPhysicalZone || usedExplicitSuitAnchor)) {
                 const extSub = extCount > 0 ? new Uint8Array(sw * sh) : null;
                 if (extSub) {
                     for (let yy = 0; yy < sh; yy++) {
@@ -10895,7 +10916,638 @@
             return { emitted, cleared: false };
         }
 
-        return { stepZone, reset, setEmptyFeltBg, getBg: (k) => zones[k] ? zones[k].bgRgba : null };
+        // Pre-check gate for async external vision backends (ONNX/YOLO Web Worker):
+        // Runs cheap <0.2ms motion + empty-felt + dealer-collecting checks so ONNX only executes when settled!
+        function shouldRunDetector(zoneKey, rgba, w, h, nowMs) {
+            const cfg = getConfig ? getConfig() : createDefaultConfig('classic');
+            const tr = cfg.tracker || {};
+            const st = zones[zoneKey];
+            const isDealer = (zoneKey === 'dealerFelt');
+            if (!st) return { run: false, cleared: false };
+
+            const mot = measureFastMotion(st.prevSubLums, rgba, w, h, { ignoreGold: true });
+            st.prevSubLums = mot.curSubLums;
+            if (mot.meanDiff > (tr.motionMeanMax || 2.8) || mot.maxBlockDiff > (tr.motionBlockMax || 10.5)) {
+                st.quietFrames = 0;
+                return { run: false, cleared: false, reason: 'motion' };
+            }
+            st.quietFrames++;
+            const needFrames = Math.max(2, tr.confirmFrames || 3);
+            if (st.quietFrames < needFrames) {
+                return { run: false, cleared: false, reason: 'settling' };
+            }
+
+            const { solid, solidCount } = buildClassicFeltSolidMask(rgba, w, h, st.bgRgba, cfg);
+            const minPresent = Math.max(85, Math.round(w * h * 0.0022));
+            if (solidCount < minPresent) {
+                st.emptyTicks++;
+                if (!st.bgRgba || st.bgRgba.length !== rgba.length) {
+                    st.bgRgba = new Uint8ClampedArray(rgba);
+                }
+                if (st.emptyTicks >= (tr.emptyQuietTicks || 4)) {
+                    const hadCards = st.slots.length > 0 || st.settledSolid !== null;
+                    st.slots = [];
+                    st.pending = [];
+                    st.settledSolid = null;
+                    st.settledCount = 0;
+                    st.peakSolid = 0;
+                    st.collecting = false;
+                    return { run: false, cleared: hadCards, reason: 'empty' };
+                }
+                return { run: false, cleared: false, reason: 'empty_wait' };
+            }
+            st.emptyTicks = 0;
+
+            if (isDealer && st.peakSolid >= 280 && solidCount < st.peakSolid * 0.62) {
+                st.collecting = true;
+            }
+            if (st.collecting || (!isDealer && zones.dealerFelt.collecting)) {
+                return { run: false, cleared: false, reason: 'collecting' };
+            }
+            return { run: true, cleared: false, solid, solidCount };
+        }
+
+        // Feed externally detected cards (e.g. from ONNX/YOLO Web Worker) into the Classic 7 anti-duplicate tracker.
+        // Uses lightweight 2-frame consensus voting on new cards + IoU/NCC/seat dedup so transient single-frame
+        // neural glitches never emit false counts while covered/rearranged cards never double-emit.
+        function stepZoneWithDetections(zoneKey, rgba, w, h, detCards, nowMs, opts) {
+            const cfg = getConfig ? getConfig() : createDefaultConfig('classic');
+            const tr = cfg.tracker || {};
+            const st = zones[zoneKey];
+            const o = opts || {};
+            const emitted = [];
+            if (!st) return { emitted, cleared: false };
+
+            const cards = Array.isArray(detCards) ? detCards : [];
+            const nccMin = tr.sameSlotNccMin || 0.58;
+            const iouMin = tr.sameSlotIoUMin || 0.32;
+            const cooldownMs = tr.sameCardCooldownMs || 1100;
+            const needVotes = o.immediate ? 1 : Math.max(1, Math.min(2, tr.onnxConfirmVotes || 2));
+            if (!Array.isArray(st.pending)) st.pending = [];
+
+            // Expire stale pending candidates not seen in the last 1.2s
+            st.pending = st.pending.filter(p => (nowMs - p.lastTs) <= 1200);
+
+            for (const c of cards) {
+                if (!c || !c.box) continue;
+                const dup = st.slots.some(sl => {
+                    const iou = boxIoU(sl.box, c.box);
+                    const appSim = (sl.appearanceHash && c.appearanceHash) ? nccScore(sl.appearanceHash, c.appearanceHash) : 0;
+                    const sameSeat = sl.seatEstimate === c.seatEstimate;
+                    const sameExact = !!(sl.rank && c.rank && sl.rank === c.rank && sl.suit && c.suit && sl.suit === c.suit);
+                    if (iou >= iouMin && sl.color === c.color && (sameExact || appSim >= nccMin || (sl.rank && sl.rank === c.rank))) {
+                        return true;
+                    }
+                    // Center-proximity guard for tight corner boxes shifted by a few pixels across frames
+                    const cxA = sl.box.x + sl.box.w * 0.5, cyA = sl.box.y + sl.box.h * 0.5;
+                    const cxB = c.box.x + c.box.w * 0.5, cyB = c.box.y + c.box.h * 0.5;
+                    const cDist = Math.hypot(cxA - cxB, cyA - cyB);
+                    const nearR = Math.max(14, Math.min(sl.box.w, sl.box.h, c.box.w, c.box.h) * 0.85);
+                    if (sameExact && cDist <= nearR) return true;
+                    if (sameSeat && (nowMs - sl.ts) < cooldownMs && sl.color === c.color && (sameExact || appSim >= nccMin + 0.08)) {
+                        return true;
+                    }
+                    return false;
+                });
+                if (dup) continue;
+
+                // Match against pending temporal-consensus buffer
+                let matchP = null;
+                for (const p of st.pending) {
+                    const iou = boxIoU(p.box, c.box);
+                    const cxA = p.box.x + p.box.w * 0.5, cyA = p.box.y + p.box.h * 0.5;
+                    const cxB = c.box.x + c.box.w * 0.5, cyB = c.box.y + c.box.h * 0.5;
+                    const near = Math.hypot(cxA - cxB, cyA - cyB) <= Math.max(14, Math.max(c.box.w, c.box.h) * 0.65);
+                    if ((iou >= 0.25 || near) && p.color === c.color) {
+                        matchP = p;
+                        break;
+                    }
+                }
+                if (!matchP) {
+                    matchP = {
+                        box: c.box,
+                        color: c.color,
+                        seatEstimate: c.seatEstimate,
+                        votes: 0,
+                        rankVotes: {},
+                        suitVotes: {},
+                        bestCard: c,
+                        bestConf: (c.rankConf || 0) + (c.suitConf || 0),
+                        lastTs: nowMs
+                    };
+                    st.pending.push(matchP);
+                }
+                matchP.votes++;
+                matchP.lastTs = nowMs;
+                matchP.box = c.box;
+                if (c.rank) addVote(matchP.rankVotes, c.rank, Math.max(0.2, c.rankConf || 0.7), c.rankConf || 0.7);
+                if (c.suit) addVote(matchP.suitVotes, c.suit, Math.max(0.2, c.suitConf || 0.7), c.suitConf || 0.7);
+                const cScore = (c.rankConf || 0) + (c.suitConf || 0);
+                if (cScore >= matchP.bestConf) {
+                    matchP.bestConf = cScore;
+                    matchP.bestCard = c;
+                }
+
+                if (matchP.votes >= needVotes) {
+                    const rv = aggregateVoteDistribution(matchP.rankVotes, matchP.bestCard.rank, matchP.bestCard.rankConf);
+                    const sv = aggregateVoteDistribution(matchP.suitVotes, matchP.bestCard.suit, matchP.bestCard.suitConf);
+                    const finalCard = Object.assign({}, matchP.bestCard, {
+                        rank: rv.key || matchP.bestCard.rank || '',
+                        rankConf: rv.key ? Math.max(rv.conf, matchP.bestCard.rankConf || 0) : (matchP.bestCard.rankConf || 0),
+                        suit: sv.key || matchP.bestCard.suit || matchP.color,
+                        suitConf: sv.key ? Math.max(sv.conf, matchP.bestCard.suitConf || 0) : (matchP.bestCard.suitConf || 0),
+                        pipConf: sv.key ? Math.max(sv.conf, matchP.bestCard.pipConf || matchP.bestCard.suitConf || 0) : (matchP.bestCard.pipConf || 0)
+                    });
+                    st.slots.push({
+                        box: finalCard.box,
+                        color: finalCard.color,
+                        suit: finalCard.suit,
+                        rank: finalCard.rank,
+                        seatEstimate: finalCard.seatEstimate,
+                        appearanceHash: finalCard.appearanceHash,
+                        ts: nowMs
+                    });
+                    emitted.push(finalCard);
+                    st.pending = st.pending.filter(p => p !== matchP);
+                }
+            }
+
+            if (o.solidCount && o.solidCount > st.peakSolid) {
+                st.peakSolid = o.solidCount;
+            }
+            return { emitted, cleared: false };
+        }
+
+        return {
+            stepZone,
+            shouldRunDetector,
+            stepZoneWithDetections,
+            reset,
+            setEmptyFeltBg,
+            getBg: (k) => zones[k] ? zones[k].bgRgba : null
+        };
+    }
+
+    // -----------------------------------------------------------------------
+    // 7B. Third-Party ONNX / YOLO Vision Decoding, Dual-Corner Merging & Hybrid Classic Classifier
+    // -----------------------------------------------------------------------
+    // Default 52-card alphabetical order matching standard Roboflow/Ultralytics playing-cards datasets
+    const DEFAULT_YOLO_52_CLASSES = (() => {
+        const list = [];
+        for (const r of ['10', '2', '3', '4', '5', '6', '7', '8', '9', 'A', 'J', 'K', 'Q']) {
+            for (const s of ['C', 'D', 'H', 'S']) list.push(r + s);
+        }
+        return list;
+    })();
+
+    // Normalize arbitrary third-party playing-card class labels ('10C', 'TC', 'kh', 'Ace of Spades', 'card_back', 'card')
+    function normalizeCardClassName(rawLabel) {
+        const raw = String(rawLabel == null ? '' : rawLabel).trim();
+        if (!raw) return { kind: 'generic', rank: '', suit: '', color: null, inverted: false };
+        const low = raw.toLowerCase().replace(/[\s\-]+/g, '_');
+        if (low === 'back' || low === 'card_back' || low === 'facedown' || low === 'face_down' || low === 'hole_back' || low === 'back_card') {
+            return { kind: 'back', rank: '', suit: '', color: null, inverted: false };
+        }
+        if (low === 'card' || low === 'playing_card' || low === 'card_corner' || low === 'corner' ||
+            low === 'card_upright' || low === 'card_inverted' || low === 'corner_upright' || low === 'corner_inverted') {
+            return { kind: 'generic', rank: '', suit: '', color: null, inverted: low.includes('invert') };
+        }
+
+        const suitWords = {
+            s: 'S', spade: 'S', spades: 'S', '\u2660': 'S',
+            c: 'C', club: 'C', clubs: 'C', '\u2663': 'C',
+            h: 'H', heart: 'H', hearts: 'H', '\u2665': 'H',
+            d: 'D', diamond: 'D', diamonds: 'D', '\u2666': 'D'
+        };
+        const rankWords = {
+            a: 'A', ace: 'A', '1': 'A',
+            '2': '2', two: '2', '3': '3', three: '3', '4': '4', four: '4',
+            '5': '5', five: '5', '6': '6', six: '6', '7': '7', seven: '7',
+            '8': '8', eight: '8', '9': '9', nine: '9',
+            '10': '10', t: '10', ten: '10',
+            j: 'J', jack: 'J', q: 'Q', queen: 'Q', k: 'K', king: 'K'
+        };
+
+        // Pattern 1: compact rank+suit ('10C', 'KH', 'td', 'A♠', '7♦')
+        let m = raw.match(/^(10|[2-9]|[ajqktAJQKT])([schdSCHD\u2660\u2663\u2665\u2666])$/);
+        if (m) {
+            const rank = rankWords[m[1].toLowerCase()];
+            const suit = suitWords[m[2].toLowerCase()] || suitWords[m[2]];
+            if (rank && suit) {
+                return { kind: 'card', rank, suit, color: (suit === 'H' || suit === 'D') ? 'R' : 'B', inverted: false };
+            }
+        }
+        // Pattern 2: compact suit+rank ('S10', 'hA', 'dK')
+        m = raw.match(/^([schdSCHD\u2660\u2663\u2665\u2666])(10|[2-9]|[ajqktAJQKT])$/);
+        if (m) {
+            const suit = suitWords[m[1].toLowerCase()] || suitWords[m[1]];
+            const rank = rankWords[m[2].toLowerCase()];
+            if (rank && suit) {
+                return { kind: 'card', rank, suit, color: (suit === 'H' || suit === 'D') ? 'R' : 'B', inverted: false };
+            }
+        }
+        // Pattern 3: verbose tokens ('ace_of_spades', '10_hearts', 'queen_diamonds_inv')
+        const toks = low.split('_').filter(Boolean);
+        let fRank = '', fSuit = '';
+        const inv = toks.some(t => t === 'inv' || t === 'inverted' || t === 'br');
+        for (const t of toks) {
+            if (!fRank && rankWords[t]) fRank = rankWords[t];
+            else if (!fSuit && suitWords[t]) fSuit = suitWords[t];
+        }
+        if (fRank && fSuit) {
+            return { kind: 'card', rank: fRank, suit: fSuit, color: (fSuit === 'H' || fSuit === 'D') ? 'R' : 'B', inverted: inv };
+        }
+        return { kind: 'generic', rank: '', suit: '', color: null, inverted: inv };
+    }
+
+    // Aspect-preserving bilinear letterbox resize from RGBA [srcW x srcH] to NCHW Float32 [1, 3, dstH, dstW] in [0..1]
+    function letterboxRgbaToNchw(rgba, srcW, srcH, dstW, dstH, padVal) {
+        const pv = (typeof padVal === 'number' ? padVal : 114) / 255.0;
+        const scale = Math.min(dstW / Math.max(1, srcW), dstH / Math.max(1, srcH));
+        const newW = Math.max(1, Math.round(srcW * scale));
+        const newH = Math.max(1, Math.round(srcH * scale));
+        const padX = Math.floor((dstW - newW) * 0.5);
+        const padY = Math.floor((dstH - newH) * 0.5);
+        const plane = dstW * dstH;
+        const out = new Float32Array(3 * plane);
+        out.fill(pv);
+
+        const invScale = 1 / Math.max(1e-6, scale);
+        for (let dy = 0; dy < newH; dy++) {
+            const sy = Math.max(0, Math.min(srcH - 1, (dy + 0.5) * invScale - 0.5));
+            const y0 = Math.floor(sy);
+            const y1 = Math.min(srcH - 1, y0 + 1);
+            const fy = sy - y0;
+            const dstRow = (padY + dy) * dstW + padX;
+            const sRow0 = y0 * srcW;
+            const sRow1 = y1 * srcW;
+            for (let dx = 0; dx < newW; dx++) {
+                const sx = Math.max(0, Math.min(srcW - 1, (dx + 0.5) * invScale - 0.5));
+                const x0 = Math.floor(sx);
+                const x1 = Math.min(srcW - 1, x0 + 1);
+                const fx = sx - x0;
+                const i00 = (sRow0 + x0) * 4, i10 = (sRow0 + x1) * 4;
+                const i01 = (sRow1 + x0) * 4, i11 = (sRow1 + x1) * 4;
+                const w00 = (1 - fx) * (1 - fy), w10 = fx * (1 - fy), w01 = (1 - fx) * fy, w11 = fx * fy;
+                const dp = dstRow + dx;
+                out[dp]             = (rgba[i00] * w00 + rgba[i10] * w10 + rgba[i01] * w01 + rgba[i11] * w11) * (1 / 255);
+                out[plane + dp]     = (rgba[i00 + 1] * w00 + rgba[i10 + 1] * w10 + rgba[i01 + 1] * w01 + rgba[i11 + 1] * w11) * (1 / 255);
+                out[2 * plane + dp] = (rgba[i00 + 2] * w00 + rgba[i10 + 2] * w10 + rgba[i01 + 2] * w01 + rgba[i11 + 2] * w11) * (1 / 255);
+            }
+        }
+        return { data: out, dims: [1, 3, dstH, dstW], scale, padX, padY, dstW, dstH };
+    }
+
+    // Universal Ultralytics/YOLOv5/YOLOv8/YOLO11/YOLO-OBB ONNX output decoder + NMS
+    function decodeYoloTensor(outputData, dims, meta, lb, srcW, srcH, opts) {
+        if (!outputData || !dims || dims.length < 2) return [];
+        const m = meta || {};
+        const o = opts || {};
+        const confThresh = typeof o.confThresh === 'number' ? o.confThresh : (typeof m.confThresh === 'number' ? m.confThresh : 0.35);
+        const iouThresh = typeof o.iouThresh === 'number' ? o.iouThresh : (typeof m.iouThresh === 'number' ? m.iouThresh : 0.45);
+        const scale = (lb && lb.scale) ? lb.scale : 1;
+        const padX = (lb && typeof lb.padX === 'number') ? lb.padX : 0;
+        const padY = (lb && typeof lb.padY === 'number') ? lb.padY : 0;
+        const dstW = (lb && lb.dstW) ? lb.dstW : srcW;
+        const dstH = (lb && lb.dstH) ? lb.dstH : srcH;
+
+        const isObb = !!(m.isObb || m.mode === 'obb-52' || m.mode === 'obb-hybrid');
+        const classes = Array.isArray(m.classes) && m.classes.length > 0 ? m.classes : null;
+        const parsedClasses = classes ? classes.map(normalizeCardClassName) : null;
+
+        const mapBox = (x1, y1, x2, y2) => {
+            // Auto-detect normalized [0..1] vs pixel [0..dstW] coordinates
+            let ax1 = x1, ay1 = y1, ax2 = x2, ay2 = y2;
+            if (Math.abs(ax2) <= 1.5 && Math.abs(ay2) <= 1.5 && Math.abs(ax1) <= 1.5 && Math.abs(ay1) <= 1.5) {
+                ax1 *= dstW; ax2 *= dstW; ay1 *= dstH; ay2 *= dstH;
+            }
+            const sx0 = Math.max(0, Math.min(srcW - 1, (ax1 - padX) / scale));
+            const sy0 = Math.max(0, Math.min(srcH - 1, (ay1 - padY) / scale));
+            const sx1 = Math.max(0, Math.min(srcW, (ax2 - padX) / scale));
+            const sy1 = Math.max(0, Math.min(srcH, (ay2 - padY) / scale));
+            const bw = sx1 - sx0, bh = sy1 - sy0;
+            if (bw < 6 || bh < 6) return null;
+            return { x: Math.round(sx0), y: Math.round(sy0), w: Math.round(bw), h: Math.round(bh) };
+        };
+
+        const resolveClass = (cid, numClasses) => {
+            if (parsedClasses && cid >= 0 && cid < parsedClasses.length) return parsedClasses[cid];
+            if (numClasses === 52 && cid >= 0 && cid < 52) return normalizeCardClassName(DEFAULT_YOLO_52_CLASSES[cid]);
+            if (numClasses === 53) {
+                if (cid === 52) return { kind: 'back', rank: '', suit: '', color: null, inverted: false };
+                if (cid >= 0 && cid < 52) return normalizeCardClassName(DEFAULT_YOLO_52_CLASSES[cid]);
+            }
+            return { kind: 'generic', rank: '', suit: '', color: null, inverted: false };
+        };
+
+        const rawDets = [];
+        const d0 = dims[0];
+        const d1 = dims.length === 3 ? dims[1] : dims[0];
+        const d2 = dims.length === 3 ? dims[2] : dims[1];
+
+        // Case A: End-to-end NMS-baked output [1, K, 6] or [K, 6] -> [x1, y1, x2, y2, score, classId]
+        const isBakedNms = (m.layout === 'nms' || (d2 === 6 && d1 <= 300 && !isObb && (!classes || classes.length !== 2)));
+        if (isBakedNms) {
+            const count = dims.length === 3 ? d1 : d0;
+            const numCls = classes ? classes.length : 52;
+            for (let i = 0; i < count; i++) {
+                const off = i * 6;
+                const sc = outputData[off + 4];
+                if (sc < confThresh) continue;
+                const cid = Math.round(outputData[off + 5]);
+                const clsInfo = resolveClass(cid, numCls);
+                if (clsInfo.kind === 'back') continue;
+                const box = mapBox(outputData[off], outputData[off + 1], outputData[off + 2], outputData[off + 3]);
+                if (!box) continue;
+                rawDets.push({ box, conf: sc, classId: cid, angleRad: 0, cls: clsInfo });
+            }
+        } else {
+            // Case B: Raw YOLOv8/11 [1, C_tot, N] (channel-first) or YOLOv5/transposed [1, N, C_tot] (row-major)
+            const expV8Stride = classes ? (4 + classes.length + (isObb ? 1 : 0)) : -1;
+            const autoChFirst = (d2 < 5) || (expV8Stride > 0 && d1 === expV8Stride && d2 !== expV8Stride) || (isObb && d1 >= 6 && d2 !== expV8Stride) || (d1 < d2);
+            const layout = m.layout || (isObb ? 'yolov8-obb' : (autoChFirst ? 'yolov8' : 'yolov5'));
+            const isChFirst = (layout === 'yolov8' || layout === 'yolo11' || layout === 'yolov8-obb' || (autoChFirst && layout !== 'row-major' && layout !== 'yolov5'));
+            const numAnchors = isChFirst ? d2 : d1;
+            const stride = isChFirst ? d1 : d2;
+            const hasObj = (m.hasObjectness === true || layout === 'yolov5');
+            const extraTail = isObb ? 1 : 0;
+            const clsStart = hasObj ? 5 : 4;
+            const numCls = Math.max(1, stride - clsStart - extraTail);
+
+            const getVal = isChFirst
+                ? (ch, idx) => outputData[ch * numAnchors + idx]
+                : (ch, idx) => outputData[idx * stride + ch];
+
+            for (let i = 0; i < numAnchors; i++) {
+                const obj = hasObj ? getVal(4, i) : 1.0;
+                if (obj < confThresh) continue;
+                let bestC = 0, bestP = -1;
+                for (let c = 0; c < numCls; c++) {
+                    const p = getVal(clsStart + c, i);
+                    if (p > bestP) { bestP = p; bestC = c; }
+                }
+                const sc = obj * bestP;
+                if (sc < confThresh) continue;
+                const clsInfo = resolveClass(bestC, numCls);
+                if (clsInfo.kind === 'back') continue;
+
+                const cx = getVal(0, i), cy = getVal(1, i);
+                const bw = getVal(2, i), bh = getVal(3, i);
+                let angleRad = 0;
+                let x1 = cx - bw * 0.5, y1 = cy - bh * 0.5, x2 = cx + bw * 0.5, y2 = cy + bh * 0.5;
+                if (isObb) {
+                    angleRad = getVal(stride - 1, i);
+                    // Normalize OBB angle into [-PI/2, PI/2] and expand to tight axis-aligned box containing rotated rect
+                    while (angleRad > Math.PI * 0.5) angleRad -= Math.PI;
+                    while (angleRad < -Math.PI * 0.5) angleRad += Math.PI;
+                    const ca = Math.abs(Math.cos(angleRad)), sa = Math.abs(Math.sin(angleRad));
+                    const aabbW = bw * ca + bh * sa;
+                    const aabbH = bw * sa + bh * ca;
+                    x1 = cx - aabbW * 0.5; y1 = cy - aabbH * 0.5;
+                    x2 = cx + aabbW * 0.5; y2 = cy + aabbH * 0.5;
+                }
+                const box = mapBox(x1, y1, x2, y2);
+                if (!box) continue;
+                rawDets.push({ box, conf: sc, classId: bestC, angleRad, cls: clsInfo });
+            }
+        }
+
+        // Sort descending by confidence and apply NMS (class-aware at iouThresh + class-agnostic at 0.72)
+        rawDets.sort((a, b) => b.conf - a.conf);
+        const kept = [];
+        const maxDets = Math.min(60, o.maxDets || 40);
+        for (let i = 0; i < rawDets.length && kept.length < maxDets; i++) {
+            const cand = rawDets[i];
+            let suppress = false;
+            for (let j = 0; j < kept.length; j++) {
+                const prev = kept[j];
+                const iou = boxIoU(cand.box, prev.box);
+                const sameCls = (cand.classId === prev.classId);
+                if ((sameCls && iou >= iouThresh) || iou >= 0.72) {
+                    suppress = true;
+                    break;
+                }
+            }
+            if (!suppress) kept.push(cand);
+        }
+        return kept;
+    }
+
+    // Merge opposite diagonal corners of the SAME uncovered playing card in `corner-52` mode,
+    // while strictly preserving genuine pairs (e.g. two 4♠ stacked -> 3 corners -> 2 cards!).
+    function mergeDualCornerDetections(dets, expCardW, expCardH, zoneW, isDealer) {
+        if (!Array.isArray(dets) || dets.length <= 1) return dets ? dets.slice() : [];
+        const maxDist = Math.max(expCardW, expCardH) * (isDealer ? 1.15 : 1.25);
+        const maxDx = Math.max(expCardW, expCardH) * 1.15;
+        const maxDy = Math.max(expCardW, expCardH) * 1.15;
+
+        // Group indices by exact card identity (rank + suit)
+        const byCard = new Map();
+        const passthrough = [];
+        for (let i = 0; i < dets.length; i++) {
+            const d = dets[i];
+            if (d.cls && d.cls.kind === 'card' && d.cls.rank && d.cls.suit) {
+                const key = d.cls.rank + d.cls.suit;
+                if (!byCard.has(key)) byCard.set(key, []);
+                byCard.get(key).push(d);
+            } else {
+                passthrough.push(d);
+            }
+        }
+
+        const out = passthrough.slice();
+        for (const group of byCard.values()) {
+            if (group.length === 1) { out.push(group[0]); continue; }
+            // Greedy closest-pair matching within one card's diagonal span (so 2 corners -> 1 card,
+            // 3 corners of a stacked pair [4♠,4♠] -> 1 merged pair + 1 singleton = 2 cards!)
+            const used = new Uint8Array(group.length);
+            const pairs = [];
+            for (let i = 0; i < group.length; i++) {
+                const a = group[i];
+                const ax = a.box.x + a.box.w * 0.5, ay = a.box.y + a.box.h * 0.5;
+                for (let j = i + 1; j < group.length; j++) {
+                    const b = group[j];
+                    const bx = b.box.x + b.box.w * 0.5, by = b.box.y + b.box.h * 0.5;
+                    const dx = Math.abs(ax - bx), dy = Math.abs(ay - by);
+                    const dist = Math.hypot(dx, dy);
+                    if (dist > maxDist || dx > maxDx || dy > maxDy) continue;
+                    // On playerArc, never merge identical cards belonging to distant seats
+                    if (!isDealer && zoneW > 0) {
+                        const sA = mapArcXToSeat(ax / zoneW), sB = mapArcXToSeat(bx / zoneW);
+                        if (Math.abs(sA - sB) > 1) continue;
+                    }
+                    // If explicit upright vs inverted orientation labels exist, never merge two identical orientations
+                    if (a.cls.inverted !== b.cls.inverted || (!a.cls.inverted && !b.cls.inverted)) {
+                        pairs.push({ i, j, dist });
+                    }
+                }
+            }
+            pairs.sort((p, q) => p.dist - q.dist);
+            for (const pr of pairs) {
+                if (used[pr.i] || used[pr.j]) continue;
+                used[pr.i] = 1; used[pr.j] = 1;
+                const a = group[pr.i], b = group[pr.j];
+                const x0 = Math.min(a.box.x, b.box.x), y0 = Math.min(a.box.y, b.box.y);
+                const x1 = Math.max(a.box.x + a.box.w, b.box.x + b.box.w);
+                const y1 = Math.max(a.box.y + a.box.h, b.box.y + b.box.h);
+                const combConf = Math.min(0.999, 1 - (1 - a.conf) * (1 - b.conf));
+                out.push({
+                    box: { x: x0, y: y0, w: x1 - x0, h: y1 - y0 },
+                    conf: combConf,
+                    classId: a.classId,
+                    angleRad: Math.abs(a.angleRad || 0) >= Math.abs(b.angleRad || 0) ? (a.angleRad || 0) : (b.angleRad || 0),
+                    cls: a.cls,
+                    mergedCorners: 2
+                });
+            }
+            for (let i = 0; i < group.length; i++) {
+                if (!used[i]) out.push(group[i]);
+            }
+        }
+        out.sort((a, b) => (a.box.x - b.box.x) || (a.box.y - b.box.y));
+        return out;
+    }
+
+    // Build a fast 16x16 luma appearance hash + optional RGBA crop for external YOLO-52 detections
+    function computeBoxAppearanceHash(rgba, w, h, box) {
+        const bx0 = Math.max(0, Math.floor(box.x));
+        const by0 = Math.max(0, Math.floor(box.y));
+        const bx1 = Math.min(w - 1, Math.ceil(box.x + box.w) - 1);
+        const by1 = Math.min(h - 1, Math.ceil(box.y + box.h) - 1);
+        const bw = Math.max(1, bx1 - bx0 + 1);
+        const bh = Math.max(1, by1 - by0 + 1);
+        const hash = new Float32Array(256);
+        for (let gy = 0; gy < 16; gy++) {
+            const sy = Math.min(by1, by0 + Math.floor(((gy + 0.5) / 16) * bh));
+            for (let gx = 0; gx < 16; gx++) {
+                const sx = Math.min(bx1, bx0 + Math.floor(((gx + 0.5) / 16) * bw));
+                const i = (sy * w + sx) * 4;
+                hash[gy * 16 + gx] = pixelLum(rgba[i], rgba[i + 1], rgba[i + 2]) / 255.0;
+            }
+        }
+        return normalizeVec(hash);
+    }
+
+    function sliceBoxRgba(rgba, w, h, box) {
+        const bx0 = Math.max(0, Math.floor(box.x));
+        const by0 = Math.max(0, Math.floor(box.y));
+        const bx1 = Math.min(w - 1, Math.ceil(box.x + box.w) - 1);
+        const by1 = Math.min(h - 1, Math.ceil(box.y + box.h) - 1);
+        const bw = Math.max(1, bx1 - bx0 + 1);
+        const bh = Math.max(1, by1 - by0 + 1);
+        const out = new Uint8ClampedArray(bw * bh * 4);
+        for (let y = 0; y < bh; y++) {
+            const srcOff = ((by0 + y) * w + bx0) * 4;
+            out.set(rgba.subarray(srcOff, srcOff + bw * 4), y * bw * 4);
+        }
+        return { rgba: out, w: bw, h: bh };
+    }
+
+    // Convert decoded YOLO-52 (box-52 / corner-52 / obb-52) detections into standard Classic DetectedCard[]
+    function buildClassicDetectionsFromYolo52(rgba, w, h, refGameW, refGameH, yoloDets, config, opts) {
+        const cfg = config || createDefaultConfig('classic');
+        const o = opts || {};
+        const tr = cfg.tracker || {};
+        const isDealer = !!o.isDealerFelt;
+        const geo = cfg.geometry || {};
+        const gH = refGameH || (isDealer ? h * 13.0 : h * 4.3);
+        const expCardH = Math.max(20, gH * (isDealer ? (geo.dealerCardRelH || 0.056) : (geo.seatCardRelH || 0.068)));
+        const expCardW = Math.max(14, expCardH * (geo.cardAspect || 0.70));
+        const minBoxConf = typeof o.minBoxConf === 'number'
+            ? o.minBoxConf
+            : (typeof tr.minBoxConf === 'number' ? tr.minBoxConf : 0.50);
+
+        let list = Array.isArray(yoloDets) ? yoloDets.filter(d => d && d.box && d.cls && d.cls.kind === 'card') : [];
+        if (o.mergeDualCorners !== false && (o.onnxMode === 'corner-52' || o.mergeDualCorners === true)) {
+            list = mergeDualCornerDetections(list, expCardW, expCardH, w, isDealer);
+        }
+
+        const out = [];
+        for (const d of list) {
+            if (!o.keepLowConf && !o.colorOnly && minBoxConf > 0 && d.conf < minBoxConf) continue;
+            const seatEst = isDealer ? null : (o.fixedSeat || mapArcXToSeat((d.box.x + d.box.w * 0.5) / Math.max(1, w)));
+            const appHash = computeBoxAppearanceHash(rgba, w, h, d.box);
+            const crop = o.includePatchRgba ? sliceBoxRgba(rgba, w, h, d.box) : null;
+            out.push({
+                box: d.box,
+                color: d.cls.color,
+                colorConf: d.conf,
+                suit: o.colorOnly ? d.cls.color : d.cls.suit,
+                suitConf: d.conf,
+                pipConf: d.conf,
+                rawSuitGuess: d.cls.suit,
+                rank: o.colorOnly ? '' : d.cls.rank,
+                rankConf: d.conf,
+                rawRankGuess: d.cls.rank,
+                deskewAngle: d.angleRad || (isDealer ? 0 : seatNominalAngleRad(seatEst, cfg)),
+                appearanceHash: appHash,
+                cropRgba: crop ? crop.rgba : null,
+                cropW: crop ? crop.w : 0,
+                cropH: crop ? crop.h : 0,
+                seatEstimate: seatEst,
+                detectorSource: 'onnx-52',
+                rejected: false
+            });
+        }
+        out.sort((a, b) => (a.box.x - b.box.x) || ((b.box.y + b.box.h) - (a.box.y + a.box.h)));
+        return out;
+    }
+
+    // Hybrid Classic 7 classifier (`onnx-hybrid`): accepts external tight YOLO/OBB card boxes
+    // and classifies each using the user's in-browser trained Classic 7 MLP + Prototype model!
+    function classifyClassicExternalBoxes(rgba, w, h, refGameW, refGameH, extDets, model, config, opts) {
+        const cfg = config || createDefaultConfig('classic');
+        const o = opts || {};
+        const isDealer = !!o.isDealerFelt;
+        const zoneKey = isDealer ? 'dealerFelt' : 'seat';
+        const list = Array.isArray(extDets) ? extDets : [];
+        const cards = [];
+
+        for (const d of list) {
+            if (!d || !d.box) continue;
+            if (d.cls && d.cls.kind === 'back') continue;
+            const box = {
+                x: Math.max(0, Math.round(d.box.x)),
+                y: Math.max(0, Math.round(d.box.y)),
+                w: Math.max(10, Math.min(w - Math.max(0, Math.round(d.box.x)), Math.round(d.box.w))),
+                h: Math.max(10, Math.min(h - Math.max(0, Math.round(d.box.y)), Math.round(d.box.h)))
+            };
+            const seatEst = isDealer ? null : (o.fixedSeat || mapArcXToSeat((box.x + box.w * 0.5) / Math.max(1, w)));
+            const nomAngle = isDealer ? 0 : (typeof o.fixedAngleRad === 'number' ? o.fixedAngleRad : seatNominalAngleRad(seatEst, cfg));
+            let deskewAngle = nomAngle;
+            if (!isDealer && typeof o.fixedAngleRad !== 'number') {
+                if (typeof d.angleRad === 'number' && Math.abs(d.angleRad) > 0.02) {
+                    deskewAngle = Math.max(-0.785, Math.min(0.785, d.angleRad));
+                } else {
+                    deskewAngle = estimateClassicCardAngle(rgba, w, h, box, nomAngle, cfg);
+                }
+            }
+            const feats = extractCardFeatures(rgba, w, h, box, Object.assign({}, o, {
+                config: cfg,
+                modelType: 'classic',
+                zoneKey,
+                deskewAngle,
+                occludedTopLeft: !!(d.cls && d.cls.inverted),
+                minPipPx: 5
+            }));
+            if (!feats) continue;
+            const cls = classifyCardFeatures(feats, model, cfg, o);
+            if (cls && !cls.rejected) {
+                cards.push(Object.assign({
+                    box,
+                    feats,
+                    deskewAngle: feats.deskewAngle || 0,
+                    cropRgba: feats.patchRgba || null,
+                    cropW: feats.patchRgba ? feats.rw : 0,
+                    cropH: feats.patchRgba ? feats.rh : 0,
+                    seatEstimate: seatEst,
+                    detectorSource: 'onnx-hybrid',
+                    detectorConf: d.conf || 1.0
+                }, cls));
+            }
+        }
+        cards.sort((a, b) => (a.box.x - b.box.x) || ((b.box.y + b.box.h) - (a.box.y + a.box.h)));
+        return cards;
     }
 
     // -----------------------------------------------------------------------
@@ -11406,6 +12058,13 @@
         detectClassicFeltZone,
         createInfiniteSlotTracker,
         createClassicSeatTracker,
+        DEFAULT_YOLO_52_CLASSES,
+        normalizeCardClassName,
+        letterboxRgbaToNchw,
+        decodeYoloTensor,
+        mergeDualCornerDetections,
+        buildClassicDetectionsFromYolo52,
+        classifyClassicExternalBoxes,
         createLiveFrameBridge
     };
 });

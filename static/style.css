@@ -154,6 +154,11 @@ body {
 }
 .card-btn:hover { border-color: var(--accent); color: var(--accent); }
 .card-btn:active { transform: translateY(1px); }
+.card-btn.card-disabled {
+    opacity: 0.28;
+    pointer-events: none;
+    text-decoration: line-through;
+}
 
 .quick-actions {
     display: flex;
@@ -1117,8 +1122,13 @@ body.wf-hand .stream-banner { display: none; }
 .gc-S { background: rgba(255, 165, 2, 0.22); color: #ffc048; }
 .gc-D { background: rgba(0, 230, 118, 0.24); color: #34f58f; }
 .gc-Ds { background: rgba(16, 185, 129, 0.26); color: #6ee7b7; }
+.gc-3x, .gc-3s { background: rgba(6, 182, 212, 0.28); color: #67e8f9; }
+.gc-4x, .gc-4s { background: rgba(234, 179, 8, 0.28); color: #fde047; }
+.gc-FD, .gc-FDs { background: rgba(20, 184, 166, 0.30); color: #5eead4; }
+.gc-FP { background: rgba(236, 72, 153, 0.28); color: #f9a8d4; }
 .gc-P { background: rgba(168, 85, 247, 0.26); color: #d8b4fe; }
 .gc-R, .gc-Rh, .gc-Rs, .gc-Rp { background: rgba(255, 71, 87, 0.24); color: #ff8a95; }
+.strat-table td.cell.gc-na { background: rgba(148, 163, 184, 0.08); color: #64748b; font-weight: 500; }
 
 .strat-table td.cell.is-dev {
     box-shadow: inset 0 0 0 2px #ffffff;
@@ -1197,6 +1207,11 @@ body.wf-hand .stream-banner { display: none; }
     border-color: rgba(45, 212, 191, 0.6);
 }
 .dev-chip.dev-charlie b { color: #2dd4bf; }
+.dev-chip.dev-free {
+    background: rgba(236, 72, 153, 0.16);
+    border-color: rgba(244, 114, 182, 0.65);
+}
+.dev-chip.dev-free b { color: #f472b6; }
 .dev-chip.dev-cd {
     background: rgba(56, 189, 248, 0.14);
     border-color: rgba(56, 189, 248, 0.6);

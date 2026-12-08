@@ -1,6 +1,9 @@
 # App specific
 data/scanner/*/profiles/
 /*.json
+runs/
+tools/yolo_classic/dataset_out/
+tools/yolo_classic/runs/
 
 # Visual Studio Code
 .vscode/*

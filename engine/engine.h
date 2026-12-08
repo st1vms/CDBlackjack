@@ -66,9 +66,11 @@ inline std::string rankLabel(Rank r) {
     }
 }
 
-// Hi-Lo tag for a rank.
-inline int hiLoTag(Rank r) {
+// Hi-Lo tag for a rank (standard 52-card shoe; in 44-card Power BJ without 9s/10s,
+// R_8 is tagged -1 so each 44-card deck remains strictly 0-sum balanced: +20 vs -20).
+inline int hiLoTag(Rank r, bool noNinesAndTens = false) {
     if (r >= R_2 && r <= R_6) return +1;
+    if (noNinesAndTens && r == R_8) return -1;
     if (r >= R_7 && r <= R_9) return 0;
     if (r == R_NONE) return 0;
     return -1;  // 10, J, Q, K, A
@@ -159,19 +161,27 @@ struct SuitTelemetry {
 };
 
 // ---------------------------------------------------------------------------
-// Table presets & configurable rules (8D 50% Pen focus: Infinite & Classic)
+// Table presets & configurable rules (8D 50% Pen focus: Infinite, Classic, Power, Free Bet)
 // ---------------------------------------------------------------------------
 enum class TablePreset : int {
     Infinite = 0, // Evolution Infinite Blackjack (8D, S17, NDAS, 1 split, 6CC, Peek, 50% pen)
-    Classic = 1   // Classic 8D Live Blackjack (Evolution/Sisal: 8D, S17, DAS, 1 split, Peek, 50% pen)
+    Classic  = 1, // Classic 8D Live Blackjack (Evolution/Sisal: 8D, S17, DAS, 1 split, Peek, 50% pen)
+    Power    = 2, // Evolution Power Blackjack (8D no 9s/10s, S17, 2x/3x/4x incl. DAS, 1 split, Peek)
+    FreeBet  = 3  // Evolution Free Bet Blackjack (8D, S17, Push 22, Free Dbl 9-11, Free Split non-10, 6CC)
 };
 
 inline const char* presetName(TablePreset p) {
     switch (p) {
         case TablePreset::Infinite: return "infinite";
-        case TablePreset::Classic: return "classic";
-        default: return "infinite";
+        case TablePreset::Classic:  return "classic";
+        case TablePreset::Power:    return "power";
+        case TablePreset::FreeBet:  return "freebet";
+        default:                    return "infinite";
     }
+}
+
+inline bool isInfiniteFamilyPreset(TablePreset p) {
+    return p != TablePreset::Classic;
 }
 
 inline double defaultPenetrationForPreset(TablePreset) {
@@ -190,6 +200,23 @@ struct Rules {
     int maxSplits = 1;                // 1 = 2 hands max, 3 = 4 hands max
     bool hitSplitAces = false;        // Can hit (and double if DAS) split Aces?
     bool resplitAces = false;         // Can re-split Aces (RSA)?
+
+    // Power Blackjack & Free Bet Blackjack variant rules
+    bool noNinesAndTens = false;          // Power BJ: 9s (R_9) and 10s (R_10) removed; J/Q/K remain (44 cards/deck)
+    bool tripleQuadruple = false;         // Power BJ: allow 2x (Double), 3x (Triple), 4x (Quadruple) on 2 cards
+    bool dealerPush22 = false;            // Free Bet BJ: dealer 22 pushes all surviving non-BJ non-Charlie hands
+    bool freeDouble9_10_11 = false;       // Free Bet BJ: house-funded Free Double on 2-card Hard 9, 10, 11
+    bool freeBetRestrictPaidDbl = false;  // Evolution Free Bet BJ: doubling only offered on Free-Double hands
+    bool freeSplitNoTens = false;         // Free Bet BJ: house-funded Free Split on all pairs except 10-value
+    bool freeBetRestrictSplitTens = false;// Evolution Free Bet BJ: 10-value pairs cannot be split
+
+    int cardsPerDeck() const { return noNinesAndTens ? 44 : 52; }
+    int ranksPerSuit() const { return noNinesAndTens ? 11 : 13; }
+    int maxPerRank(Rank r) const {
+        if (r < R_ACE || r >= R_COUNT) return 0;
+        if (noNinesAndTens && (r == R_9 || r == R_10)) return 0;
+        return 4 * std::max(1, decks);
+    }
 
     static Rules infinitePreset() {
         Rules r;
@@ -220,6 +247,45 @@ struct Rules {
         r.maxSplits = maxSplits;
         r.hitSplitAces = false;
         r.resplitAces = false;
+        return r;
+    }
+
+    static Rules powerPreset() {
+        Rules r;
+        r.preset = TablePreset::Power;
+        r.decks = 8;
+        r.dealerHitsSoft17 = false;
+        r.doubleAfterSplit = true;
+        r.europeanNoHoleCard = false;
+        r.lateSurrender = false;
+        r.blackjackPayout = 1.5;
+        r.sixCardCharlie = false;
+        r.maxSplits = 1;
+        r.hitSplitAces = false;
+        r.resplitAces = false;
+        r.noNinesAndTens = true;
+        r.tripleQuadruple = true;
+        return r;
+    }
+
+    static Rules freeBetPreset(bool evoStrict = true) {
+        Rules r;
+        r.preset = TablePreset::FreeBet;
+        r.decks = 8;
+        r.dealerHitsSoft17 = !evoStrict; // Evolution Free Bet = S17; Vegas Geoff Hall = H17
+        r.doubleAfterSplit = !evoStrict; // Evolution Free Bet = NDAS (98.45% RTP); Vegas = DAS
+        r.europeanNoHoleCard = false;
+        r.lateSurrender = false;
+        r.blackjackPayout = 1.5;
+        r.sixCardCharlie = evoStrict;    // Evolution Infinite Free Bet = 6CC active
+        r.maxSplits = evoStrict ? 1 : 3;
+        r.hitSplitAces = false;
+        r.resplitAces = !evoStrict;
+        r.dealerPush22 = true;
+        r.freeDouble9_10_11 = true;
+        r.freeBetRestrictPaidDbl = evoStrict;
+        r.freeSplitNoTens = true;
+        r.freeBetRestrictSplitTens = evoStrict;
         return r;
     }
 };
@@ -305,8 +371,10 @@ struct DeckState {
         return t;
     }
 
-    void reset(int numDecks) {
-        for (int r = R_ACE; r < R_COUNT; ++r) remaining[r] = 4 * numDecks;
+    void reset(int numDecks, bool noNinesAndTens = false) {
+        for (int r = R_ACE; r < R_COUNT; ++r) {
+            remaining[r] = (noNinesAndTens && (r == R_9 || r == R_10)) ? 0 : (4 * numDecks);
+        }
     }
 
     bool canRemove(Rank r) const { return r >= R_ACE && r < R_COUNT && remaining[r] > 0; }
@@ -359,23 +427,28 @@ enum class Action : int {
     Hit,
     Stand,
     Double,
+    Triple,
+    Quadruple,
     Split,
     Surrender
 };
 
 inline const char* actionName(Action a) {
     switch (a) {
-        case Action::Hit: return "Hit";
-        case Action::Stand: return "Stand";
-        case Action::Double: return "Double";
-        case Action::Split: return "Split";
+        case Action::Hit:       return "Hit";
+        case Action::Stand:     return "Stand";
+        case Action::Double:    return "Double";
+        case Action::Triple:    return "Triple";
+        case Action::Quadruple: return "Quadruple";
+        case Action::Split:     return "Split";
         case Action::Surrender: return "Surrender";
-        default: return "None";
+        default:                return "None";
     }
 }
 
 struct HandOptions {
     bool isSplitHand = false;
+    bool isFreeHand = false;                // Free Bet BJ: true on house-funded free-split hands (0 real stake at risk)
     Rank splitOriginRank = R_NONE;
     int splitsUsed = 0;
     bool riskAverse = false;
@@ -390,6 +463,8 @@ struct EvResult {
     double hit = -std::numeric_limits<double>::infinity();
     double stand = -std::numeric_limits<double>::infinity();
     double dbl = -std::numeric_limits<double>::infinity();
+    double triple = -std::numeric_limits<double>::infinity();
+    double quadruple = -std::numeric_limits<double>::infinity();
     double split = -std::numeric_limits<double>::infinity();
     double surrender = -std::numeric_limits<double>::infinity();
 
@@ -397,8 +472,14 @@ struct EvResult {
     double hitVar = 0.0;
     double standVar = 0.0;
     double dblVar = 0.0;
+    double tripleVar = 0.0;
+    double quadrupleVar = 0.0;
     double splitVar = 0.0;
     double surrenderVar = 0.0;
+
+    bool isFreeDouble = false;  // true iff dbl is a house-funded Free Double
+    bool isFreeSplit = false;   // true iff split is a house-funded Free Split
+    bool isFreeHand = false;    // true iff evaluating a post-Free-Split Free Hand
 
     Action best = Action::None;
     double bestEv = -std::numeric_limits<double>::infinity();
@@ -635,6 +716,7 @@ struct StrategyGrid {
     std::vector<GridRow> soft;     // A,2 .. A,9
     std::vector<GridRow> pairs;    // 2,2 .. A,A
     std::vector<GridRow> charlie;  // Live 6-Card Charlie multi-card rows (4c & 5c, Infinite/6CC only)
+    std::vector<GridRow> freeHand; // Live Post-Free-Split Free-Hand rows (Free Bet BJ only)
     std::vector<ActiveDeviation> activeDeviations;
     double insuranceEv = 0.0;      // live EV per unit of Insurance vs Ace
     double dealerBjProb = 0.0;     // exact P(hole == 10 | dealer up == A)
@@ -651,6 +733,7 @@ struct StrategyGrid {
     bool preDealMode = false;      // false = Post-Deal (Streamed), true = Pre-Deal (Next Hand)
     int deviationCount = 0;
     int charlieDeviationCount = 0;
+    int freeHandDeviationCount = 0;
     int cdSplitDeviationCount = 0;
 };
 
@@ -790,6 +873,15 @@ private:
         std::array<std::array<Action, 10>, 11> pairInitial{};  // Initial pair (Split + D + LS)
         std::array<std::array<Action, 10>, 11> pairResplit{};  // Post-split pair (Split if allowed, DAS, no LS)
         std::array<std::array<std::string, 10>, 11> pairCode{};
+
+        // Free-Hand (Post-Free-Split, 0 real stake at risk) tables for Free Bet Blackjack
+        std::array<std::array<Action, 10>, 22> freeHard2{};
+        std::array<std::array<Action, 10>, 22> freeHardNoDbl{};
+        std::array<std::array<std::string, 10>, 22> freeHardCode{};
+        std::array<std::array<Action, 10>, 22> freeSoft2{};
+        std::array<std::array<Action, 10>, 22> freeSoftNoDbl{};
+        std::array<std::array<std::string, 10>, 22> freeSoftCode{};
+        std::array<std::array<Action, 10>, 11> freePairResplit{};
     };
 
     struct CardRecord {

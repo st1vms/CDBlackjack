@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Blackjack CD Advantage Engine</title>
-    <link rel="stylesheet" href="style.css?v=36">
+    <link rel="stylesheet" href="style.css?v=37">
 </head>
 <body class="wf-stream preset-infinite">
     <div class="app">
@@ -14,7 +14,9 @@
                 <h1>Blackjack CD Advantage Engine</h1>
                 <div class="preset-bar" id="presetBar">
                     <span class="preset-label">Table:</span>
-                    <button class="preset-btn active" data-preset="infinite" title="Evolution Infinite Blackjack: 8D, S17, NDAS, 1 Split, 6-Card Charlie, Peek, 50% Pen (Any Pair + Bust It + Hot 3 + 21+3)">Infinite (Evo 8D 50%)</button>
+                    <button class="preset-btn active" data-preset="infinite" title="Evolution Infinite Blackjack: 8D, S17, NDAS, 1 Split, 6-Card Charlie, Peek, 50% Pen (Any Pair + Bust It + Hot 3 + 21+3)">Infinite (Evo 8D)</button>
+                    <button class="preset-btn" data-preset="power" title="Evolution Power Blackjack: 8D (No 9s &amp; 10s, 352 cards), S17, 2×/3×/4× Double/Triple/Quadruple incl. after split, 1 Split, Peek, 50% Pen (Any Pair + Bust It + Hot 3 + 21+3)">Power BJ (Evo 8D)</button>
+                    <button class="preset-btn" data-preset="freebet" title="Evolution Free Bet Blackjack: 8D, S17, Dealer 22 Push, Free Double Hard 9–11, Free Split non-10 Pairs, 6-Card Charlie, Peek, 50% Pen (Any Pair + Bust It + Hot 3 + 21+3)">Free Bet (Evo 8D)</button>
                     <button class="preset-btn" data-preset="classic" title="Classic 8D 50% Pen Live Blackjack (Evolution/Sisal): 8D, S17, DAS, 1 Split, Peek, 50% Pen (Perfect Pairs + 21+3)">Classic (8D 50%)</button>
                 </div>
                 <div class="preset-bar" id="workflowBar">
@@ -234,6 +236,8 @@
                         <span class="lg-chip gc-S">S Stand</span>
                         <span class="lg-chip gc-D">D Double</span>
                         <span class="lg-chip gc-Ds">Ds Dbl/St</span>
+                        <span class="lg-chip gc-4x" id="lgChipPower" style="display:none;">3x/4x Mult</span>
+                        <span class="lg-chip gc-FD" id="lgChipFree" style="display:none;">FD/FP Free</span>
                         <span class="lg-chip gc-P">P Split</span>
                         <span class="lg-chip gc-R">R Surr</span>
                         <span class="lg-chip lg-dev">* Deviation vs Basic</span>
@@ -248,6 +252,10 @@
                         <div id="charlieGridBlock" class="charlie-grid-block" style="display:none;">
                             <div class="grid-block-title">6-Card Charlie (4c / 5c Live CD)</div>
                             <table class="strat-table" id="tblCharlie"></table>
+                        </div>
+                        <div id="freeHandGridBlock" class="charlie-grid-block" style="display:none;">
+                            <div class="grid-block-title">Post-Free-Split Free Hand (0 Risk — Live CD)</div>
+                            <table class="strat-table" id="tblFreeHand"></table>
                         </div>
                     </div>
                     <div class="grid-stack">
@@ -308,8 +316,10 @@
                     <tbody>
                         <tr id="row-hit"><td>Hit</td><td class="ev-val" id="evHit">—</td></tr>
                         <tr id="row-stand"><td>Stand</td><td class="ev-val" id="evStand">—</td></tr>
-                        <tr id="row-double"><td>Double</td><td class="ev-val" id="evDouble">—</td></tr>
-                        <tr id="row-split"><td>Split</td><td class="ev-val" id="evSplit">—</td></tr>
+                        <tr id="row-double"><td id="lblDouble">Double</td><td class="ev-val" id="evDouble">—</td></tr>
+                        <tr id="row-triple" style="display:none;"><td id="lblTriple">Triple (3×)</td><td class="ev-val" id="evTriple">—</td></tr>
+                        <tr id="row-quadruple" style="display:none;"><td id="lblQuadruple">Quadruple (4×)</td><td class="ev-val" id="evQuadruple">—</td></tr>
+                        <tr id="row-split"><td id="lblSplit">Split</td><td class="ev-val" id="evSplit">—</td></tr>
                         <tr id="row-surrender"><td>Surrender</td><td class="ev-val" id="evSurrender">—</td></tr>
                     </tbody>
                 </table>
@@ -456,7 +466,7 @@
                 <div id="sideBetList">
                     <div class="sidebet" id="sb-anyPair">
                         <div>
-                            <div class="sidebet-name">Any Pair <span class="sb-pay">(25:1 / 8:1)</span></div>
+                            <div class="sidebet-name">Any Pair <span class="sb-pay" id="payAnyPair">(25:1 / 8:1)</span></div>
                             <div class="sidebet-sub" id="metaAnyPair">Win: — · Need: —</div>
                         </div>
                         <div class="sidebet-right">
@@ -480,7 +490,7 @@
 
                     <div class="sidebet" id="sb-bustIt">
                         <div>
-                            <div class="sidebet-name">Bust It <span class="sb-pay">(1:1..250:1 · BJ Push)</span></div>
+                            <div class="sidebet-name">Bust It <span class="sb-pay" id="payBustIt">(1:1..250:1 · BJ Push)</span></div>
                             <div class="sidebet-sub" id="metaBustIt">Win: — · Need: —</div>
                             <div class="sidebet-sub sb-detail" id="detailBustIt">3c — · 4c — · 5c — · 6c+ —</div>
                             <div class="sidebet-sub live-bust" id="liveBustIt" style="display:none;"></div>
@@ -494,7 +504,7 @@
 
                     <div class="sidebet" id="sb-hot3">
                         <div>
-                            <div class="sidebet-name">Hot 3 <span class="sb-pay">(100/20/4/2/1)</span></div>
+                            <div class="sidebet-name">Hot 3 <span class="sb-pay" id="payHot3">(100/20/4/2/1)</span></div>
                             <div class="sidebet-sub" id="metaHot3">Win: — · Need: —</div>
                             <div class="sidebet-sub sb-detail" id="detailHot3">19–20 — · 21 — · 777 —</div>
                         </div>
@@ -507,7 +517,7 @@
 
                     <div class="sidebet" id="sb-twentyOnePlus3">
                         <div>
-                            <div class="sidebet-name">21+3 <span class="sb-pay">(100/40/30/10/5)</span></div>
+                            <div class="sidebet-name">21+3 <span class="sb-pay" id="pay21Plus3">(100/40/30/10/5)</span></div>
                             <div class="sidebet-sub" id="meta21Plus3">Win: — · Need: —</div>
                             <div class="sidebet-sub sb-detail" id="detail21Plus3">Flush — · Str — · Trips — · SF —</div>
                         </div>
@@ -627,6 +637,43 @@
                         <select id="setBjPayout">
                             <option value="1.5" selected>3:2 (1.5x)</option>
                             <option value="1.2">6:5 (1.2x)</option>
+                        </select>
+                    </label>
+                    <label class="setting">
+                        <span>Deck Variant</span>
+                        <select id="setNo910">
+                            <option value="false" selected>Standard 52-Card</option>
+                            <option value="true">Power No 9s &amp; 10s (44c)</option>
+                        </select>
+                    </label>
+                    <label class="setting">
+                        <span>Multiplier Doubles</span>
+                        <select id="setTripleQuad">
+                            <option value="false" selected>Standard 2×</option>
+                            <option value="true">Power 2× / 3× / 4×</option>
+                        </select>
+                    </label>
+                    <label class="setting">
+                        <span>Dealer 22 Rule</span>
+                        <select id="setPush22">
+                            <option value="false" selected>Normal Bust</option>
+                            <option value="true">Push 22 (Free Bet)</option>
+                        </select>
+                    </label>
+                    <label class="setting">
+                        <span>Free Double (9–11)</span>
+                        <select id="setFreeDouble">
+                            <option value="off" selected>Off</option>
+                            <option value="evo">9–11 Free Only (Evo)</option>
+                            <option value="vegas">9–11 Free + Paid Dbl</option>
+                        </select>
+                    </label>
+                    <label class="setting">
+                        <span>Free Split (Non-10)</span>
+                        <select id="setFreeSplit">
+                            <option value="off" selected>Off</option>
+                            <option value="evo">A–9 Free Only (Evo)</option>
+                            <option value="vegas">A–9 Free + Paid 10s</option>
                         </select>
                     </label>
                     <div class="setting btn-wrap">
@@ -811,8 +858,9 @@
         </div>
     </div>
 
-    <script src="scanner_model.js?v=83"></script>
-    <script src="scanner.js?v=78"></script>
-    <script src="app.js?v=76"></script>
+    <script src="scanner_model.js?v=85"></script>
+    <script src="scanner_onnx_client.js?v=2"></script>
+    <script src="scanner.js?v=81"></script>
+    <script src="app.js?v=78"></script>
 </body>
 </html>

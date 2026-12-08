@@ -60,6 +60,13 @@
     // Classic empty-felt background cache in trainer
     const classicEmptyFelt = { dealerFelt: null, playerArc: null };
 
+    // Third-party ONNX / YOLO client for Classic 7
+    const trOnnxClient = (typeof window !== 'undefined' && window.BJOnnxClient)
+        ? window.BJOnnxClient.createOnnxClient({ workerUrl: 'scanner_onnx_worker.js?v=2' })
+        : null;
+    let trYoloFrameCount = 0;
+    let frozenDetectSeq = 0;
+
     // Frozen frame & Burst clip state
     let isFrozen = false;
     const frozenGameCanvas = document.createElement('canvas');
@@ -282,6 +289,10 @@
 
             const clpJson = clpR.ok ? await clpR.json() : null;
             savedClipIds = (clpJson && Array.isArray(clpJson.clips)) ? clpJson.clips : [];
+
+            if (mType === 'classic') {
+                await refreshClassicOnnxState(false);
+            }
 
             closeSampleEditor();
             syncSlidersFromConfig();
@@ -1076,7 +1087,18 @@
         const isClassic = activeModelType === 'classic';
         $('btnTrEmptyFelt').style.display = isClassic ? 'inline-block' : 'none';
         $('classicSeatsAngleBox').style.display = isClassic ? 'block' : 'none';
+        if ($('classicOnnxBox')) $('classicOnnxBox').style.display = isClassic ? 'block' : 'none';
+        if ($('btnExportYoloFrame')) $('btnExportYoloFrame').style.display = isClassic ? 'inline-block' : 'none';
+        if ($('selBenchBackend')) $('selBenchBackend').style.display = isClassic ? 'inline-block' : 'none';
         $('infiniteHoleOptBox').style.display = isClassic ? 'none' : 'block';
+        if (isClassic) {
+            const onnxCfg = config.onnx || {};
+            if ($('selClassicVisionBackend')) $('selClassicVisionBackend').value = config.visionBackend || 'builtin';
+            setSld('sldOnnxConf', 'valOnnxConf', onnxCfg.confThresh ?? 0.35, 2);
+            setSld('sldOnnxIou', 'valOnnxIou', onnxCfg.iouThresh ?? 0.45, 2);
+            if ($('chkOnnxWebGpu')) $('chkOnnxWebGpu').checked = onnxCfg.preferWebGpu !== false;
+            syncClassicOnnxUi();
+        }
         if (!isClassic) {
             $('chkTrMonitorHole').checked = config.monitorHole !== false;
             if ($('chkTrPauseHoleOnBets')) $('chkTrPauseHoleOnBets').checked = config.pauseHoleOnBets !== false;
@@ -1101,6 +1123,274 @@
                 });
             });
         }
+    }
+
+    function syncClassicOnnxUi() {
+        const badge = $('lblClassicOnnxStatus');
+        const delBtn = $('btnDeleteOnnxModel');
+        const yfLbl = $('lblYoloFrameCount');
+        if (yfLbl) yfLbl.textContent = `${trYoloFrameCount} YOLO frame${trYoloFrameCount === 1 ? '' : 's'} saved`;
+        if (!badge) return;
+        const st = trOnnxClient ? trOnnxClient.getStatus() : null;
+        if (delBtn) delBtn.style.display = (st && st.hasOnnx) ? 'inline-block' : 'none';
+        if (!st || !st.hasOnnx) {
+            badge.textContent = 'No .onnx uploaded';
+            badge.className = 'ts-pill';
+            return;
+        }
+        const mb = (st.onnxBytes / (1024 * 1024)).toFixed(1);
+        const modeTag = (st.meta && st.meta.mode) ? ` · ${st.meta.mode}` : '';
+        if (st.loading) {
+            badge.textContent = `Loading ONNX (${mb} MB)…`;
+            badge.className = 'ts-pill warn';
+        } else if (st.ready) {
+            const ms = st.lastInferMs ? ` · ${Math.round(st.lastInferMs)}ms` : '';
+            badge.textContent = `Ready · ${(st.provider || 'wasm').toUpperCase()} · ${st.inputW}×${st.inputH} · ${mb} MB${modeTag}${ms}`;
+            badge.className = 'ts-pill ok';
+        } else if (st.lastError) {
+            badge.textContent = `ONNX Error: ${st.lastError.slice(0, 64)}`;
+            badge.title = st.lastError;
+            badge.className = 'ts-pill warn';
+            console.error('[Classic ONNX]', st.lastError);
+        } else {
+            badge.textContent = `Stored on Disk (${mb} MB${modeTag}) — select ONNX backend`;
+            badge.className = 'ts-pill';
+        }
+    }
+
+    async function refreshClassicOnnxState(forceLoad) {
+        try {
+            const yfRes = await fetch('/api/scanner/classic/yolo-frames', { cache: 'no-store' });
+            if (yfRes.ok) {
+                const yfJson = await yfRes.json();
+                trYoloFrameCount = yfJson.imageCount || 0;
+            }
+        } catch (_) {}
+        if (!trOnnxClient) {
+            syncClassicOnnxUi();
+            return;
+        }
+        const wantOnnx = activeModelType === 'classic' && config.visionBackend && config.visionBackend !== 'builtin';
+        const preferWebGpu = !(config.onnx && config.onnx.preferWebGpu === false);
+        try {
+            if (wantOnnx || forceLoad) {
+                syncClassicOnnxUi();
+                await trOnnxClient.loadForModel('classic', { force: !!forceLoad, preferWebGpu });
+            } else {
+                await trOnnxClient.refreshStatus('classic');
+            }
+        } catch (_) {}
+        syncClassicOnnxUi();
+    }
+
+    async function uploadClassicOnnxFile(file) {
+        if (!file) return;
+        const badge = $('lblClassicOnnxStatus');
+        if (badge) { badge.textContent = `Uploading ${file.name}…`; badge.className = 'ts-pill warn'; }
+        try {
+            const buf = await file.arrayBuffer();
+            const res = await fetch('/api/scanner/classic/onnx/model.onnx', {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/octet-stream' },
+                body: buf
+            });
+            if (!res.ok) throw new Error('HTTP ' + res.status);
+            // If backend is still 'builtin', automatically switch to 'onnx-52' so the user sees it immediately!
+            if (config.visionBackend === 'builtin') {
+                config.visionBackend = 'onnx-52';
+                if ($('selClassicVisionBackend')) $('selClassicVisionBackend').value = 'onnx-52';
+                markConfigDirty();
+            }
+            await refreshClassicOnnxState(true);
+            if (broadcastChan) broadcastChan.postMessage({ modelType: 'classic', kind: 'onnx' });
+            if (isFrozen) detectCandidatesOnFrozenFrame();
+            setDiskBadge(`Uploaded ${file.name} ✓`, true);
+        } catch (err) {
+            if (badge) { badge.textContent = `Upload failed: ${err.message}`; badge.className = 'ts-pill warn'; }
+        }
+    }
+
+    async function uploadClassicOnnxMetaFile(file) {
+        if (!file) return;
+        try {
+            const text = await file.text();
+            JSON.parse(text); // Validate JSON before saving
+            const res = await fetch('/api/scanner/classic/onnx/meta', {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json' },
+                body: text
+            });
+            if (!res.ok) throw new Error('HTTP ' + res.status);
+            await refreshClassicOnnxState(true);
+            if (broadcastChan) broadcastChan.postMessage({ modelType: 'classic', kind: 'onnx' });
+            if (isFrozen) detectCandidatesOnFrozenFrame();
+            setDiskBadge(`Uploaded ${file.name} ✓`, true);
+        } catch (err) {
+            alert('Invalid meta.json: ' + (err.message || err));
+        }
+    }
+
+    async function deleteClassicOnnxModel() {
+        if (!confirm('Delete the uploaded Classic 7 ONNX model from disk?')) return;
+        try {
+            await fetch('/api/scanner/classic/onnx', { method: 'DELETE' });
+            if (trOnnxClient) await trOnnxClient.unload();
+            config.visionBackend = 'builtin';
+            if ($('selClassicVisionBackend')) $('selClassicVisionBackend').value = 'builtin';
+            markConfigDirty();
+            await refreshClassicOnnxState(false);
+            if (broadcastChan) broadcastChan.postMessage({ modelType: 'classic', kind: 'onnx' });
+            if (isFrozen) detectCandidatesOnFrozenFrame();
+            setDiskBadge('Deleted ONNX model', true);
+        } catch (_) {}
+    }
+
+    async function exportCurrentFrozenFrameForYolo() {
+        if (activeModelType !== 'classic' || !isFrozen || !frozenGameCanvas.width) {
+            alert('Freeze a Classic 7 frame in Tab 2 first.');
+            return;
+        }
+        const labeled = candidates.filter(c => !c.isNegative && c.box && c.labelRank && M.SUITS.includes(c.labelSuit));
+        if (labeled.length === 0) {
+            alert('Label at least one card on the frozen frame (Rank + Suit) before exporting for YOLO.');
+            return;
+        }
+        const clsList = M.DEFAULT_YOLO_52_CLASSES || [];
+        const stamp = `frame_${Date.now()}`;
+        const zones = config.zones || {};
+        const fw = frozenGameCanvas.width, fh = frozenGameCanvas.height;
+        const zoneSpecs = [
+            { zk: 'playerArc', candZone: 'seat' },
+            { zk: 'dealerFelt', candZone: 'dealerFelt' }
+        ];
+        let savedZones = 0;
+        const tmpCv = document.createElement('canvas');
+        const tmpCtx = tmpCv.getContext('2d');
+
+        for (const zs of zoneSpecs) {
+            const z = zones[zs.zk];
+            if (!z) continue;
+            const zx = Math.max(0, Math.round(z[0] * fw));
+            const zy = Math.max(0, Math.round(z[1] * fh));
+            const zw = Math.max(16, Math.round(z[2] * fw));
+            const zh = Math.max(16, Math.round(z[3] * fh));
+            const zCands = labeled.filter(c => {
+                const cx = c.box.x + c.box.w * 0.5, cy = c.box.y + c.box.h * 0.5;
+                return cx >= zx && cx <= zx + zw && cy >= zy && cy <= zy + zh;
+            });
+            if (zCands.length === 0) continue;
+
+            tmpCv.width = zw; tmpCv.height = zh;
+            tmpCtx.drawImage(frozenGameCanvas, zx, zy, zw, zh, 0, 0, zw, zh);
+            const pngBytes = dataUrlToUint8Array(tmpCv.toDataURL('image/png'));
+
+            const txtLines = [];
+            const jsonBoxes = [];
+            for (const c of zCands) {
+                const bx0 = Math.max(0, c.box.x - zx);
+                const by0 = Math.max(0, c.box.y - zy);
+                const bx1 = Math.min(zw, c.box.x + c.box.w - zx);
+                const by1 = Math.min(zh, c.box.y + c.box.h - zy);
+                const bw = bx1 - bx0, bh = by1 - by0;
+                if (bw < 4 || bh < 4) continue;
+                const clsName = c.labelRank + c.labelSuit;
+                const cid = clsList.indexOf(clsName);
+                const cxN = ((bx0 + bw * 0.5) / zw).toFixed(6);
+                const cyN = ((by0 + bh * 0.5) / zh).toFixed(6);
+                const bwN = (bw / zw).toFixed(6);
+                const bhN = (bh / zh).toFixed(6);
+                if (cid >= 0) txtLines.push(`${cid} ${cxN} ${cyN} ${bwN} ${bhN}`);
+                jsonBoxes.push({
+                    classId: cid,
+                    className: clsName,
+                    rank: c.labelRank,
+                    suit: c.labelSuit,
+                    x: Math.round(bx0), y: Math.round(by0), w: Math.round(bw), h: Math.round(bh),
+                    deskewAngle: Number((c.deskewAngle || 0).toFixed(4))
+                });
+            }
+            if (jsonBoxes.length === 0) continue;
+            const base = `${stamp}_${zs.zk}`;
+            await Promise.all([
+                fetch(`/api/scanner/classic/yolo-frames/${base}.png`, { method: 'PUT', headers: { 'Content-Type': 'image/png' }, body: pngBytes }),
+                fetch(`/api/scanner/classic/yolo-frames/${base}.txt`, { method: 'PUT', headers: { 'Content-Type': 'text/plain' }, body: txtLines.join('\n') + '\n' }),
+                fetch(`/api/scanner/classic/yolo-frames/${base}.json`, {
+                    method: 'PUT',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ zone: zs.zk, width: zw, height: zh, boxes: jsonBoxes }, null, 2)
+                })
+            ]);
+            savedZones++;
+        }
+        if (savedZones > 0) {
+            await refreshClassicOnnxState(false);
+            setDiskBadge(`Exported ${savedZones} YOLO zone frame(s) ✓`, true);
+        } else {
+            alert('No labeled boxes fell inside dealerFelt or playerArc.');
+        }
+    }
+
+    async function runDetectionsOnGameCanvasAsync(gameCv, nativeSrc, runOpts) {
+        const useClassicOnnx = (
+            activeModelType === 'classic' &&
+            config.visionBackend && config.visionBackend !== 'builtin' &&
+            trOnnxClient && trOnnxClient.getStatus().ready
+        );
+        if (!useClassicOnnx) {
+            return runDetectionsOnGameCanvas(gameCv, nativeSrc, runOpts);
+        }
+        const outW = nativeSrc ? nativeSrc.outW : gameCv.width;
+        const outH = nativeSrc ? nativeSrc.outH : gameCv.height;
+        const srcEl = nativeSrc ? nativeSrc.el : gameCv;
+        const cropX = nativeSrc ? nativeSrc.sx : 0;
+        const cropY = nativeSrc ? nativeSrc.sy : 0;
+        const cropW = nativeSrc ? nativeSrc.sw : gameCv.width;
+        const cropH = nativeSrc ? nativeSrc.sh : gameCv.height;
+        const detOpts = {};
+        if (runOpts && runOpts.keepLowConf) detOpts.keepLowConf = true;
+        if (runOpts && runOpts.includePatchRgba) detOpts.includePatchRgba = true;
+        const allCards = [];
+        const zones = config.zones || {};
+
+        for (const zk of ['dealerFelt', 'playerArc']) {
+            const z = zones[zk];
+            if (!z) continue;
+            const maxDim = zk === 'playerArc' ? 640 : 280;
+            const sx = Math.max(0, Math.round(cropX + z[0] * cropW));
+            const sy = Math.max(0, Math.round(cropY + z[1] * cropH));
+            const sw = Math.max(16, Math.round(z[2] * cropW));
+            const sh = Math.max(16, Math.round(z[3] * cropH));
+            let dw = sw, dh = sh;
+            if (Math.max(sw, sh) > maxDim) {
+                const sc = maxDim / Math.max(sw, sh);
+                dw = Math.max(16, Math.round(sw * sc));
+                dh = Math.max(16, Math.round(sh * sc));
+            }
+            workCanvas.width = dw; workCanvas.height = dh;
+            workCtx.drawImage(srcEl, sx, sy, sw, sh, 0, 0, dw, dh);
+            const rgba = workCtx.getImageData(0, 0, dw, dh).data;
+            const scaleBack = dw / sw;
+            const res = await trOnnxClient.detectClassicZone(
+                rgba, dw, dh, cropW * scaleBack, cropH * scaleBack, trainedModelHydrated, config,
+                Object.assign({ isDealerFelt: zk === 'dealerFelt', dropIfBusy: false }, detOpts)
+            );
+            const dets = (res && res.ok) ? res.cards : [];
+            const scaleX = (z[2] * outW) / dw, scaleY = (z[3] * outH) / dh;
+            const dispX = z[0] * outW, dispY = z[1] * outH;
+            for (const d of dets) {
+                allCards.push(Object.assign({}, d, {
+                    zone: zk === 'dealerFelt' ? 'dealerFelt' : 'seat',
+                    gameBox: {
+                        x: dispX + d.box.x * scaleX,
+                        y: dispY + d.box.y * scaleY,
+                        w: d.box.w * scaleX,
+                        h: d.box.h * scaleY
+                    }
+                }));
+            }
+        }
+        syncClassicOnnxUi();
+        return allCards;
     }
 
     function runDetectionsOnGameCanvas(gameCv, nativeSrc, runOpts) {
@@ -1561,9 +1851,11 @@
         return { feats, pred, zKey, deskewAngle: feats ? (feats.deskewAngle || 0) : deskew };
     }
 
-    function detectCandidatesOnFrozenFrame() {
+    async function detectCandidatesOnFrozenFrame() {
         if (!frozenGameCanvas.width || !frozenGameCanvas.height) return;
-        const dets = runDetectionsOnGameCanvas(frozenGameCanvas, null, { keepLowConf: true, includePatchRgba: true });
+        const seq = ++frozenDetectSeq;
+        const dets = await runDetectionsOnGameCanvasAsync(frozenGameCanvas, null, { keepLowConf: true, includePatchRgba: true });
+        if (seq !== frozenDetectSeq) return;
         const existingByFeat = new Map();
         for (const sm of (dataset.samples || [])) {
             const k = sampleFeatureFingerprint(sm.zone, sm.validFeat);
@@ -1579,6 +1871,7 @@
             let predSuit = M.SUITS.includes(d.suit) ? d.suit : (d.rawSuitGuess || '');
             let predSuitConf = d.pipConf || d.suitConf || 0;
             let cardProb = d.cardProb ?? 0.9;
+            const isDirectOnnx52 = (d.detectorSource === 'onnx-52');
             // For Classic 7-Seat, extract directly at native frozenGameCanvas resolution with the
             // exact detected deskewAngle so cvInspCard is bit-for-bit identical before & after dragging sub-boxes.
             if (activeModelType === 'classic') {
@@ -1586,7 +1879,8 @@
                 if (nat.feats) {
                     feats = nat.feats;
                     deskewAngle = nat.deskewAngle;
-                    if (nat.pred) {
+                    // For direct onnx-52, keep YOLO's own rank/suit prediction while still keeping native feats for inspection/saving
+                    if (!isDirectOnnx52 && nat.pred) {
                         guessRank = nat.pred.rank || nat.pred.rawRankGuess || '';
                         predRankConf = nat.pred.rankConf || 0;
                         predSuit = M.SUITS.includes(nat.pred.suit) ? nat.pred.suit : (nat.pred.rawSuitGuess || '');
@@ -2658,7 +2952,7 @@
         }
 
         if (trainWorker) { trainWorker.terminate(); trainWorker = null; }
-        trainWorker = new Worker('scanner_trainer_worker.js?v=75');
+        trainWorker = new Worker('scanner_trainer_worker.js?v=76');
         $('btnRunTraining').disabled = true;
         $('btnPublishModel').disabled = true;
         $('trainProgFill').style.width = '3%';
@@ -2854,114 +3148,159 @@
         $('benchReport').textContent = `Replaying ${frames.length} frames…`;
         const gt = parseCardList($('inpClipGroundTruth').value);
 
-        const infTr = M.createInfiniteSlotTracker(() => config, () => trainedModelHydrated);
-        const clsTr = M.createClassicSeatTracker(() => config, () => trainedModelHydrated);
         const simCv = document.createElement('canvas');
         const simCtx = simCv.getContext('2d', { willReadFrequently: true });
         const zCv = document.createElement('canvas');
         const zCtx = zCv.getContext('2d', { willReadFrequently: true });
 
-        const emittedLog = [];
-        let computeMsTotal = 0;
-
+        // Decode clip frames once so Built-in vs ONNX A/B comparison replays identical bitmaps
+        const decodedImgs = [];
         for (let fi = 0; fi < frames.length; fi++) {
             const fr = frames[fi];
             const img = new Image();
             await new Promise(res => { img.onload = res; img.onerror = res; img.src = fr.dataUrl; });
-            simCv.width = fr.width; simCv.height = fr.height;
-            simCtx.drawImage(img, 0, 0);
+            decodedImgs.push({ img, fr });
+        }
 
-            const t0 = performance.now();
-            const nowMs = fr.dtMs ?? (fi * 95);
-            const extractZ = (z, maxD) => {
-                const sx = Math.round(z[0] * simCv.width), sy = Math.round(z[1] * simCv.height);
-                const sw = Math.max(16, Math.round(z[2] * simCv.width)), sh = Math.max(16, Math.round(z[3] * simCv.height));
-                const sc = maxD && Math.max(sw, sh) > maxD ? (maxD / Math.max(sw, sh)) : 1;
-                zCv.width = Math.max(16, Math.round(sw * sc));
-                zCv.height = Math.max(16, Math.round(sh * sc));
-                zCtx.drawImage(simCv, sx, sy, sw, sh, 0, 0, zCv.width, zCv.height);
-                return {
-                    rgba: zCtx.getImageData(0, 0, zCv.width, zCv.height).data,
-                    w: zCv.width, h: zCv.height,
-                    refW: simCv.width * sc, refH: simCv.height * sc
+        const runOneBackend = async (backendMode) => {
+            const runCfg = Object.assign({}, config, { visionBackend: backendMode });
+            const infTr = M.createInfiniteSlotTracker(() => runCfg, () => trainedModelHydrated);
+            const clsTr = M.createClassicSeatTracker(() => runCfg, () => trainedModelHydrated);
+            const useOnnx = (activeModelType === 'classic' && backendMode !== 'builtin' && trOnnxClient && trOnnxClient.getStatus().ready);
+            const emittedLog = [];
+            let computeMsTotal = 0;
+
+            for (let fi = 0; fi < decodedImgs.length; fi++) {
+                const { img, fr } = decodedImgs[fi];
+                simCv.width = fr.width; simCv.height = fr.height;
+                simCtx.drawImage(img, 0, 0);
+
+                const t0 = performance.now();
+                const nowMs = fr.dtMs ?? (fi * 95);
+                const extractZ = (z, maxD) => {
+                    const sx = Math.round(z[0] * simCv.width), sy = Math.round(z[1] * simCv.height);
+                    const sw = Math.max(16, Math.round(z[2] * simCv.width)), sh = Math.max(16, Math.round(z[3] * simCv.height));
+                    const sc = maxD && Math.max(sw, sh) > maxD ? (maxD / Math.max(sw, sh)) : 1;
+                    zCv.width = Math.max(16, Math.round(sw * sc));
+                    zCv.height = Math.max(16, Math.round(sh * sc));
+                    zCtx.drawImage(simCv, sx, sy, sw, sh, 0, 0, zCv.width, zCv.height);
+                    return {
+                        rgba: zCtx.getImageData(0, 0, zCv.width, zCv.height).data,
+                        w: zCv.width, h: zCv.height,
+                        refW: simCv.width * sc, refH: simCv.height * sc
+                    };
                 };
-            };
 
-            if (activeModelType === 'infinite') {
-                if (config.pauseHoleOnBets !== false && config.zones.bets) {
-                    const bz = extractZ(config.zones.bets, 360);
-                    infTr.stepBettingPhase(bz.rgba, bz.w, bz.h, nowMs, {});
-                }
-                if (config.monitorHole !== false && config.zones.hole) {
-                    const hz = extractZ(config.zones.hole, 140);
-                    for (const c of infTr.stepHole(hz.rgba, hz.w, hz.h, nowMs, {})) {
-                        emittedLog.push({ frame: fi + 1, dtMs: nowMs, zone: 'hole', rank: c.rank, suit: c.suit });
+                if (activeModelType === 'infinite') {
+                    if (runCfg.pauseHoleOnBets !== false && runCfg.zones.bets) {
+                        const bz = extractZ(runCfg.zones.bets, 360);
+                        infTr.stepBettingPhase(bz.rgba, bz.w, bz.h, nowMs, {});
+                    }
+                    if (runCfg.monitorHole !== false && runCfg.zones.hole) {
+                        const hz = extractZ(runCfg.zones.hole, 140);
+                        for (const c of infTr.stepHole(hz.rgba, hz.w, hz.h, nowMs, {})) {
+                            emittedLog.push({ frame: fi + 1, dtMs: nowMs, zone: 'hole', rank: c.rank, suit: c.suit });
+                        }
+                    }
+                    for (const zk of ['dealer', 'player']) {
+                        if (!runCfg.zones[zk]) continue;
+                        const oz = extractZ(runCfg.zones[zk], 340);
+                        const res = infTr.stepOverlayZone(zk, oz.rgba, oz.w, oz.h, oz.refW, oz.refH, nowMs, {});
+                        for (const c of res.emitted) {
+                            emittedLog.push({ frame: fi + 1, dtMs: nowMs, zone: zk, rank: c.rank, suit: c.suit });
+                        }
+                    }
+                } else {
+                    for (const zk of ['dealerFelt', 'playerArc']) {
+                        if (!runCfg.zones[zk]) continue;
+                        const cz = extractZ(runCfg.zones[zk], zk === 'playerArc' ? 640 : 280);
+                        if (useOnnx) {
+                            const gate = clsTr.shouldRunDetector(zk, cz.rgba, cz.w, cz.h, nowMs);
+                            if (gate.run) {
+                                const oRes = await trOnnxClient.detectClassicZone(
+                                    cz.rgba, cz.w, cz.h, cz.refW, cz.refH, trainedModelHydrated, runCfg,
+                                    { isDealerFelt: zk === 'dealerFelt', visionBackend: backendMode, dropIfBusy: false }
+                                );
+                                if (oRes && oRes.ok) {
+                                    const res = clsTr.stepZoneWithDetections(zk, cz.rgba, cz.w, cz.h, oRes.cards || [], nowMs, { solidCount: gate.solidCount });
+                                    for (const c of res.emitted) {
+                                        emittedLog.push({ frame: fi + 1, dtMs: nowMs, zone: zk, rank: c.rank, suit: c.suit });
+                                    }
+                                }
+                            }
+                        } else {
+                            const res = clsTr.stepZone(zk, cz.rgba, cz.w, cz.h, cz.refW, cz.refH, nowMs, {});
+                            for (const c of res.emitted) {
+                                emittedLog.push({ frame: fi + 1, dtMs: nowMs, zone: zk, rank: c.rank, suit: c.suit });
+                            }
+                        }
                     }
                 }
-                for (const zk of ['dealer', 'player']) {
-                    if (!config.zones[zk]) continue;
-                    const oz = extractZ(config.zones[zk], 340);
-                    const res = infTr.stepOverlayZone(zk, oz.rgba, oz.w, oz.h, oz.refW, oz.refH, nowMs, {});
-                    for (const c of res.emitted) {
-                        emittedLog.push({ frame: fi + 1, dtMs: nowMs, zone: zk, rank: c.rank, suit: c.suit });
-                    }
+                computeMsTotal += (performance.now() - t0);
+            }
+
+            const avgMs = computeMsTotal / Math.max(1, frames.length);
+            const emittedStr = emittedLog.map(e => `${e.rank || '?'}${GLYPHS[e.suit] || e.suit}@f${e.frame}`).join('  ') || '(none)';
+            const gtUsed = new Array(gt.length).fill(false);
+            let exactMatches = 0, duplicates = 0, ghosts = 0;
+            const dupFrames = [];
+            for (let i = 0; i < emittedLog.length; i++) {
+                const e = emittedLog[i];
+                let matchedIdx = -1;
+                for (let g = 0; g < gt.length; g++) {
+                    if (gtUsed[g]) continue;
+                    const rOk = !gt[g].rank || e.rank === gt[g].rank;
+                    const sOk = !gt[g].suit || e.suit === gt[g].suit;
+                    if (rOk && sOk) { matchedIdx = g; break; }
                 }
+                if (matchedIdx >= 0) { gtUsed[matchedIdx] = true; exactMatches++; continue; }
+                const isDup = emittedLog.slice(0, i).some(prev =>
+                    prev.zone === e.zone && prev.suit === e.suit && (prev.rank === e.rank || !e.rank)
+                );
+                if (isDup) {
+                    duplicates++;
+                    dupFrames.push(`f${e.frame}(${e.rank || '?'}${GLYPHS[e.suit] || e.suit})`);
+                } else if (gt.length > 0) {
+                    ghosts++;
+                }
+            }
+            const missed = gt.length > 0 ? gtUsed.filter(u => !u).length : 0;
+            const title = activeModelType === 'infinite'
+                ? 'Infinite'
+                : (useOnnx ? `${backendMode.toUpperCase()} (${(trOnnxClient.getStatus().provider || 'wasm').toUpperCase()})` : 'Built-in CV+MLP');
+            return `<div style="margin-bottom:8px; padding-bottom:6px; border-bottom:1px solid rgba(255,255,255,0.08);">` +
+                `<div><strong>[${title}]</strong> · <strong>Frames:</strong> ${frames.length} · <strong>Speed:</strong> <span style="color:var(--green);">${avgMs.toFixed(2)} ms/frame</span></div>` +
+                `<div><strong>Emitted (${emittedLog.length}):</strong> ${emittedStr}</div>` +
+                (gt.length > 0
+                    ? `<div><strong>Exact Rank+Suit Matches:</strong> ${exactMatches}/${gt.length} · <strong>Missed:</strong> ${missed} · <strong>False Positives:</strong> ${ghosts}</div>`
+                    : `<div style="color:var(--muted);">Tip: Enter expected Ground-Truth cards above for exact recall/precision scoring.</div>`) +
+                `<div><strong>Duplicates Detected:</strong> <span style="color:${duplicates === 0 ? 'var(--green)' : 'var(--red)'}; font-weight:700;">${duplicates}</span> ${dupFrames.length ? `[${dupFrames.join(', ')}]` : '✓ Zero Duplicates'}</div>` +
+                `</div>`;
+        };
+
+        const benchSel = (activeModelType === 'classic' && $('selBenchBackend')) ? $('selBenchBackend').value : 'active';
+        let html = '';
+        if (activeModelType === 'classic' && benchSel === 'compare') {
+            if (trOnnxClient && trOnnxClient.getStatus().hasOnnx && !trOnnxClient.getStatus().ready) {
+                await refreshClassicOnnxState(true);
+            }
+            html += await runOneBackend('builtin');
+            const onnxTarget = (config.visionBackend && config.visionBackend !== 'builtin') ? config.visionBackend : 'onnx-52';
+            if (trOnnxClient && trOnnxClient.getStatus().ready) {
+                html += await runOneBackend(onnxTarget);
             } else {
-                for (const zk of ['dealerFelt', 'playerArc']) {
-                    if (!config.zones[zk]) continue;
-                    const cz = extractZ(config.zones[zk], zk === 'playerArc' ? 640 : 280);
-                    const res = clsTr.stepZone(zk, cz.rgba, cz.w, cz.h, cz.refW, cz.refH, nowMs, {});
-                    for (const c of res.emitted) {
-                        emittedLog.push({ frame: fi + 1, dtMs: nowMs, zone: zk, rank: c.rank, suit: c.suit });
-                    }
-                }
+                html += `<div style="color:var(--muted);">Upload a Classic 7 <code>.onnx</code> model in Tab 1 to enable side-by-side ONNX comparison.</div>`;
             }
-            computeMsTotal += (performance.now() - t0);
+        } else {
+            const targetMode = (activeModelType === 'classic' && benchSel !== 'active')
+                ? benchSel
+                : (config.visionBackend || 'builtin');
+            if (activeModelType === 'classic' && targetMode !== 'builtin' && trOnnxClient && trOnnxClient.getStatus().hasOnnx && !trOnnxClient.getStatus().ready) {
+                await refreshClassicOnnxState(true);
+            }
+            html = await runOneBackend(targetMode);
         }
-
-        const avgMs = computeMsTotal / Math.max(1, frames.length);
-        const emittedStr = emittedLog.map(e => `${e.rank || '?'}${GLYPHS[e.suit] || e.suit}@f${e.frame}`).join('  ') || '(none)';
-
-        // Match against Ground Truth to count Exact Matches, Suit Matches, Duplicates & Ghosts
-        const gtUsed = new Array(gt.length).fill(false);
-        let exactMatches = 0, suitMatches = 0, duplicates = 0, ghosts = 0;
-        const dupFrames = [];
-
-        for (let i = 0; i < emittedLog.length; i++) {
-            const e = emittedLog[i];
-            let matchedIdx = -1;
-            for (let g = 0; g < gt.length; g++) {
-                if (gtUsed[g]) continue;
-                const rOk = !gt[g].rank || e.rank === gt[g].rank;
-                const sOk = !gt[g].suit || e.suit === gt[g].suit;
-                if (rOk && sOk) { matchedIdx = g; break; }
-            }
-            if (matchedIdx >= 0) {
-                gtUsed[matchedIdx] = true;
-                exactMatches++;
-                suitMatches++;
-                continue;
-            }
-            // Check if duplicate of an already-matched card / previous emission
-            const isDup = emittedLog.slice(0, i).some(prev =>
-                prev.zone === e.zone && prev.suit === e.suit && (prev.rank === e.rank || !e.rank)
-            );
-            if (isDup) {
-                duplicates++;
-                dupFrames.push(`f${e.frame}(${e.rank || '?'}${GLYPHS[e.suit] || e.suit})`);
-            } else if (gt.length > 0) {
-                ghosts++;
-            }
-        }
-        const missed = gt.length > 0 ? gtUsed.filter(u => !u).length : 0;
-
-        $('benchReport').innerHTML =
-            `<div><strong>Frames Replayed:</strong> ${frames.length} · <strong>Speed:</strong> <span style="color:var(--green);">${avgMs.toFixed(2)} ms/frame</span></div>` +
-            `<div><strong>Emitted (${emittedLog.length}):</strong> ${emittedStr}</div>` +
-            (gt.length > 0
-                ? `<div><strong>Exact Rank+Suit Matches:</strong> ${exactMatches}/${gt.length} · <strong>Missed:</strong> ${missed} · <strong>False Positives:</strong> ${ghosts}</div>`
-                : `<div style="color:var(--muted);">Tip: Enter expected Ground-Truth cards above for exact recall/precision scoring.</div>`) +
-            `<div><strong>Duplicates Detected:</strong> <span style="color:${duplicates === 0 ? 'var(--green)' : 'var(--red)'}; font-weight:700;">${duplicates}</span> ${dupFrames.length ? `[${dupFrames.join(', ')}]` : '✓ Zero Duplicates'}</div>`;
+        $('benchReport').innerHTML = html;
     }
 
     // -----------------------------------------------------------------------
@@ -3229,6 +3568,63 @@
         bindSld('sldMotionMean', 'valMotionMean', 'tracker', 'motionMeanMax', true, 1, false);
         bindSld('sldMotionBlock', 'valMotionBlock', 'tracker', 'motionBlockMax', true, 1, false);
         bindSld('sldEmptyClear', 'valEmptyClear', 'tracker', 'emptyClearMs', false, 0, false);
+
+        // Classic 7 ONNX / YOLO controls
+        if ($('selClassicVisionBackend')) {
+            $('selClassicVisionBackend').addEventListener('change', async () => {
+                config.visionBackend = $('selClassicVisionBackend').value;
+                markConfigDirty();
+                await refreshClassicOnnxState(false);
+                if (activeTab === 'label' && isFrozen) detectCandidatesOnFrozenFrame();
+            });
+        }
+        if ($('sldOnnxConf')) {
+            $('sldOnnxConf').addEventListener('input', () => {
+                if (!config.onnx) config.onnx = {};
+                const v = parseFloat($('sldOnnxConf').value);
+                config.onnx.confThresh = v;
+                $('valOnnxConf').textContent = v.toFixed(2);
+                markConfigDirty();
+                if (activeTab === 'label' && isFrozen) detectCandidatesOnFrozenFrame();
+            });
+        }
+        if ($('sldOnnxIou')) {
+            $('sldOnnxIou').addEventListener('input', () => {
+                if (!config.onnx) config.onnx = {};
+                const v = parseFloat($('sldOnnxIou').value);
+                config.onnx.iouThresh = v;
+                $('valOnnxIou').textContent = v.toFixed(2);
+                markConfigDirty();
+                if (activeTab === 'label' && isFrozen) detectCandidatesOnFrozenFrame();
+            });
+        }
+        if ($('chkOnnxWebGpu')) {
+            $('chkOnnxWebGpu').addEventListener('change', async () => {
+                if (!config.onnx) config.onnx = {};
+                config.onnx.preferWebGpu = $('chkOnnxWebGpu').checked;
+                markConfigDirty();
+                if (config.visionBackend !== 'builtin') await refreshClassicOnnxState(true);
+            });
+        }
+        if ($('btnUploadOnnxModel') && $('inpOnnxModelFile')) {
+            $('btnUploadOnnxModel').addEventListener('click', () => $('inpOnnxModelFile').click());
+            $('inpOnnxModelFile').addEventListener('change', (e) => {
+                const f = e.target.files && e.target.files[0];
+                e.target.value = '';
+                if (f) uploadClassicOnnxFile(f);
+            });
+        }
+        if ($('btnUploadOnnxMeta') && $('inpOnnxMetaFile')) {
+            $('btnUploadOnnxMeta').addEventListener('click', () => $('inpOnnxMetaFile').click());
+            $('inpOnnxMetaFile').addEventListener('change', (e) => {
+                const f = e.target.files && e.target.files[0];
+                e.target.value = '';
+                if (f) uploadClassicOnnxMetaFile(f);
+            });
+        }
+        if ($('btnDeleteOnnxModel')) {
+            $('btnDeleteOnnxModel').addEventListener('click', deleteClassicOnnxModel);
+        }
 
         $('chkTrMonitorHole').addEventListener('change', () => {
             config.monitorHole = $('chkTrMonitorHole').checked;
@@ -3530,6 +3926,7 @@
         $('btnRecordBurst').addEventListener('click', toggleBurstRecording);
         $('btnRedetectFrame').addEventListener('click', () => { if (isFrozen) detectCandidatesOnFrozenFrame(); });
         $('btnAcceptHighConf').addEventListener('click', acceptAllHighConfidence);
+        if ($('btnExportYoloFrame')) $('btnExportYoloFrame').addEventListener('click', exportCurrentFrozenFrameForYolo);
         $('btnBurstPrev').addEventListener('click', () => loadBurstFrameAtIndex(Math.max(0, currentBurstIdx - 1)));
         $('btnBurstNext').addEventListener('click', () => loadBurstFrameAtIndex(Math.min(burstFrames.length - 1, currentBurstIdx + 1)));
         $('rngBurstFrame').addEventListener('input', () => loadBurstFrameAtIndex(parseInt($('rngBurstFrame').value, 10) || 0));

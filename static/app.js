@@ -82,11 +82,17 @@
     const evHit = $('evHit');
     const evStand = $('evStand');
     const evDouble = $('evDouble');
+    const evTriple = $('evTriple');
+    const evQuadruple = $('evQuadruple');
     const evSplit = $('evSplit');
     const evSurrender = $('evSurrender');
+    const lblDouble = $('lblDouble');
+    const lblSplit = $('lblSplit');
     const rowHit = $('row-hit');
     const rowStand = $('row-stand');
     const rowDouble = $('row-double');
+    const rowTriple = $('row-triple');
+    const rowQuadruple = $('row-quadruple');
     const rowSplit = $('row-split');
     const rowSurrender = $('row-surrender');
 
@@ -146,6 +152,10 @@
     const tblPairs = $('tblPairs');
     const charlieGridBlock = $('charlieGridBlock');
     const tblCharlie = $('tblCharlie');
+    const freeHandGridBlock = $('freeHandGridBlock');
+    const tblFreeHand = $('tblFreeHand');
+    const lgChipPower = $('lgChipPower');
+    const lgChipFree = $('lgChipFree');
 
     // --- Canvas chart ---
     const canvas = $('deckChart');
@@ -157,6 +167,8 @@
     let deckRankSuits = null;  // 13 x [S, C, H, D]
     let deckRankExact = null;  // 13 x bool
     let deckDecksCount = 8;
+    let deckNo910 = false;
+    let powerMultActive = false;
     let lastDeckSuitsInfo = null;
     let scannerBarOpen = localStorage.getItem('bj_scanner_open') === 'true';
 
@@ -272,7 +284,7 @@
                 }
             } else {
                 const isLow = (i >= 1 && i <= 5);
-                const isHigh = (i === 0 || i >= 9);
+                const isHigh = (i === 0 || i >= 9 || (deckNo910 && i === 7));
                 ctx.fillStyle = isLow
                     ? 'rgba(0, 230, 118, 0.55)'
                     : (isHigh ? 'rgba(255, 71, 87, 0.55)' : 'rgba(56, 189, 248, 0.55)');
@@ -298,9 +310,10 @@
             deckSuitBadge.style.display = enriched ? '' : 'none';
             if (enriched) {
                 const tracked = (lastDeckSuitsInfo && lastDeckSuitsInfo.scannedCount) || 0;
+                const cpd = deckNo910 ? 44 : 52;
                 deckSuitBadge.textContent = tracked > 0
-                    ? `52-Card Suit View · ${tracked} tracked`
-                    : '52-Card Suit View';
+                    ? `${cpd}-Card Suit View · ${tracked} tracked`
+                    : `${cpd}-Card Suit View`;
             }
         }
         if (deckLegend) {
@@ -315,11 +328,11 @@
                 const rSuits = getEffectiveRankSuits();
                 const maxPerSuit = Math.max(1, deckDecksCount || 8);
                 const totalRem = deckData.reduce((a, b) => a + (b || 0), 0);
-                const dealtAny = totalRem < maxPerSuit * 52;
+                const dealtAny = totalRem < maxPerSuit * (deckNo910 ? 44 : 52);
 
                 let html = '<thead><tr><th class="ds-suit-hdr">Suit</th>';
                 for (let i = 0; i < LABELS.length; i++) {
-                    const cls = (i >= 1 && i <= 5) ? 'ds-lo' : ((i === 0 || i >= 9) ? 'ds-hi' : 'ds-mid');
+                    const cls = (i >= 1 && i <= 5) ? 'ds-lo' : ((i === 0 || i >= 9 || (deckNo910 && i === 7)) ? 'ds-hi' : 'ds-mid');
                     html += `<th class="${cls}">${LABELS[i]}</th>`;
                 }
                 html += '<th class="ds-tot-col">Tot</th></tr></thead><tbody>';
@@ -330,28 +343,30 @@
                     let rowAllExact = true;
                     html += `<tr><td class="ds-suit-hdr ${sm.cls}" title="${sm.name}">${sm.sym}</td>`;
                     for (let r = 0; r < LABELS.length; r++) {
+                        const rankMax = (deckNo910 && (r === 8 || r === 9)) ? 0 : maxPerSuit;
                         const val = (rSuits[r] && isFinite(rSuits[r][s])) ? rSuits[r][s] : 0;
                         const isEx = !Array.isArray(deckRankExact) || deckRankExact[r] !== false;
                         if (!isEx) rowAllExact = false;
                         rowSum += val;
                         const rankAvg = (deckData[r] || 0) * 0.25;
-                        const dealt = Math.max(0, maxPerSuit - val);
+                        const dealt = Math.max(0, rankMax - val);
                         let cls = 'ds-cell';
                         if (val <= 0.05) cls += ' cell-zero';
-                        else if (val <= maxPerSuit * 0.45 && dealtAny) cls += ' cell-low';
-                        else if (dealtAny && (val - rankAvg >= 1.15 || (val >= maxPerSuit - 0.05 && rankAvg <= maxPerSuit - 1.25))) cls += ' cell-rich';
+                        else if (rankMax > 0 && val <= rankMax * 0.45 && dealtAny) cls += ' cell-low';
+                        else if (rankMax > 0 && dealtAny && (val - rankAvg >= 1.15 || (val >= rankMax - 0.05 && rankAvg <= rankMax - 1.25))) cls += ' cell-rich';
                         if (!isEx && Math.abs(val - Math.round(val)) >= 0.05) cls += ' cell-est';
                         const txt = fmtSuitCount(val, isEx);
                         const dealtTxt = fmtSuitCount(dealt, isEx);
-                        const tip = `${LABELS[r]}${sm.sym}: ${txt} / ${maxPerSuit} remaining (${dealtTxt} dealt${isEx ? '' : ', est.'})`;
+                        const tip = `${LABELS[r]}${sm.sym}: ${txt} / ${rankMax} remaining (${dealtTxt} dealt${isEx ? '' : ', est.'})`;
                         html += `<td class="${cls}" title="${escHtml(tip)}">${txt}</td>`;
                     }
-                    html += `<td class="ds-tot-col" title="${sm.name} remaining across all 13 ranks">${fmtSuitCount(rowSum, rowAllExact)}</td></tr>`;
+                    html += `<td class="ds-tot-col" title="${sm.name} remaining across shoe">${fmtSuitCount(rowSum, rowAllExact)}</td></tr>`;
                 }
 
                 html += '<tr class="ds-tot-row"><td class="ds-suit-hdr">TOT</td>';
                 for (let r = 0; r < LABELS.length; r++) {
-                    html += `<td title="All ${LABELS[r]} remaining: ${deckData[r]} / ${maxPerSuit * 4}">${deckData[r]}</td>`;
+                    const rankMax = (deckNo910 && (r === 8 || r === 9)) ? 0 : maxPerSuit;
+                    html += `<td title="All ${LABELS[r]} remaining: ${deckData[r]} / ${rankMax * 4}">${deckData[r]}</td>`;
                 }
                 html += `<td class="ds-tot-col" title="Total cards remaining in shoe">${totalRem}</td></tr></tbody>`;
                 deckSuitTable.innerHTML = html;
@@ -499,7 +514,8 @@
                 hasSaved = true;
             }
             const savedPreset = localStorage.getItem('bj_preset');
-            if (savedPreset === 'infinite' || savedPreset === 'classic') {
+            if (savedPreset === 'infinite' || savedPreset === 'classic' ||
+                savedPreset === 'power' || savedPreset === 'freebet') {
                 send({ type: 'preset', name: savedPreset });
             }
             send({ type: 'grid_mode', preDeal: gridPreDeal });
@@ -596,7 +612,7 @@
             const suitPart = m ? m[2] : '';
             let cls = 'tag-neu';
             if (['2', '3', '4', '5', '6'].includes(rankPart)) cls = 'tag-low';
-            else if (['10', 'J', 'Q', 'K', 'A'].includes(rankPart)) cls = 'tag-high';
+            else if (['10', 'J', 'Q', 'K', 'A'].includes(rankPart) || (deckNo910 && rankPart === '8')) cls = 'tag-high';
             let suitHtml = '';
             if (suitPart) {
                 const isRedSuit = suitPart.includes('\u2665') || suitPart.includes('\u2666') || suitPart.includes('R');
@@ -712,6 +728,20 @@
         btnDbl.textContent = '2×';
         btnDbl.title = 'Double this seat bet (2×) and lock it until Win or Loss is clicked';
 
+        const btnTri = document.createElement('button');
+        btnTri.type = 'button';
+        btnTri.className = 'act-btn act-double-bet';
+        btnTri.textContent = '3×';
+        btnTri.style.display = powerMultActive ? '' : 'none';
+        btnTri.title = 'Triple this seat bet (3× Power BJ) and lock it until Win or Loss is clicked';
+
+        const btnQuad = document.createElement('button');
+        btnQuad.type = 'button';
+        btnQuad.className = 'act-btn act-double-bet';
+        btnQuad.textContent = '4×';
+        btnQuad.style.display = powerMultActive ? '' : 'none';
+        btnQuad.title = 'Quadruple this seat bet (4× Power BJ) and lock it until Win or Loss is clicked';
+
         const btnWin = document.createElement('button');
         btnWin.type = 'button';
         btnWin.className = 'act-btn act-win';
@@ -724,7 +754,7 @@
         btnLoss.textContent = idx === 0 ? 'Loss (L)' : 'Loss';
         btnLoss.title = 'Subtract this seat bet from Bankroll and unlock next suggestion';
 
-        wrap.append(lbl, inp, btnLock, btnDbl, btnWin, btnLoss);
+        wrap.append(lbl, inp, btnLock, btnDbl, btnTri, btnQuad, btnWin, btnLoss);
         if (settleBar) settleBar.appendChild(wrap);
 
         const row = {
@@ -734,6 +764,8 @@
             input: inp,
             btnLock,
             btnDouble: btnDbl,
+            btnTriple: btnTri,
+            btnQuad: btnQuad,
             btnWin,
             btnLoss,
             locked: false,
@@ -751,12 +783,15 @@
                 setSeatRowLocked(row, true);
             }
         });
-        btnDbl.addEventListener('click', () => {
+        const applyMult = (mult) => {
             const cur = parseFloat(row.input.value);
             const base = (isFinite(cur) && cur >= 0) ? cur : lastSuggestedSeatBet;
-            row.input.value = (Math.round(base * 2 * 100) / 100).toFixed(2);
+            row.input.value = (Math.round(base * mult * 100) / 100).toFixed(2);
             setSeatRowLocked(row, true);
-        });
+        };
+        btnDbl.addEventListener('click', () => applyMult(2));
+        btnTri.addEventListener('click', () => applyMult(3));
+        btnQuad.addEventListener('click', () => applyMult(4));
         btnWin.addEventListener('click', () => submitSeatOutcome(idx, 'win'));
         btnLoss.addEventListener('click', () => submitSeatOutcome(idx, 'loss'));
 
@@ -871,16 +906,20 @@
             html += `<tr><th class="row-hdr">${row.l}</th>`;
             for (let c = 0; c < 10; c++) {
                 const cell = row.c[c];
-                const devCls = cell.d ? (cell.ra ? ' is-dev is-ra' : ' is-dev') : '';
+                const isNa = (cell.a === '—');
+                const gcCls = isNa ? 'gc-na' : `gc-${cell.a}`;
+                const devCls = (!isNa && cell.d) ? (cell.ra ? ' is-dev is-ra' : ' is-dev') : '';
                 const pinCls = (pinnedCol === c) ? ' col-pinned' : (pinnedCol !== null ? ' col-dim' : '');
-                const label = cell.a + (cell.d ? '*' : '');
-                const hsStr = (cell.hs !== null && cell.hs !== undefined && isFinite(cell.hs))
+                const label = cell.a + ((!isNa && cell.d) ? '*' : '');
+                const hsStr = (!isNa && cell.hs !== null && cell.hs !== undefined && isFinite(cell.hs))
                     ? ` | Δ(S-H): ${cell.hs >= 0 ? '+' : ''}${(cell.hs * 100).toFixed(2)}%`
                     : '';
-                const gainStr = cell.d ? ` | Basic: ${cell.b} (+${(cell.g * 100).toFixed(2)}% ${cell.ra ? 'CE' : 'EV'})` : '';
+                const gainStr = (!isNa && cell.d) ? ` | Basic: ${cell.b} (+${(cell.g * 100).toFixed(2)}% ${cell.ra ? 'CE' : 'EV'})` : '';
                 const noteStr = cell.n ? ` — ${cell.n}` : '';
-                const tip = `${row.l} vs ${DEALER_COLS[c]} → ${cell.a} (EV ${cell.ev.toFixed(4)}${hsStr}${gainStr})${noteStr}`;
-                html += `<td class="cell gc-${cell.a}${devCls}${pinCls}" data-col="${c}" data-tip="${escHtml(tip)}" title="${escHtml(tip)}">${label}</td>`;
+                const tip = isNa
+                    ? `${row.l} vs ${DEALER_COLS[c]} — Not present in 44-card shoe (no 9s/10s)`
+                    : `${row.l} vs ${DEALER_COLS[c]} → ${cell.a} (EV ${cell.ev.toFixed(4)}${hsStr}${gainStr})${noteStr}`;
+                html += `<td class="cell ${gcCls}${devCls}${pinCls}" data-col="${c}" data-tip="${escHtml(tip)}" title="${escHtml(tip)}">${label}</td>`;
             }
             html += '</tr>';
         }
@@ -918,6 +957,8 @@
                 cls = 'dev-chip dev-ra';
             } else if (cat === 'charlie') {
                 cls = 'dev-chip dev-charlie';
+            } else if (cat === 'free_hand') {
+                cls = 'dev-chip dev-free';
             } else if (cat === 'cd_split') {
                 cls = 'dev-chip dev-cd';
             }
@@ -996,6 +1037,15 @@
                 tblCharlie.innerHTML = '';
             }
         }
+        if (freeHandGridBlock && tblFreeHand) {
+            if (Array.isArray(grid.freeHand) && grid.freeHand.length > 0) {
+                freeHandGridBlock.style.display = 'block';
+                renderGridTable(tblFreeHand, grid.freeHand);
+            } else {
+                freeHandGridBlock.style.display = 'none';
+                tblFreeHand.innerHTML = '';
+            }
+        }
     }
 
     // --- Main render ---
@@ -1064,13 +1114,20 @@
         const recU = isFinite(pr.recommendedUnits) ? pr.recommendedUnits : 1;
 
         // Sync 7-Seat state before building per-seat Round Bet rows so labels match live green seats
-        const isInfNow = !!(t.rules && t.rules.preset === 'infinite');
+        const isInfNow = !!(t.rules && t.rules.preset !== 'classic');
+        deckNo910 = !!(t.rules && t.rules.noNinesAndTens);
+        powerMultActive = !!(t.rules && t.rules.tripleQuadruple);
         if (Array.isArray(t.seats) && t.seats.length === 7) {
             seats = t.seats.map(v => (v === 1 ? 1 : (v === 2 ? 2 : 0)));
             renderSeatButtons();
         }
         // Per-seat Round Bet rows (each defaults to suggested per-seat bet; locks independently until Win/Loss)
         syncSeatBetRows(actSeats, recPerSeat, isInfNow);
+        seatBetRows.forEach(r => {
+            if (!r) return;
+            if (r.btnTriple) r.btnTriple.style.display = powerMultActive ? '' : 'none';
+            if (r.btnQuad) r.btnQuad.style.display = powerMultActive ? '' : 'none';
+        });
         if (pendingSyncBankroll && isFinite(t.bankroll)) {
             localStorage.setItem('bj_bankroll', String(Math.round(t.bankroll * 100) / 100));
             pendingSyncBankroll = false;
@@ -1173,7 +1230,7 @@
             splitTabs.style.display = 'flex';
             splitTabs.innerHTML = sp.hands.map((h, i) =>
                 `<button class="split-tab ${i === sp.activeIdx ? 'active' : ''}" data-idx="${i}">
-                    H${i + 1}: ${h.cards} (${h.soft ? 'S' : ''}${h.total})
+                    H${i + 1}${h.free ? ' ★FREE' : ''}: ${h.cards} (${h.soft ? 'S' : ''}${h.total})
                 </button>`
             ).join('');
             splitTabs.querySelectorAll('.split-tab').forEach(btn => {
@@ -1187,15 +1244,17 @@
         }
 
         // Hand & Optimal Move
+        const evObj = t.ev || {};
+        const freeTag = evObj.isFreeHand ? ' · FREE BET' : '';
         playerHandEl.textContent = t.playerHand || '—';
         dealerUpEl.textContent = t.dealerUp || '—';
         if (t.handTotal > 0) {
             if (t.handTotal > 21) {
-                handTotalBadge.textContent = `BUST (${t.handTotal})`;
+                handTotalBadge.textContent = `BUST (${t.handTotal})${freeTag}`;
             } else if (!sp.active && t.handTotal === 21 && t.playerHand && t.playerHand.split('+').length === 2) {
                 handTotalBadge.textContent = 'BLACKJACK';
             } else {
-                handTotalBadge.textContent = `${t.handSoft ? 'Soft' : 'Hard'} ${t.handTotal}`;
+                handTotalBadge.textContent = `${t.handSoft ? 'Soft' : 'Hard'} ${t.handTotal}${freeTag}`;
             }
         } else {
             handTotalBadge.textContent = '';
@@ -1208,9 +1267,23 @@
             moveClass += ' mv-bust';
         } else if (moveText === 'None') {
             moveText = (t.playerHand && !t.dealerUp) ? 'WAIT DEALER' : (t.playerHand ? 'WAIT CARD' : '—');
-        } else if (moveText === 'Stand') moveClass += ' mv-stand';
-        else if (moveText === 'Double' || moveText === 'Split') moveClass += ' mv-double';
-        else if (moveText === 'Surrender') moveClass += ' mv-surrender';
+        } else if (moveText === 'Stand') {
+            moveClass += ' mv-stand';
+        } else if (moveText === 'Quadruple') {
+            moveText = 'QUADRUPLE (4×)';
+            moveClass += ' mv-double';
+        } else if (moveText === 'Triple') {
+            moveText = 'TRIPLE (3×)';
+            moveClass += ' mv-double';
+        } else if (moveText === 'Double') {
+            moveText = evObj.isFreeDouble ? 'FREE DOUBLE' : (powerMultActive ? 'DOUBLE (2×)' : 'DOUBLE');
+            moveClass += ' mv-double';
+        } else if (moveText === 'Split') {
+            moveText = evObj.isFreeSplit ? 'FREE SPLIT' : 'SPLIT';
+            moveClass += ' mv-double';
+        } else if (moveText === 'Surrender') {
+            moveClass += ' mv-surrender';
+        }
         optimalMoveEl.textContent = moveText.toUpperCase();
         optimalMoveEl.className = moveClass;
 
@@ -1253,13 +1326,30 @@
         charlieBanner.classList.toggle('show', !!t.charlie);
 
         // EV table
-        setEv(evHit, t.ev.hit);
-        setEv(evStand, t.ev.stand);
-        setEv(evDouble, t.ev.double);
-        setEv(evSplit, t.ev.split);
-        setEv(evSurrender, t.ev.surrender);
-        [rowHit, rowStand, rowDouble, rowSplit, rowSurrender].forEach(r => r.classList.remove('best-row'));
-        const bestMap = { Hit: rowHit, Stand: rowStand, Double: rowDouble, Split: rowSplit, Surrender: rowSurrender };
+        const showMultRows = powerMultActive || isFinite(evObj.triple) || isFinite(evObj.quadruple);
+        if (rowTriple) rowTriple.style.display = showMultRows ? '' : 'none';
+        if (rowQuadruple) rowQuadruple.style.display = showMultRows ? '' : 'none';
+        if (lblDouble) {
+            lblDouble.textContent = evObj.isFreeDouble ? 'Free Double' : (showMultRows ? 'Double (2×)' : 'Double');
+        }
+        if (lblSplit) {
+            lblSplit.textContent = evObj.isFreeSplit ? 'Free Split' : 'Split';
+        }
+        setEv(evHit, evObj.hit);
+        setEv(evStand, evObj.stand);
+        setEv(evDouble, evObj.double);
+        if (evTriple) setEv(evTriple, evObj.triple);
+        if (evQuadruple) setEv(evQuadruple, evObj.quadruple);
+        setEv(evSplit, evObj.split);
+        setEv(evSurrender, evObj.surrender);
+        [rowHit, rowStand, rowDouble, rowTriple, rowQuadruple, rowSplit, rowSurrender].forEach(r => {
+            if (r) r.classList.remove('best-row');
+        });
+        const bestMap = {
+            Hit: rowHit, Stand: rowStand, Double: rowDouble,
+            Triple: rowTriple, Quadruple: rowQuadruple,
+            Split: rowSplit, Surrender: rowSurrender
+        };
         if (bestMap[t.best]) bestMap[t.best].classList.add('best-row');
         basicRef.textContent = `Exact Fresh-Shoe Basic Strategy: ${t.basicStrategy || '—'}`;
 
@@ -1606,7 +1696,9 @@
             detailBustEl.textContent = `3c ${p3.toFixed(1)}% · 4c ${p4.toFixed(1)}% · 5c ${p5.toFixed(2)}% · 6c+ ${p6p.toFixed(2)}% · 2/3/A ${dLowStr}`;
             detailBustEl.className = 'sidebet-sub sb-detail' +
                 (sb.bustIt.profitable ? ' sb-detail-hot' : (sb.bustIt.ev > SIDEBET_WARM_THRESH ? ' sb-detail-warm' : ''));
-            detailBustEl.title = `Pre-deal dealer bust odds: 3-card (1:1) ${p3.toFixed(2)}%, 4-card (2:1) ${p4.toFixed(2)}%, 5-card (9:1) ${p5.toFixed(2)}%, 6+ cards (50–250:1) ${p6p.toFixed(2)}%. Surplus of 2/3/A (${dLowStr} vs fresh) drives multi-card busts.`;
+            const bPay5 = deckNo910 ? '8:1' : '9:1';
+            const bPay6 = deckNo910 ? '25–250:1' : '50–250:1';
+            detailBustEl.title = `Pre-deal dealer bust odds: 3-card (1:1) ${p3.toFixed(2)}%, 4-card (2:1) ${p4.toFixed(2)}%, 5-card (${bPay5}) ${p5.toFixed(2)}%, 6+ cards (${bPay6}) ${p6p.toFixed(2)}%. Surplus of 2/3/A (${dLowStr} vs fresh) drives multi-card busts.`;
         }
 
         const detailHot3El = $('detailHot3');
@@ -1674,9 +1766,35 @@
             else if (rl.hitSplitAces) saVal = 'hit';
             else if (rl.resplitAces) saVal = 'rsa';
             $('setSplitAces').value = saVal;
+            if ($('setNo910')) $('setNo910').value = rl.noNinesAndTens ? 'true' : 'false';
+            if ($('setTripleQuad')) $('setTripleQuad').value = rl.tripleQuadruple ? 'true' : 'false';
+            if ($('setPush22')) $('setPush22').value = rl.dealerPush22 ? 'true' : 'false';
+            if ($('setFreeDouble')) {
+                $('setFreeDouble').value = rl.freeDouble ? (rl.restrictPaidDouble ? 'evo' : 'vegas') : 'off';
+            }
+            if ($('setFreeSplit')) {
+                $('setFreeSplit').value = rl.freeSplit ? (rl.restrictSplitTens ? 'evo' : 'vegas') : 'off';
+            }
+            if (lgChipPower) lgChipPower.style.display = rl.tripleQuadruple ? '' : 'none';
+            if (lgChipFree) lgChipFree.style.display = (rl.freeDouble || rl.freeSplit) ? '' : 'none';
+            document.querySelectorAll('.card-btn').forEach(btn => {
+                const c = btn.dataset.card;
+                const dis = !!(rl.noNinesAndTens && (c === '9' || c === '10'));
+                btn.classList.toggle('card-disabled', dis);
+                btn.disabled = dis;
+            });
 
-            const isInf = (rl.preset === 'infinite');
+            const isInf = (rl.preset !== 'classic');
             document.body.classList.toggle('preset-infinite', isInf);
+            if ($('payAnyPair')) {
+                $('payAnyPair').textContent = rl.noNinesAndTens ? '(20:1 / 7:1)' : '(25:1 / 8:1)';
+            }
+            if ($('payBustIt')) {
+                $('payBustIt').textContent = rl.noNinesAndTens ? '(1/2/8/25/100/250 · BJ Push)' : '(1:1..250:1 · BJ Push)';
+            }
+            if ($('pay21Plus3')) {
+                $('pay21Plus3').textContent = rl.noNinesAndTens ? '(100/35/25/8/5)' : '(100/40/30/10/5)';
+            }
             document.querySelectorAll('.preset-btn').forEach(btn => {
                 btn.classList.toggle('active', btn.dataset.preset === rl.preset);
             });
@@ -1718,6 +1836,7 @@
     let lastSeenActionSeq = 0;
 
     function sendManualCard(rankVal) {
+        if (deckNo910 && (rankVal === '9' || rankVal === '10')) return;
         const targetMode = (workflow === 'stream') ? 'STREAM' : activeMode;
         const suit = (window.BJScanner && window.BJScanner.consumeSuitForManualCard)
             ? window.BJScanner.consumeSuitForManualCard(rankVal, targetMode)
@@ -2205,6 +2324,8 @@
         if (e && e.target && typeof e.target.blur === 'function') e.target.blur();
         const sa = $('setSplitAces').value;
         const charlie = $('setCharlie').value === 'true';
+        const fdMode = $('setFreeDouble') ? $('setFreeDouble').value : 'off';
+        const fsMode = $('setFreeSplit') ? $('setFreeSplit').value : 'off';
         send({
             type: 'settings',
             decks: parseInt($('setDecks').value, 10),
@@ -2216,13 +2337,22 @@
             resplitAces: (sa === 'rsa' || sa === 'both'),
             lateSurrender: $('setSurrender').value === 'true',
             sixCardCharlie: charlie,
-            blackjackPayout: parseFloat($('setBjPayout').value)
+            blackjackPayout: parseFloat($('setBjPayout').value),
+            noNinesAndTens: $('setNo910') ? ($('setNo910').value === 'true') : false,
+            tripleQuadruple: $('setTripleQuad') ? ($('setTripleQuad').value === 'true') : false,
+            dealerPush22: $('setPush22') ? ($('setPush22').value === 'true') : false,
+            freeDouble: fdMode !== 'off',
+            restrictPaidDouble: fdMode === 'evo',
+            freeSplit: fsMode !== 'off',
+            restrictSplitTens: fsMode === 'evo'
         });
     }
 
     ['setDecks', 'setSoft17', 'setDas', 'setEnhc', 'setMaxSplits',
-     'setSplitAces', 'setSurrender', 'setCharlie', 'setBjPayout'].forEach(id => {
-        $(id).addEventListener('change', sendSettings);
+     'setSplitAces', 'setSurrender', 'setCharlie', 'setBjPayout',
+     'setNo910', 'setTripleQuad', 'setPush22', 'setFreeDouble', 'setFreeSplit'].forEach(id => {
+        const el = $(id);
+        if (el) el.addEventListener('change', sendSettings);
     });
 
     $('btnReset').addEventListener('click', () => {

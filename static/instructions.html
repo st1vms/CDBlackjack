@@ -13,7 +13,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Instructions — Blackjack CD Advantage Engine</title>
-    <link rel="stylesheet" href="style.css?v=34">
+    <link rel="stylesheet" href="style.css?v=37">
 </head>
 <body>
     <div class="app docs-app">
@@ -43,28 +43,44 @@
         <section class="panel docs-section" id="modes">
             <h2>1. Table Modes &amp; Rule Configuration (8D 50% Pen Focus)</h2>
             <p class="docs-lead">
-                The engine is purpose-built to maximize profitability on the two standard 8-deck, 50%-penetration live blackjack tables:
+                The engine is purpose-built to maximize profitability across all four 8-deck, 50%-penetration live blackjack variants:
             </p>
             <div class="docs-grid-2">
                 <div class="docs-card">
-                    <h3>Infinite (Evo 8D 50%)</h3>
+                    <h3>Infinite (Evo 8D)</h3>
                     <ul>
-                        <li><strong>Default rules:</strong> 8 decks, <code>S17</code>, No Double After Split (<code>NDAS</code>), 1 Split, <strong>6-Card Charlie</strong> (6+ cards ≤ 21 auto-win <code>1:1</code>), American Peek, <code>3:2</code> BJ, <code>50%</code> penetration.</li>
-                        <li><strong>Live 6-Card Charlie Grid:</strong> Automatically displays live CD <code>4-card</code> and <code>5-card</code> Charlie plays &amp; deviations directly inside the Strategy Grid.</li>
-                        <li><strong>Active Side Bets:</strong> <em>Any Pair</em> (25:1 / 8:1), <em>Bust It</em> (1:1..250:1 w/ BJ push), <em>Hot 3</em> (100/20/4/2/1), and <em>21+3</em>.</li>
+                        <li><strong>Default rules:</strong> 8 decks (416 cards), <code>S17</code>, No Double After Split (<code>NDAS</code>), 1 Split, <strong>6-Card Charlie</strong> (6+ cards ≤ 21 auto-win <code>1:1</code>), American Peek, <code>3:2</code> BJ, <code>50%</code> pen.</li>
+                        <li><strong>Live 6-Card Charlie Grid:</strong> Displays live CD <code>4-card</code> and <code>5-card</code> Charlie plays &amp; deviations directly inside the Strategy Grid.</li>
+                        <li><strong>Active Side Bets:</strong> <em>Any Pair</em>, <em>Bust It</em>, <em>Hot 3</em>, and <em>21+3</em>.</li>
+                    </ul>
+                </div>
+                <div class="docs-card">
+                    <h3>Power BJ (Evo 8D)</h3>
+                    <ul>
+                        <li><strong>Default rules:</strong> 8 decks with all <strong>9s and 10s removed</strong> (<code>J/Q/K</code> remain; 44 cards/deck = 352 cards, <code>98.80%</code> RTP), <code>S17</code>, <strong>Double (<code>2×</code>), Triple (<code>3×</code>), or Quadruple (<code>4×</code>) Down</strong> on any 2 cards <em>including after split</em> (<code>DAS</code>), 1 Split, American Peek.</li>
+                        <li><strong>Exact 2× / 3× / 4× CD Math &amp; Balanced Count:</strong> Computes exact EV &amp; variance for <code>2×</code>, <code>3×</code>, and <code>4×</code> (<code>4x/4s</code> when 1-card EV &gt; 0, defensive <code>D (2×)</code> when <code>0 &gt; 2·EV₁ &gt; EV(Hit)</code>, and smooth Risk-Averse <code>H/S → 2× → 3× → 4×</code> sizing). Tags <code>8 = −1</code> so each 44-card deck stays strictly 0-sum balanced (<code>+20</code> vs <code>−20</code>), and disables <code>9</code>/<code>10</code> inputs.</li>
+                        <li><strong>Active Side Bets:</strong> <em>Any Pair</em> (<code>20:1 / 7:1</code>, <code>96.58%</code> RTP), <em>Bust It</em> (<code>1/2/8/25/100/250</code> w/ BJ push, <code>94.71%</code> RTP), <em>Hot 3</em> (<code>100/20/4/2/1</code>, <code>96.21%</code> RTP), and <em>21+3</em> (<code>100/35/25/8/5</code>, <code>96.09%</code> RTP) — using Evolution's adjusted 44-card Power paytables.</li>
+                    </ul>
+                </div>
+                <div class="docs-card">
+                    <h3>Free Bet (Evo 8D)</h3>
+                    <ul>
+                        <li><strong>Default rules:</strong> 8 decks (416 cards, <code>98.45%</code> RTP), <code>S17</code>, <code>NDAS</code> (configurable to Vegas <code>DAS</code>), <strong>Dealer 22 Push</strong> (against surviving non-BJ non-Charlie hands), <strong>Free Double</strong> (<code>FD/FDs</code>) on 2-card Hard <code>9, 10, 11</code>, <strong>Free Split</strong> (<code>FP</code>) on all non-10 pairs (<code>A,A</code> &amp; <code>2,2..9,9</code>), <strong>6-Card Charlie</strong>, American Peek.</li>
+                        <li><strong>Live Post-Free-Split Free-Hand Grid:</strong> Splitting deals Hand 1 on your real stake and Hand 2 (<code>★FREE</code>) on a house Free-Bet token (<code>0</code> loss on bust/loss), shifting strategy dramatically (hitting Hard <code>12 vs 4</code>, Hard <code>13–14 vs 2</code>, Soft <code>18 vs 2/8</code>, and even Hard <code>17 vs 7–9/A</code>!) with dedicated live CD Free-Hand deviations (pink chips). Optional Vegas rules enable <code>H17</code>, <code>DAS</code>, Paid Doubles on other hands, and Paid Split on <code>10,10</code>.</li>
+                        <li><strong>Active Side Bets:</strong> <em>Any Pair</em>, <em>Bust It</em>, <em>Hot 3</em>, and <em>21+3</em>.</li>
                     </ul>
                 </div>
                 <div class="docs-card">
                     <h3>Classic (8D 50%)</h3>
                     <ul>
-                        <li><strong>Default rules:</strong> 8 decks, <code>S17</code>, Double After Split (<code>DAS</code>), 1 Split, American Peek, <code>3:2</code> BJ, no 6-Card Charlie, <code>50%</code> penetration.</li>
+                        <li><strong>Default rules:</strong> 8 decks (416 cards), <code>S17</code>, Double After Split (<code>DAS</code>), 1 Split, American Peek, <code>3:2</code> BJ, no 6-Card Charlie, <code>50%</code> pen.</li>
                         <li><strong>7-Seat Table Bar:</strong> Supports multi-seat correlated Kelly / Optimal Ramp sizing and Schlesinger seat-spreading advice.</li>
                         <li><strong>Active Side Bets:</strong> <em>Perfect Pairs</em> (25/12/6) and <em>21+3</em> (100/40/30/10/5).</li>
                     </ul>
                 </div>
             </div>
             <p class="docs-note">
-                <strong>Customizing individual rules:</strong> Use <strong>Game Rules &amp; Configuration</strong> at the bottom right to adjust table-specific variations (<code>S17/H17</code>, <code>DAS/NDAS</code>, <code>American Peek / ENHC</code>, <code>Max Splits</code>, <code>Split Aces</code>, <code>Late Surrender</code>, <code>6-Card Charlie</code>, <code>3:2 / 6:5</code>) and use <strong>Cut-Card Penetration (8D)</strong> (<code>45%–60%</code>, default <code>50%</code>) if the dealer cuts slightly shallow or deep. The engine recomputes exact fresh-shoe Total-Dependent Basic Strategy (including 3-, 4-, and 5-card 6-Card Charlie tables) automatically.
+                <strong>Customizing individual rules:</strong> Use <strong>Game Rules &amp; Configuration</strong> at the bottom right to adjust table-specific variations (<code>S17/H17</code>, <code>DAS/NDAS</code>, <code>American Peek / ENHC</code>, <code>Max Splits</code>, <code>Split Aces</code>, <code>Late Surrender</code>, <code>6-Card Charlie</code>, <code>3:2 / 6:5</code>, <code>Power No 9s &amp; 10s</code>, <code>2×/3×/4× Multipliers</code>, <code>Dealer Push 22</code>, and Evolution vs. Vegas <code>Free Double / Free Split</code> modes). The engine recomputes exact fresh-shoe Total-Dependent Basic Strategy (including Free-Hand and 3c/4c/5c 6-Card Charlie tables) automatically.
             </p>
         </section>
 
@@ -135,8 +151,8 @@
                 <tbody>
                     <tr><td><code>1</code> or <code>A</code></td><td>Ace (<code>A</code>)</td><td>Hi-Lo <code>-1</code></td></tr>
                     <tr><td><code>2</code> – <code>6</code></td><td><code>2</code> through <code>6</code></td><td>Hi-Lo <code>+1</code></td></tr>
-                    <tr><td><code>7</code> – <code>9</code></td><td><code>7</code> through <code>9</code></td><td>Hi-Lo <code>0</code></td></tr>
-                    <tr><td><code>0</code> or <code>T</code></td><td><code>10</code></td><td>Hi-Lo <code>-1</code></td></tr>
+                    <tr><td><code>7</code> – <code>9</code></td><td><code>7</code> through <code>9</code></td><td>Hi-Lo <code>0</code> (in Power BJ: <code>8 = -1</code> for 0-sum 44c balance; <code>9</code> &amp; <code>10</code> disabled)</td></tr>
+                    <tr><td><code>0</code> or <code>T</code></td><td><code>10</code></td><td>Hi-Lo <code>-1</code> (use <code>J/Q/K</code> in Power BJ)</td></tr>
                     <tr><td><code>/</code> or <code>J</code></td><td>Jack (<code>J</code>)</td><td>Hi-Lo <code>-1</code></td></tr>
                     <tr><td><code>*</code> or <code>Q</code></td><td>Queen (<code>Q</code>)</td><td>Hi-Lo <code>-1</code></td></tr>
                     <tr><td><code>-</code> or <code>K</code></td><td>King (<code>K</code>)</td><td>Hi-Lo <code>-1</code></td></tr>
@@ -166,7 +182,7 @@
             </p>
             <ul>
                 <li>Split hand tabs (<code>H1</code>, <code>H2</code>, ...) appear above the Player hand display. Click a tab or press <code>Tab</code> / <code>←</code> / <code>→</code> to select which split hand receives cards entered in <code>My Hit</code>.</li>
-                <li>Post-split evaluations automatically disable <code>3:2</code> natural Blackjack payouts (21 pays <code>1:1</code>), enforce <code>DAS/NDAS</code>, enforce the <strong>Split Aces</strong> rule (1 card per Ace unless hitting/resplitting Aces is enabled), respect <code>Max Splits</code>, and include exact shared-dealer split covariance for variance &amp; Risk-Averse plays.</li>
+                <li>Post-split evaluations automatically disable <code>3:2</code> natural Blackjack payouts (21 pays <code>1:1</code>), enforce <code>DAS/NDAS</code> (including post-split <code>2×/3×/4×</code> in Power BJ and post-split <code>Free Double</code> on Hard 9–11 in Free Bet BJ), mark house-funded Free-Split hands with <code>★FREE</code> (evaluating them with <code>0</code> downside loss on bust/loss), enforce the <strong>Split Aces</strong> rule, respect <code>Max Splits</code>, and include exact shared-dealer split covariance across real and free split hands.</li>
             </ul>
         </section>
 
@@ -174,7 +190,7 @@
         <section class="panel docs-section" id="telemetry">
             <h2>6. Play-All Kelly, Deviations &amp; Profitability</h2>
             <ul>
-                <li><strong>Exact CD Optimal Play:</strong> Evaluates the exact combinatorial EV and variance of <code>Hit</code>, <code>Stand</code>, <code>Double</code>, <code>Split</code>, and <code>Surrender</code> using the live remaining shoe, including exact <strong>American Peek Bayesian hole-card conditioning</strong> (when dealer shows <code>A</code>/<code>10</code> and has no BJ) and exact shared-dealer split covariance.</li>
+                <li><strong>Exact CD Optimal Play:</strong> Evaluates the exact combinatorial EV and variance of <code>Hit</code>, <code>Stand</code>, <code>Double</code> (plus Power BJ <code>Triple 3×</code> / <code>Quadruple 4×</code> and Free Bet <code>Free Double</code>), <code>Split</code> (and <code>Free Split</code>), and <code>Surrender</code> using the live remaining shoe, including exact <strong>American Peek Bayesian hole-card conditioning</strong>, <strong>Dealer 22 Push</strong> tracking, and exact shared-dealer split covariance.</li>
                 <li><strong>Complete Verified Deviations (2-Card, CD Splits, 3c/4c/5c 6-Card Charlie &amp; Fallbacks):</strong> Compares live CD play against the exact fresh-shoe Total-Dependent Basic Strategy for your active rules, surfacing <em>Illustrious 18</em> (#1–#18), <em>Fab 4</em> (#1–#4), expanded Hard, Hit-Bust (<code>12–16</code> vs <code>2–A</code>), Soft, Pair (including RSA and post-split Aces/Soft 12), Surrender, ENHC (including ENHC 6-Card Charlie), 3+ card fallback shifts (<code>Rh → Rs</code>), <strong>Pre-Deal 2-card Composition-Dependent (CD) Hand Splits</strong> (blue chips, e.g. when <code>9+7 vs 10</code> or <code>8+4 vs 4</code> diverges from canonical <code>10+6</code> / <code>10+2</code>), <strong>3-, 4-, and 5-card 6-Card Charlie deviations</strong> (teal chips, including <code>4c S19</code>, <code>5c 12</code>, <code>5c 18</code>, <code>5c S18+</code>, and 3-card Charlie flips), and Risk-Averse overrides (purple chips) in the expandable <strong>Active Deviations</strong> bar (click <code>+N more</code> to expand/collapse all active deviations). Hover any grid cell to inspect its exact <code>Δ(S−H)</code> Stand-vs-Hit EV margin.</li>
                 <li><strong>Insurance / Even Money (Exact Composition-Dependent &amp; Conditional 0T/1T/2T Splits):</strong> Computes the exact conditional probability <code>P(hole = 10 | dealer up = A)</code> directly from remaining 10-value cards (<code>tens / rem</code> in Post-Deal, <code>tens / (rem - 1)</code> in Pre-Deal so the unremoved dealer Ace is accounted for!), plus the integer margin <code>3×10s − N</code> (<code>&gt; 0</code> is strictly <code>+EV</code>), inline Pre-Deal conditional split tags when your own 2-card hand flips the decision (<code>0T:TAKE / 2T:NO</code> or <code>TAKE · 2T:NO</code>, also surfaced in Active Deviations as <code>INS(0T)</code> / <code>INS(0-1T)</code>), and exact <strong>Risk-Averse Insurance &amp; Even Money</strong> (accounting for multi-seat correlation <code>ρ = 1.0</code> on the shared dealer hole card).</li>
                 <li><strong>Betting Modes — Kelly vs Exact Min-RoR / Max-SCORE Optimal Ramp &amp; Max-EV Step:</strong>

@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Blackjack CD Advantage Engine</title>
-    <link rel="stylesheet" href="style.css?v=37">
+    <link rel="stylesheet" href="style.css?v=39">
 </head>
 <body class="wf-stream preset-infinite">
     <div class="app">
@@ -212,6 +212,53 @@
                 <div class="stat-label" id="signalBoxLabel">Bet Signal</div>
                 <div class="stat-value signal-val" id="wongDisplay">MIN BET (-EV)</div>
                 <div class="stat-sub-line" id="signalBetSub">€5.00 (1.0x min)</div>
+            </div>
+        </section>
+
+        <!-- All Dealt Cards Row (unlimited shoe history, horizontal scroll near Hi-Lo stats) -->
+        <section class="panel recent-cards-bar" id="recentCardsBar">
+            <div class="recent-cards-meta" title="All cards dealt from the shoe so far (Hi-Lo colors: green +1, blue 0, red -1)">
+                <span class="seat-bar-label recent-cards-label">Dealt Cards</span>
+                <span class="recent-cards-count" id="recentCardsCount">0</span>
+            </div>
+            <div class="card-log card-log-scroll" id="cardLog" aria-label="All dealt cards in shoe"><span class="card-log-empty">—</span></div>
+        </section>
+
+        <!-- Next-Round Initial Deal Estimator (Infinite, Power BJ & Free Bet modes) -->
+        <section class="panel initial-deal-panel infinite-only" id="initialDealPanel">
+            <div class="id-header">
+                <div class="id-header-left">
+                    <span class="seat-bar-label id-title">Initial Deal Estimator</span>
+                    <span class="id-mode-pill" id="idModePill" title="Exact without-replacement next-round forecast from remaining shoe vs fresh shoe">Next Round · Shared Hand</span>
+                    <span class="id-summary" id="idHeaderSummary">Uniform shoe</span>
+                </div>
+                <button type="button" class="act-btn id-toggle-btn" id="btnToggleInitDeal" aria-expanded="true" title="Collapse or expand Initial Deal Estimator">Hide ▴</button>
+            </div>
+            <div class="id-body" id="idBody">
+                <div class="id-grid">
+                    <!-- Column 1: Hottest / Coldest Ranks & Hi-Lo Next-Card Draw -->
+                    <div class="id-col">
+                        <div class="id-col-title">Next Card · Hottest Ranks</div>
+                        <div class="id-hotcold" id="idHotColdBox"></div>
+                        <div class="id-hilo-block" id="idHiLoDrawBox"></div>
+                        <div class="id-suits-row" id="idSuitOddsRow" style="display:none;"></div>
+                    </div>
+
+                    <!-- Column 2: Player Initial 2-Card Hand Buckets -->
+                    <div class="id-col">
+                        <div class="id-col-title">Player Initial 2-Card Hand (P1 + P2)</div>
+                        <div class="id-player-grid" id="idPlayerGrid"></div>
+                        <div class="id-pair-foot" id="idPairFooter"></div>
+                    </div>
+
+                    <!-- Column 3: Dealer Up-Card (D1) & Dealer Natural BJ -->
+                    <div class="id-col">
+                        <div class="id-col-title">Dealer Up-Card (D1)</div>
+                        <div class="id-dealer-list" id="idDealerList"></div>
+                        <div class="id-dealer-foot" id="idDealerFooter"></div>
+                    </div>
+                </div>
+                <div class="id-rank-strip" id="idRankStrip" aria-label="Next-card probability by rank"></div>
             </div>
         </section>
 
@@ -534,8 +581,6 @@
         <!-- Bottom Grid: Card Logs & Rules -->
         <div class="bottom-grid" id="bottomGrid">
             <section class="panel" id="panelLogs">
-                <h2>Recent Cards (last 20)</h2>
-                <div class="card-log" id="cardLog">—</div>
                 <div class="logs-split hand-only">
                     <div>
                         <h2>Dealer Hole / Draws</h2>
@@ -546,6 +591,7 @@
                         <div class="card-log" id="tableHitsLog">—</div>
                     </div>
                 </div>
+                <h2 class="keymap-title">Keyboard Shortcuts</h2>
                 <div class="keymap">
                     <span><code>1</code>/<code>A</code>→A</span>
                     <span><code>2-9</code>→2–9</span>
@@ -861,6 +907,6 @@
     <script src="scanner_model.js?v=85"></script>
     <script src="scanner_onnx_client.js?v=2"></script>
     <script src="scanner.js?v=81"></script>
-    <script src="app.js?v=78"></script>
+    <script src="app.js?v=80"></script>
 </body>
 </html>

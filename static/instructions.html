@@ -13,7 +13,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Instructions — Blackjack CD Advantage Engine</title>
-    <link rel="stylesheet" href="style.css?v=37">
+    <link rel="stylesheet" href="style.css?v=39">
 </head>
 <body>
     <div class="app docs-app">
@@ -200,6 +200,9 @@
                     On online live tables that require playing at least 1 hand every 2 rounds, select <code>1-in-2 Anti-Kick (50%+)</code> (or click the <strong>Micro-BR 1–5€ (1-in-2)</strong> preset). The live <strong>Anti-Kick</strong> bar tracks consecutive skips: press <code>X</code> after skipping a <code>-EV</code> round (flips to <code>MUST PLAY NEXT</code>) and <code>Z</code> (or <code>N</code>/<code>Enter</code>) after playing a round (resets skip token). Choose <strong>Cold-Shoe Exit → Smart Adaptive (-0.8% Rec.)</strong> for shoe-depth-aware Wong-Out: it exits tighter early in the shoe (preventing 25–35 rounds of <code>-EV</code> grinding) and relaxes smoothly near the 50% cut card (preventing pointless table-hopping with 2–3 hands left), displaying the live active exit threshold right below <strong>Shoe Edge</strong>.
                 </li>
                 <li><strong>Shoe Metrics (<code>EV / 100 · RoR</code> &amp; <code>Play% · SCORE · P(2x)</code>):</strong> Displays expected <code>EV / 100 played</code> and <code>EV / 100 table rounds</code>, infinite-horizon <code>Risk of Ruin (RoR)</code>, Gambler's Ruin probability of doubling bankroll before busting (<code>P(2x)</code>), play rate, and live advice (explicitly distinguishing reloadable micro-BR trips from low-RoR full bankrolls).</li>
+                <li><strong>Dealt Cards Strip &amp; Initial Deal Estimator (Infinite / Power BJ / Free Bet):</strong>
+                    Directly beneath the Hi-Lo count stats row, the horizontal <strong>Dealt Cards</strong> strip tracks every card dealt from the shoe without limit as Hi-Lo colored chips (green <code>+1</code>, blue <code>0</code>, red <code>−1</code>). Immediately below it in Infinite-family modes, the collapsible <strong>Initial Deal Estimator</strong> computes exact without-replacement next-round probabilities vs. a fresh shoe: hottest &amp; coldest ranks, full active-rank draw odds, Hi-Lo next-card draw balance (plus live suit draw odds when suit tracking is active), exact Player 2-card initial hand buckets (<code>BJ</code>, <code>Hard 20</code>, <code>Pat 17–19</code>, <code>Double / Free Dbl 9–11</code>, <code>Stiff 12–16</code>, <code>Low 4–8</code>, <code>Soft 12–20</code>, <code>Rank / Split / Free Split Pairs</code>), and exact Dealer up-card odds (<code>2–6</code>, <code>7–9</code>/<code>7–8</code>, <code>10–K</code>/<code>J–K</code>, <code>A</code>, and 2-card <code>Dealer BJ</code>).
+                </li>
                 <li><strong>Per-Seat Round Bankroll Rows (<code>Lock</code> / <code>2×</code> / <code>Win</code> / <code>Loss</code>):</strong>
                     Between the count stats row and the strategy grid section, one <strong>Round Bet (€)</strong> / <strong>Seat Bet (€)</strong> row appears for each active seat you play (1 row in Infinite; 1–3+ rows in Classic matching your active/dynamic seats), each defaulting to the engine's suggested <strong>per-seat</strong> bet. Click <strong>Lock</strong> on a row to freeze its bet before streaming cards (click again to unlock), click <strong>2×</strong> to double and lock it (e.g. doubles/splits), or type any custom amount — locked rows stay visible and highlighted orange even if the count drops mid-hand, until you click <strong>Win (W)</strong> or <strong>Loss (L)</strong> to update your Bankroll and unlock the next suggestion.
                 </li>

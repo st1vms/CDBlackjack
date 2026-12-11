@@ -738,6 +738,70 @@ struct StrategyGrid {
 };
 
 // ---------------------------------------------------------------------------
+// Exact Next-Round Initial Deal Forecast (Infinite-family modes: Infinite, Power, Free Bet)
+// Computed strictly without replacement from live remaining shoe vs fresh-shoe baseline.
+// ---------------------------------------------------------------------------
+struct InitialDealBucket {
+    double prob = 0.0;        // Live probability (0..1)
+    double freshProb = 0.0;   // Fresh-shoe baseline probability under active rules (0..1)
+    double delta = 0.0;       // prob - freshProb
+};
+
+struct InitialRankForecast {
+    Rank rank = R_NONE;       // R_ACE..R_K
+    std::string label;        // "A", "2", ..., "K"
+    int remaining = 0;        // Live remaining count of this rank
+    int freshCount = 0;       // Fresh-shoe count of this rank (0 if disabled in Power BJ)
+    int hiLo = 0;             // Hi-Lo tag (+1, 0, -1 under active rules)
+    bool enabled = true;      // false for 9 & 10 in Power BJ
+    double prob = 0.0;        // Live 1-card draw probability
+    double freshProb = 0.0;   // Fresh-shoe 1-card draw probability
+    double delta = 0.0;       // prob - freshProb
+};
+
+struct InitialDealForecast {
+    bool applicable = false;  // true for Infinite, Power BJ, Free Bet
+    bool valid = false;       // true when totalRemaining >= 1
+    bool hasTwoCard = false;  // true when totalRemaining >= 2
+    int totalRemaining = 0;
+    bool uniform = true;      // true when all enabled ranks match fresh-shoe proportions
+
+    // Per-rank 1-card draw forecast in A..K order (13 entries)
+    std::vector<InitialRankForecast> ranks;
+
+    // Top enriched / depleted enabled ranks vs fresh-shoe baseline
+    std::vector<InitialRankForecast> hottest;
+    std::vector<InitialRankForecast> coldest;
+
+    // Hi-Lo next-card draw groups (respects Power BJ 8 = -1 rule)
+    InitialDealBucket drawLow{};   // Hi-Lo +1 (2..6)
+    InitialDealBucket drawMid{};   // Hi-Lo  0 (7..9, or 7 only in Power BJ)
+    InitialDealBucket drawHigh{};  // Hi-Lo -1 (10/J/Q/K/A, plus 8 in Power BJ)
+
+    // Player Initial 2-Card Hand (P1 + P2) — exact disjoint partition summing to 1.0:
+    InitialDealBucket playerBj{};        // Natural Blackjack (A + 10-val)
+    InitialDealBucket playerHard20{};    // Hard 20 (10-val + 10-val)
+    InitialDealBucket playerPat17_19{};  // Hard 17, 18, 19
+    InitialDealBucket playerDouble9_11{};// Hard 9, 10, 11 (Free Double zone in Free Bet)
+    InitialDealBucket playerStiff12_16{};// Hard 12, 13, 14, 15, 16
+    InitialDealBucket playerLow4_8{};    // Hard 4, 5, 6, 7, 8
+    InitialDealBucket playerSoft12_20{}; // Soft 12 (A+A) through Soft 20 (A+9)
+
+    // Overlapping pair metrics for P1 + P2:
+    InitialDealBucket playerRankPair{};     // Exact rank match (r1 == r2, Any Pair trigger)
+    InitialDealBucket playerSplitPair{};    // Splittable value pair (cardVal(r1) == cardVal(r2))
+    InitialDealBucket playerFreeSplitPair{};// Non-10 pairs (A..9, Free Split trigger in Free Bet)
+
+    // Dealer Up-Card (D1) — exact disjoint partition summing to 1.0:
+    InitialDealBucket dealerWeak2_6{};   // 2..6 (bust up-cards)
+    InitialDealBucket dealerMid7_9{};    // 7..9 (7..8 in Power BJ)
+    InitialDealBucket dealerTen{};       // 10/J/Q/K (J/Q/K in Power BJ)
+    InitialDealBucket dealerAce{};       // A
+    InitialDealBucket dealerStrong10A{}; // 10-val + A combined
+    InitialDealBucket dealerBj{};        // Exact 2-card Dealer Natural BJ (D1+D2 = 21)
+};
+
+// ---------------------------------------------------------------------------
 // Full telemetry snapshot pushed to the UI
 // ---------------------------------------------------------------------------
 struct Telemetry {
@@ -756,6 +820,7 @@ struct Telemetry {
     PlayAllProfile playAll{};
     SideBetResults sideBets{};
     SuitTelemetry suits{};
+    InitialDealForecast initialDeal{};
 
     BettingConfig betting{};
     double kellyFraction = 0.25;
@@ -825,6 +890,9 @@ public:
     // When `preDeal` is true (Next-Hand preview), hypothetically removes each cell's hand & up-card.
     StrategyGrid strategyGrid(bool riskAverse = false, double riskBetFraction = 0.01,
                               bool preDeal = false, double insRiskFraction = -1.0) const;
+
+    // Exact next-round initial-card probability estimator (Infinite, Power BJ, Free Bet).
+    InitialDealForecast initialDealForecast() const;
 
     // Build full telemetry snapshot.
     Telemetry telemetry(const Hand& playerHand, Rank dealerUp,

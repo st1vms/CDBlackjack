@@ -68,6 +68,33 @@ std::string rankListJson(const std::vector<bj::Rank>& list, size_t maxItems = 0)
     return out;
 }
 
+std::string dealBucketJson(const bj::InitialDealBucket& b) {
+    return "{\"p\":" + jsonNum(b.prob, 5) +
+           ",\"f\":" + jsonNum(b.freshProb, 5) +
+           ",\"d\":" + jsonNum(b.delta, 5) + "}";
+}
+
+std::string rankForecastJson(const bj::InitialRankForecast& r) {
+    return "{\"l\":\"" + jsonEscape(r.label) + "\"" +
+           ",\"rem\":" + std::to_string(r.remaining) +
+           ",\"fresh\":" + std::to_string(r.freshCount) +
+           ",\"hl\":" + std::to_string(r.hiLo) +
+           ",\"en\":" + std::string(r.enabled ? "true" : "false") +
+           ",\"p\":" + jsonNum(r.prob, 5) +
+           ",\"f\":" + jsonNum(r.freshProb, 5) +
+           ",\"d\":" + jsonNum(r.delta, 5) + "}";
+}
+
+std::string rankForecastListJson(const std::vector<bj::InitialRankForecast>& list) {
+    std::string out = "[";
+    for (size_t i = 0; i < list.size(); ++i) {
+        if (i) out += ",";
+        out += rankForecastJson(list[i]);
+    }
+    out += "]";
+    return out;
+}
+
 std::string sideBetJson(const bj::SideBetMetrics& m, double bankroll) {
     std::string out = "{";
     out += "\"id\":\"" + jsonEscape(m.id) + "\"";
@@ -725,6 +752,35 @@ std::string buildTelemetryJson(const SessionState& st) {
         out += (t.suits.rankExact[r] ? "true" : "false");
     }
     out += "]";
+    out += "}";
+    out += ",\"initialDeal\":{";
+    out += "\"applicable\":" + std::string(t.initialDeal.applicable ? "true" : "false");
+    out += ",\"valid\":" + std::string(t.initialDeal.valid ? "true" : "false");
+    out += ",\"hasTwoCard\":" + std::string(t.initialDeal.hasTwoCard ? "true" : "false");
+    out += ",\"totalRemaining\":" + std::to_string(t.initialDeal.totalRemaining);
+    out += ",\"uniform\":" + std::string(t.initialDeal.uniform ? "true" : "false");
+    out += ",\"ranks\":" + rankForecastListJson(t.initialDeal.ranks);
+    out += ",\"hottest\":" + rankForecastListJson(t.initialDeal.hottest);
+    out += ",\"coldest\":" + rankForecastListJson(t.initialDeal.coldest);
+    out += ",\"drawLow\":" + dealBucketJson(t.initialDeal.drawLow);
+    out += ",\"drawMid\":" + dealBucketJson(t.initialDeal.drawMid);
+    out += ",\"drawHigh\":" + dealBucketJson(t.initialDeal.drawHigh);
+    out += ",\"playerBj\":" + dealBucketJson(t.initialDeal.playerBj);
+    out += ",\"playerHard20\":" + dealBucketJson(t.initialDeal.playerHard20);
+    out += ",\"playerPat17_19\":" + dealBucketJson(t.initialDeal.playerPat17_19);
+    out += ",\"playerDouble9_11\":" + dealBucketJson(t.initialDeal.playerDouble9_11);
+    out += ",\"playerStiff12_16\":" + dealBucketJson(t.initialDeal.playerStiff12_16);
+    out += ",\"playerLow4_8\":" + dealBucketJson(t.initialDeal.playerLow4_8);
+    out += ",\"playerSoft12_20\":" + dealBucketJson(t.initialDeal.playerSoft12_20);
+    out += ",\"playerRankPair\":" + dealBucketJson(t.initialDeal.playerRankPair);
+    out += ",\"playerSplitPair\":" + dealBucketJson(t.initialDeal.playerSplitPair);
+    out += ",\"playerFreeSplitPair\":" + dealBucketJson(t.initialDeal.playerFreeSplitPair);
+    out += ",\"dealerWeak2_6\":" + dealBucketJson(t.initialDeal.dealerWeak2_6);
+    out += ",\"dealerMid7_9\":" + dealBucketJson(t.initialDeal.dealerMid7_9);
+    out += ",\"dealerTen\":" + dealBucketJson(t.initialDeal.dealerTen);
+    out += ",\"dealerAce\":" + dealBucketJson(t.initialDeal.dealerAce);
+    out += ",\"dealerStrong10A\":" + dealBucketJson(t.initialDeal.dealerStrong10A);
+    out += ",\"dealerBj\":" + dealBucketJson(t.initialDeal.dealerBj);
     out += "}";
     out += ",\"lastActionSeq\":" + std::to_string(st.lastActionSeq);
     out += ",\"recentCards\":" + recent;

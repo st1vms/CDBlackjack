@@ -6714,6 +6714,201 @@ StrategyGrid CdEngine::strategyGrid(bool riskAverse, double riskBetFraction,
 // ---------------------------------------------------------------------------
 // Telemetry snapshot
 // ---------------------------------------------------------------------------
+InitialDealForecast CdEngine::initialDealForecast() const {
+    InitialDealForecast out{};
+    out.applicable = isInfiniteFamilyPreset(rules_.preset);
+    out.totalRemaining = deck_.totalRemaining();
+    out.valid = (out.totalRemaining >= 1);
+    out.hasTwoCard = (out.totalRemaining >= 2);
+
+    std::array<int, R_COUNT> freshCounts{};
+    int freshTotal = 0;
+    for (int r = R_ACE; r < R_COUNT; ++r) {
+        freshCounts[r] = rules_.maxPerRank(static_cast<Rank>(r));
+        freshTotal += freshCounts[r];
+    }
+
+    struct OneCardStats {
+        std::array<double, R_COUNT> rankP{};
+        double drawLow = 0.0;
+        double drawMid = 0.0;
+        double drawHigh = 0.0;
+        double dealerWeak2_6 = 0.0;
+        double dealerMid7_9 = 0.0;
+        double dealerTen = 0.0;
+        double dealerAce = 0.0;
+        double dealerStrong10A = 0.0;
+    };
+
+    auto evalOneCard = [&](const std::array<int, R_COUNT>& cnt, int total) -> OneCardStats {
+        OneCardStats st{};
+        if (total < 1) return st;
+        const double invN = 1.0 / static_cast<double>(total);
+        for (int r = R_ACE; r < R_COUNT; ++r) {
+            const double p = static_cast<double>(cnt[r]) * invN;
+            st.rankP[r] = p;
+            const Rank rk = static_cast<Rank>(r);
+            const int hl = hiLoTag(rk, rules_.noNinesAndTens);
+            if (hl > 0) st.drawLow += p;
+            else if (hl < 0) st.drawHigh += p;
+            else st.drawMid += p;
+
+            const int v = cardVal(rk);
+            if (v >= 2 && v <= 6) st.dealerWeak2_6 += p;
+            else if (v >= 7 && v <= 9) st.dealerMid7_9 += p;
+            else if (v == 10) st.dealerTen += p;
+            else if (v == 1) st.dealerAce += p;
+        }
+        st.dealerStrong10A = st.dealerTen + st.dealerAce;
+        return st;
+    };
+
+    struct TwoCardStats {
+        double bj = 0.0;
+        double hard20 = 0.0;
+        double pat17_19 = 0.0;
+        double double9_11 = 0.0;
+        double stiff12_16 = 0.0;
+        double low4_8 = 0.0;
+        double soft12_20 = 0.0;
+        double rankPair = 0.0;
+        double splitPair = 0.0;
+        double freeSplitPair = 0.0;
+    };
+
+    auto evalTwoCard = [&](const std::array<int, R_COUNT>& cnt, int total) -> TwoCardStats {
+        TwoCardStats st{};
+        if (total < 2) return st;
+        const double denom = static_cast<double>(total) * static_cast<double>(total - 1);
+        for (int r1 = R_ACE; r1 < R_COUNT; ++r1) {
+            const int c1 = cnt[r1];
+            if (c1 <= 0) continue;
+            const int v1 = cardVal(static_cast<Rank>(r1));
+            for (int r2 = R_ACE; r2 < R_COUNT; ++r2) {
+                const int c2 = (r1 == r2) ? (c1 - 1) : cnt[r2];
+                if (c2 <= 0) continue;
+                const double w = static_cast<double>(c1) * static_cast<double>(c2);
+                const int v2 = cardVal(static_cast<Rank>(r2));
+
+                if ((v1 == 1 && v2 == 10) || (v1 == 10 && v2 == 1)) {
+                    st.bj += w;
+                } else if (v1 == 1 || v2 == 1) {
+                    st.soft12_20 += w;
+                } else {
+                    const int sum = v1 + v2;
+                    if (sum == 20) st.hard20 += w;
+                    else if (sum >= 17) st.pat17_19 += w;
+                    else if (sum >= 12) st.stiff12_16 += w;
+                    else if (sum >= 9) st.double9_11 += w;
+                    else st.low4_8 += w;
+                }
+
+                if (r1 == r2) st.rankPair += w;
+                if (v1 == v2) {
+                    st.splitPair += w;
+                    if (v1 != 10) st.freeSplitPair += w;
+                }
+            }
+        }
+        const double inv = 1.0 / denom;
+        st.bj *= inv;
+        st.hard20 *= inv;
+        st.pat17_19 *= inv;
+        st.double9_11 *= inv;
+        st.stiff12_16 *= inv;
+        st.low4_8 *= inv;
+        st.soft12_20 *= inv;
+        st.rankPair *= inv;
+        st.splitPair *= inv;
+        st.freeSplitPair *= inv;
+        return st;
+    };
+
+    const OneCardStats live1 = evalOneCard(deck_.remaining, out.totalRemaining);
+    const OneCardStats fresh1 = evalOneCard(freshCounts, freshTotal);
+    const TwoCardStats live2 = evalTwoCard(deck_.remaining, out.totalRemaining);
+    const TwoCardStats fresh2 = evalTwoCard(freshCounts, freshTotal);
+
+    auto makeBucket = [](double liveVal, double freshVal, bool ok) -> InitialDealBucket {
+        InitialDealBucket b{};
+        b.prob = ok ? liveVal : 0.0;
+        b.freshProb = freshVal;
+        b.delta = ok ? (liveVal - freshVal) : 0.0;
+        return b;
+    };
+
+    out.drawLow = makeBucket(live1.drawLow, fresh1.drawLow, out.valid);
+    out.drawMid = makeBucket(live1.drawMid, fresh1.drawMid, out.valid);
+    out.drawHigh = makeBucket(live1.drawHigh, fresh1.drawHigh, out.valid);
+
+    out.dealerWeak2_6 = makeBucket(live1.dealerWeak2_6, fresh1.dealerWeak2_6, out.valid);
+    out.dealerMid7_9 = makeBucket(live1.dealerMid7_9, fresh1.dealerMid7_9, out.valid);
+    out.dealerTen = makeBucket(live1.dealerTen, fresh1.dealerTen, out.valid);
+    out.dealerAce = makeBucket(live1.dealerAce, fresh1.dealerAce, out.valid);
+    out.dealerStrong10A = makeBucket(live1.dealerStrong10A, fresh1.dealerStrong10A, out.valid);
+    out.dealerBj = makeBucket(live2.bj, fresh2.bj, out.hasTwoCard);
+
+    out.playerBj = makeBucket(live2.bj, fresh2.bj, out.hasTwoCard);
+    out.playerHard20 = makeBucket(live2.hard20, fresh2.hard20, out.hasTwoCard);
+    out.playerPat17_19 = makeBucket(live2.pat17_19, fresh2.pat17_19, out.hasTwoCard);
+    out.playerDouble9_11 = makeBucket(live2.double9_11, fresh2.double9_11, out.hasTwoCard);
+    out.playerStiff12_16 = makeBucket(live2.stiff12_16, fresh2.stiff12_16, out.hasTwoCard);
+    out.playerLow4_8 = makeBucket(live2.low4_8, fresh2.low4_8, out.hasTwoCard);
+    out.playerSoft12_20 = makeBucket(live2.soft12_20, fresh2.soft12_20, out.hasTwoCard);
+    out.playerRankPair = makeBucket(live2.rankPair, fresh2.rankPair, out.hasTwoCard);
+    out.playerSplitPair = makeBucket(live2.splitPair, fresh2.splitPair, out.hasTwoCard);
+    out.playerFreeSplitPair = makeBucket(live2.freeSplitPair, fresh2.freeSplitPair, out.hasTwoCard);
+
+    out.ranks.reserve(13);
+    double maxAbsDelta = 0.0;
+    std::vector<InitialRankForecast> enabledRanks;
+    enabledRanks.reserve(13);
+
+    for (int r = R_ACE; r < R_COUNT; ++r) {
+        const Rank rk = static_cast<Rank>(r);
+        InitialRankForecast rf{};
+        rf.rank = rk;
+        rf.label = rankLabel(rk);
+        rf.remaining = deck_.remaining[r];
+        rf.freshCount = freshCounts[r];
+        rf.hiLo = hiLoTag(rk, rules_.noNinesAndTens);
+        rf.enabled = (freshCounts[r] > 0);
+        rf.prob = out.valid ? live1.rankP[r] : 0.0;
+        rf.freshProb = fresh1.rankP[r];
+        rf.delta = (out.valid && rf.enabled) ? (rf.prob - rf.freshProb) : 0.0;
+        out.ranks.push_back(rf);
+        if (rf.enabled) {
+            maxAbsDelta = std::max(maxAbsDelta, std::fabs(rf.delta));
+            enabledRanks.push_back(rf);
+        }
+    }
+
+    out.uniform = (!out.valid) || (maxAbsDelta < 1e-6);
+    if (!out.uniform) {
+        auto hot = enabledRanks;
+        std::sort(hot.begin(), hot.end(), [](const InitialRankForecast& a, const InitialRankForecast& b) {
+            if (std::fabs(a.delta - b.delta) > 1e-9) return a.delta > b.delta;
+            if (std::fabs(a.prob - b.prob) > 1e-9) return a.prob > b.prob;
+            return static_cast<int>(a.rank) < static_cast<int>(b.rank);
+        });
+        for (const auto& rf : hot) {
+            if (rf.delta > 1e-6 && out.hottest.size() < 4) out.hottest.push_back(rf);
+        }
+
+        auto cold = enabledRanks;
+        std::sort(cold.begin(), cold.end(), [](const InitialRankForecast& a, const InitialRankForecast& b) {
+            if (std::fabs(a.delta - b.delta) > 1e-9) return a.delta < b.delta;
+            if (std::fabs(a.prob - b.prob) > 1e-9) return a.prob < b.prob;
+            return static_cast<int>(a.rank) < static_cast<int>(b.rank);
+        });
+        for (const auto& rf : cold) {
+            if (rf.delta < -1e-6 && out.coldest.size() < 4) out.coldest.push_back(rf);
+        }
+    }
+
+    return out;
+}
+
 Telemetry CdEngine::telemetry(const Hand& playerHand, Rank dealerUp,
                               const BettingConfig& betting,
                               const HandOptions& opts) const {
@@ -6748,6 +6943,7 @@ Telemetry CdEngine::telemetry(const Hand& playerHand, Rank dealerUp,
     t.ev = evaluate(playerHand, dealerUp, effOpts);
     t.sideBets = sideBets(dealerUp, betting, &t.preRound);
     t.suits = suitTelemetry();
+    t.initialDeal = initialDealForecast();
 
     auto ht = handTotal(playerHand);
     t.handTotal = ht.total;
@@ -6763,10 +6959,9 @@ Telemetry CdEngine::telemetry(const Hand& playerHand, Rank dealerUp,
     t.dealerUp = rankLabel(dealerUp);
     t.optimalMove = actionName(t.ev.best);
 
-    int n = static_cast<int>(cardHistory_.size());
-    int start = std::max(0, n - 20);
-    for (int i = start; i < n; ++i) {
-        t.recentCards.push_back(rankLabel(cardHistory_[i].rank) + suitGlyph(cardHistory_[i].suit));
+    t.recentCards.reserve(cardHistory_.size());
+    for (const auto& rec : cardHistory_) {
+        t.recentCards.push_back(rankLabel(rec.rank) + suitGlyph(rec.suit));
     }
     return t;
 }

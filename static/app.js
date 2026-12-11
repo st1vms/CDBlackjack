@@ -131,8 +131,23 @@
     let currentBettingMode = 'kelly';
 
     const cardLog = $('cardLog');
+    const recentCardsCount = $('recentCardsCount');
+    const initialDealPanel = $('initialDealPanel');
+    const idModePill = $('idModePill');
+    const idHeaderSummary = $('idHeaderSummary');
+    const btnToggleInitDeal = $('btnToggleInitDeal');
+    const idHotColdBox = $('idHotColdBox');
+    const idHiLoDrawBox = $('idHiLoDrawBox');
+    const idSuitOddsRow = $('idSuitOddsRow');
+    const idPlayerGrid = $('idPlayerGrid');
+    const idPairFooter = $('idPairFooter');
+    const idDealerList = $('idDealerList');
+    const idDealerFooter = $('idDealerFooter');
+    const idRankStrip = $('idRankStrip');
+    let initDealCollapsed = localStorage.getItem('bj_initdeal_collapsed') === 'true';
     const dealerDrawsLog = $('dealerDrawsLog');
     const tableHitsLog = $('tableHitsLog');
+    let lastRecentCardsKey = null;
     const btnSplitHand = $('btnSplitHand');
     const btnAutoFlow = $('btnAutoFlow');
     const btnNextMode = $('btnNextMode');
@@ -600,26 +615,277 @@
         el.className = 'light ' + (ev > 0 ? 'hold' : (ev > SIDEBET_WARM_THRESH ? 'warm' : 'red'));
     }
 
-    function renderCardChips(el, list) {
-        if (!Array.isArray(list) || list.length === 0) {
-            el.textContent = '—';
+    function syncInitDealCollapsed() {
+        if (!initialDealPanel) return;
+        initialDealPanel.classList.toggle('collapsed', initDealCollapsed);
+        if (btnToggleInitDeal) {
+            btnToggleInitDeal.textContent = initDealCollapsed ? 'Show ▾' : 'Hide ▴';
+            btnToggleInitDeal.setAttribute('aria-expanded', initDealCollapsed ? 'false' : 'true');
+        }
+    }
+
+    function fmtDeltaSpan(delta, digits) {
+        const d = (digits === undefined) ? 1 : digits;
+        const pct = (isFinite(delta) ? delta : 0) * 100;
+        const eps = 0.5 * Math.pow(10, -d);
+        if (Math.abs(pct) < eps) {
+            return `<span class="id-delta flat">0.${'0'.repeat(d)}%</span>`;
+        }
+        const cls = pct > 0 ? 'up' : 'dn';
+        const txt = (pct > 0 ? '+' : '') + pct.toFixed(d) + '%';
+        return `<span class="id-delta ${cls}">${txt}</span>`;
+    }
+
+    function fmtDeltaPlain(delta, digits) {
+        const d = (digits === undefined) ? 2 : digits;
+        const pct = (isFinite(delta) ? delta : 0) * 100;
+        const eps = 0.5 * Math.pow(10, -d);
+        if (Math.abs(pct) < eps) return `0.${'0'.repeat(d)}%`;
+        return (pct > 0 ? '+' : '') + pct.toFixed(d) + '%';
+    }
+
+    function rankHiLoClass(hl) {
+        if (hl > 0) return 'tag-low';
+        if (hl < 0) return 'tag-high';
+        return 'tag-neu';
+    }
+
+    function renderInitialDealForecast(f, rules, suits) {
+        if (!initialDealPanel || !f || !f.applicable) return;
+        const rl = rules || {};
+        const isNo910 = !!rl.noNinesAndTens;
+        const isFreeDbl = !!rl.freeDouble;
+        const isFreeSplit = !!rl.freeSplit;
+
+        if (idModePill) {
+            idModePill.textContent = rl.preset === 'power'
+                ? 'Power 44c · Shared Hand'
+                : (rl.preset === 'freebet' ? 'Free Bet · Shared Hand' : 'Infinite · Shared Hand');
+        }
+
+        if (!f.valid) {
+            if (idHeaderSummary) idHeaderSummary.textContent = 'Shoe empty — Reset Shoe to forecast next deal';
+            if (idHotColdBox) idHotColdBox.innerHTML = '<div class="id-uniform-note">No cards remaining in shoe.</div>';
+            if (idHiLoDrawBox) idHiLoDrawBox.innerHTML = '';
+            if (idSuitOddsRow) idSuitOddsRow.style.display = 'none';
+            if (idPlayerGrid) idPlayerGrid.innerHTML = '';
+            if (idPairFooter) idPairFooter.innerHTML = '';
+            if (idDealerList) idDealerList.innerHTML = '';
+            if (idDealerFooter) idDealerFooter.innerHTML = '';
+            if (idRankStrip) idRankStrip.innerHTML = '';
             return;
         }
-        el.innerHTML = list.map((lbl) => {
+
+        const ranksArr = Array.isArray(f.ranks) ? f.ranks : [];
+        const enabledRanks = ranksArr.filter(r => r && r.en);
+        const hotArr = Array.isArray(f.hottest) ? f.hottest : [];
+        const coldArr = Array.isArray(f.coldest) ? f.coldest : [];
+
+        // Compact 1-line header summary (useful even when collapsed)
+        if (idHeaderSummary) {
+            const bjTxt = f.hasTwoCard && f.playerBj
+                ? `BJ <strong>${(f.playerBj.p * 100).toFixed(2)}%</strong>`
+                : 'BJ —';
+            const dWeakTxt = f.dealerWeak2_6 ? `${(f.dealerWeak2_6.p * 100).toFixed(1)}%` : '—';
+            const dStrongTxt = f.dealerStrong10A ? `${(f.dealerStrong10A.p * 100).toFixed(1)}%` : '—';
+            if (f.uniform) {
+                idHeaderSummary.innerHTML = `Uniform shoe · ${bjTxt} · Dlr 2–6: <strong>${dWeakTxt}</strong> · 10/A: <strong>${dStrongTxt}</strong>`;
+            } else {
+                const topHot = hotArr.slice(0, 2)
+                    .map(r => `<strong>${escHtml(r.l)}</strong> ${(r.p * 100).toFixed(1)}%`)
+                    .join(', ');
+                const hotLead = topHot ? `Hot: ${topHot} · ` : '';
+                idHeaderSummary.innerHTML = `${hotLead}${bjTxt} · Dlr 2–6: <strong>${dWeakTxt}</strong> · 10/A: <strong>${dStrongTxt}</strong>`;
+            }
+        }
+
+        // Column 1: Hottest / Coldest Ranks + Hi-Lo Draw Odds (+ optional Suit Odds)
+        if (idHotColdBox) {
+            if (f.uniform) {
+                const baseP = enabledRanks.length > 0 ? (enabledRanks[0].p * 100).toFixed(2) : '7.69';
+                idHotColdBox.innerHTML = `<div class="id-uniform-note">Uniform shoe — even odds (${baseP}% / rank)</div>`;
+            } else {
+                const renderRankPills = (arr, deltaCls) => arr.map(r => {
+                    const hlCls = rankHiLoClass(r.hl);
+                    const hlTxt = r.hl > 0 ? '+1' : (r.hl < 0 ? '-1' : '0');
+                    const tip = `${r.l}: ${r.rem}/${r.fresh} left · ${(r.p * 100).toFixed(2)}% (${fmtDeltaPlain(r.d, 2)} vs fresh ${(r.f * 100).toFixed(2)}%) · Hi-Lo ${hlTxt}`;
+                    return `<span class="id-rank-pill ${hlCls}" title="${escHtml(tip)}">${escHtml(r.l)} <span class="id-rp-pct">${(r.p * 100).toFixed(1)}%</span> <span class="id-rp-delta id-delta ${deltaCls}">${fmtDeltaPlain(r.d, 1)}</span></span>`;
+                }).join('');
+
+                let hcHtml = '';
+                if (hotArr.length > 0) {
+                    hcHtml += `<div class="id-hc-row"><span class="id-hc-lbl hot">Hot</span>${renderRankPills(hotArr, 'up')}</div>`;
+                }
+                if (coldArr.length > 0) {
+                    hcHtml += `<div class="id-hc-row"><span class="id-hc-lbl cold">Cold</span>${renderRankPills(coldArr, 'dn')}</div>`;
+                }
+                idHotColdBox.innerHTML = hcHtml || '<div class="id-uniform-note">Balanced remaining ranks</div>';
+            }
+        }
+
+        if (idHiLoDrawBox && f.drawLow && f.drawMid && f.drawHigh) {
+            const pLo = Math.max(0, f.drawLow.p * 100);
+            const pMid = Math.max(0, f.drawMid.p * 100);
+            const pHi = Math.max(0, f.drawHigh.p * 100);
+            const midLbl = isNo910 ? '0 (7)' : '0 (7–9)';
+            const hiLbl = isNo910 ? '−1 (8/J–A)' : '−1 (10–A)';
+            idHiLoDrawBox.innerHTML =
+                `<div class="id-hilo-bar" title="Next-card Hi-Lo draw mix: Low ${pLo.toFixed(1)}% · Mid ${pMid.toFixed(1)}% · High ${pHi.toFixed(1)}%">` +
+                    `<div class="id-seg-low" style="width:${pLo.toFixed(2)}%"></div>` +
+                    `<div class="id-seg-mid" style="width:${pMid.toFixed(2)}%"></div>` +
+                    `<div class="id-seg-high" style="width:${pHi.toFixed(2)}%"></div>` +
+                `</div>` +
+                `<div class="id-hilo-legend">` +
+                    `<span class="id-hilo-item hl-low" title="Next card Hi-Lo +1 (2–6): fresh ${(f.drawLow.f * 100).toFixed(2)}%"><b>+1</b> ${pLo.toFixed(1)}% ${fmtDeltaSpan(f.drawLow.d, 1)}</span>` +
+                    `<span class="id-hilo-item hl-mid" title="Next card Hi-Lo 0 (${isNo910 ? '7' : '7–9'}): fresh ${(f.drawMid.f * 100).toFixed(2)}%"><b>${midLbl}</b> ${pMid.toFixed(1)}% ${fmtDeltaSpan(f.drawMid.d, 1)}</span>` +
+                    `<span class="id-hilo-item hl-high" title="Next card Hi-Lo -1 (${isNo910 ? '8,J,Q,K,A' : '10,J,Q,K,A'}): fresh ${(f.drawHigh.f * 100).toFixed(2)}%"><b>${hiLbl}</b> ${pHi.toFixed(1)}% ${fmtDeltaSpan(f.drawHigh.d, 1)}</span>` +
+                `</div>`;
+        }
+
+        if (idSuitOddsRow) {
+            const remS = suits && suits.active && suits.remaining ? suits.remaining : null;
+            const totS = remS ? ((remS.S || 0) + (remS.C || 0) + (remS.H || 0) + (remS.D || 0)) : 0;
+            if (remS && totS > 0.5) {
+                const suitMeta = [
+                    { k: 'S', sym: '♠', cls: 'st-b' },
+                    { k: 'C', sym: '♣', cls: 'st-b' },
+                    { k: 'H', sym: '♥', cls: 'st-r' },
+                    { k: 'D', sym: '♦', cls: 'st-r' }
+                ];
+                idSuitOddsRow.style.display = 'flex';
+                idSuitOddsRow.innerHTML = suitMeta.map(sm => {
+                    const p = (remS[sm.k] || 0) / totS;
+                    return `<span class="id-suit-item" title="Next-card ${sm.sym} odds vs 25.0% fresh"><span class="${sm.cls}">${sm.sym}</span> <strong>${(p * 100).toFixed(1)}%</strong> ${fmtDeltaSpan(p - 0.25, 1)}</span>`;
+                }).join('');
+            } else {
+                idSuitOddsRow.style.display = 'none';
+                idSuitOddsRow.innerHTML = '';
+            }
+        }
+
+        // Helper for metric rows with proportional bars
+        const renderMetricRow = (name, bucket, barCls, scaleMax, digits, enabled, extraTip) => {
+            const pctStr = (enabled && bucket) ? `${(bucket.p * 100).toFixed(digits)}%` : '—';
+            const deltaHtml = (enabled && bucket) ? fmtDeltaSpan(bucket.d, digits) : '<span class="id-delta flat">—</span>';
+            const widthPct = (enabled && bucket) ? Math.min(100, Math.max(0, (bucket.p / scaleMax) * 100)) : 0;
+            const tip = (enabled && bucket)
+                ? `${name}: ${(bucket.p * 100).toFixed(2)}% (fresh ${(bucket.f * 100).toFixed(2)}%, Δ ${fmtDeltaPlain(bucket.d, 2)})${extraTip ? ' — ' + extraTip : ''}`
+                : `${name}: need at least 2 cards remaining`;
+            return `<div class="id-metric" title="${escHtml(tip)}">` +
+                `<div class="id-metric-top"><span class="id-m-name">${escHtml(name)}</span>` +
+                `<span class="id-m-vals"><span class="id-m-pct">${pctStr}</span>${deltaHtml}</span></div>` +
+                `<div class="id-bar-track"><div class="id-bar-fill ${barCls}" style="width:${widthPct.toFixed(1)}%"></div></div>` +
+                `</div>`;
+        };
+
+        // Column 2: Player Initial 2-Card Hand (P1 + P2)
+        if (idPlayerGrid) {
+            const ok2 = !!f.hasTwoCard;
+            const dblLabel = isFreeDbl ? 'Free Dbl 9–11' : 'Double 9–11';
+            const pairTip = ok2 && f.playerSplitPair
+                ? `Splittable pairs: ${(f.playerSplitPair.p * 100).toFixed(2)}% (${fmtDeltaPlain(f.playerSplitPair.d, 2)})`
+                : '';
+            idPlayerGrid.innerHTML = [
+                renderMetricRow('BJ (21)', f.playerBj, 'bf-good', 0.45, 2, ok2, 'Ace + 10-value'),
+                renderMetricRow('Hard 20', f.playerHard20, 'bf-good', 0.45, 2, ok2, 'Two 10-value cards'),
+                renderMetricRow('Pat 17–19', f.playerPat17_19, 'bf-mid', 0.45, 1, ok2, 'Standing hard totals 17–19'),
+                renderMetricRow(dblLabel, f.playerDouble9_11, 'bf-good', 0.45, 1, ok2, isFreeDbl ? 'House-funded Free Double zone' : 'Hard totals 9, 10, 11'),
+                renderMetricRow('Stiff 12–16', f.playerStiff12_16, 'bf-bad', 0.45, 1, ok2, 'Hard stiff totals 12–16'),
+                renderMetricRow('Low 4–8', f.playerLow4_8, 'bf-warn', 0.45, 1, ok2, 'Hard totals 4–8'),
+                renderMetricRow('Soft 12–20', f.playerSoft12_20, 'bf-mid', 0.45, 1, ok2, 'Ace + A..9 (non-BJ)'),
+                renderMetricRow('Rank Pair', f.playerRankPair, 'bf-purp', 0.45, 2, ok2, pairTip)
+            ].join('');
+        }
+
+        if (idPairFooter) {
+            if (f.hasTwoCard && f.playerSplitPair && f.playerRankPair) {
+                if (isFreeSplit && f.playerFreeSplitPair) {
+                    idPairFooter.innerHTML =
+                        `<span>Free Split (A–9): <strong>${(f.playerFreeSplitPair.p * 100).toFixed(2)}%</strong> ${fmtDeltaSpan(f.playerFreeSplitPair.d, 2)}</span>` +
+                        `<span>All Splits: <strong>${(f.playerSplitPair.p * 100).toFixed(1)}%</strong> ${fmtDeltaSpan(f.playerSplitPair.d, 1)}</span>`;
+                } else {
+                    idPairFooter.innerHTML =
+                        `<span>Splittable Pairs: <strong>${(f.playerSplitPair.p * 100).toFixed(1)}%</strong> ${fmtDeltaSpan(f.playerSplitPair.d, 1)}</span>` +
+                        `<span>Exact Rank Pair: <strong>${(f.playerRankPair.p * 100).toFixed(2)}%</strong> ${fmtDeltaSpan(f.playerRankPair.d, 2)}</span>`;
+                }
+            } else {
+                idPairFooter.innerHTML = '<span>Need ≥ 2 cards left for 2-card hand odds</span>';
+            }
+        }
+
+        // Column 3: Dealer Up-Card (D1) & Dealer Natural BJ
+        if (idDealerList) {
+            idDealerList.innerHTML = [
+                renderMetricRow('Weak (2–6)', f.dealerWeak2_6, 'bf-good', 0.50, 1, true, 'Dealer bust-prone up-cards'),
+                renderMetricRow(isNo910 ? 'Mid (7–8)' : 'Mid (7–9)', f.dealerMid7_9, 'bf-mid', 0.50, 1, true, 'Dealer pat-building up-cards'),
+                renderMetricRow(isNo910 ? 'Ten (J–K)' : 'Ten (10–K)', f.dealerTen, 'bf-bad', 0.50, 1, true, 'Dealer 10-value up-card'),
+                renderMetricRow('Ace (A)', f.dealerAce, 'bf-warn', 0.50, 2, true, 'Dealer Ace up-card (Insurance trigger)')
+            ].join('');
+        }
+
+        if (idDealerFooter) {
+            const strongHtml = f.dealerStrong10A
+                ? `<span>Strong (10/A): <strong>${(f.dealerStrong10A.p * 100).toFixed(1)}%</strong> ${fmtDeltaSpan(f.dealerStrong10A.d, 1)}</span>`
+                : '';
+            const dBjHtml = (f.hasTwoCard && f.dealerBj)
+                ? `<span>Dealer BJ: <strong>${(f.dealerBj.p * 100).toFixed(2)}%</strong> ${fmtDeltaSpan(f.dealerBj.d, 2)}</span>`
+                : '<span>Dealer BJ: —</span>';
+            idDealerFooter.innerHTML = strongHtml + dBjHtml;
+        }
+
+        // Bottom All-Active-Ranks Probability Strip
+        if (idRankStrip) {
+            idRankStrip.innerHTML = enabledRanks.map(r => {
+                const hlCls = rankHiLoClass(r.hl);
+                const hlTxt = r.hl > 0 ? '+1' : (r.hl < 0 ? '-1' : '0');
+                let stateCls = '';
+                if (r.rem <= 0) stateCls = ' is-empty';
+                else if (r.d >= 0.004) stateCls = ' is-hot';
+                else if (r.d <= -0.004) stateCls = ' is-cold';
+                const tip = `${r.l}: ${r.rem}/${r.fresh} left · ${(r.p * 100).toFixed(2)}% (${fmtDeltaPlain(r.d, 2)} vs fresh ${(r.f * 100).toFixed(2)}%) · Hi-Lo ${hlTxt}`;
+                return `<div class="id-rs-cell${stateCls}" title="${escHtml(tip)}">` +
+                    `<div class="id-rs-top"><span class="id-rs-rank ${hlCls}">${escHtml(r.l)}</span></div>` +
+                    `<div class="id-rs-pct">${(r.p * 100).toFixed(1)}%</div>` +
+                    `<div class="id-rs-delta">${fmtDeltaSpan(r.d, 1)}</div>` +
+                    `</div>`;
+            }).join('');
+        }
+    }
+
+    function renderCardChips(el, list, opts) {
+        if (!el) return;
+        const autoScroll = !!(opts && opts.autoScroll);
+        const wasAtRightEnd = autoScroll && ((el.scrollWidth - el.clientWidth - el.scrollLeft) <= 24);
+        if (!Array.isArray(list) || list.length === 0) {
+            el.innerHTML = '<span class="card-log-empty">—</span>';
+            if (autoScroll) el.scrollLeft = 0;
+            return;
+        }
+        el.innerHTML = list.map((lbl, idx) => {
             const raw = String(lbl || '');
             const m = raw.match(/^(10|[2-9AJQK])(.*)$/);
             const rankPart = m ? m[1] : raw;
             const suitPart = m ? m[2] : '';
             let cls = 'tag-neu';
-            if (['2', '3', '4', '5', '6'].includes(rankPart)) cls = 'tag-low';
-            else if (['10', 'J', 'Q', 'K', 'A'].includes(rankPart) || (deckNo910 && rankPart === '8')) cls = 'tag-high';
+            let hiLoTxt = '0';
+            if (['2', '3', '4', '5', '6'].includes(rankPart)) {
+                cls = 'tag-low';
+                hiLoTxt = '+1';
+            } else if (['10', 'J', 'Q', 'K', 'A'].includes(rankPart) || (deckNo910 && rankPart === '8')) {
+                cls = 'tag-high';
+                hiLoTxt = '-1';
+            }
             let suitHtml = '';
             if (suitPart) {
                 const isRedSuit = suitPart.includes('\u2665') || suitPart.includes('\u2666') || suitPart.includes('R');
                 suitHtml = `<span class="${isRedSuit ? 'card-suit-red' : 'card-suit-blk'}">${escHtml(suitPart)}</span>`;
             }
-            return `<span class="${cls}">${escHtml(rankPart)}${suitHtml}</span>`;
-        }).join(' ');
+            const tip = `#${idx + 1}: ${raw} (Hi-Lo ${hiLoTxt})`;
+            return `<span class="card-chip ${cls}" title="${escHtml(tip)}">${escHtml(rankPart)}${suitHtml}</span>`;
+        }).join('');
+        if (autoScroll && wasAtRightEnd) {
+            el.scrollLeft = el.scrollWidth;
+        }
     }
 
     function kellyLabel(f, mode) {
@@ -1742,8 +2008,21 @@
             liveBustEl.style.display = 'none';
         }
 
+        // Next-Round Initial Deal Estimator (Infinite, Power BJ, Free Bet)
+        if (t.initialDeal) {
+            renderInitialDealForecast(t.initialDeal, t.rules, suitsInfo);
+        }
+
         // Card logs
-        renderCardChips(cardLog, t.recentCards);
+        const recentList = Array.isArray(t.recentCards) ? t.recentCards : [];
+        if (recentCardsCount) {
+            recentCardsCount.textContent = String(recentList.length);
+        }
+        const recentKey = `${deckNo910 ? '1' : '0'}|${recentList.join(',')}`;
+        if (recentKey !== lastRecentCardsKey) {
+            lastRecentCardsKey = recentKey;
+            renderCardChips(cardLog, recentList, { autoScroll: true });
+        }
         renderCardChips(dealerDrawsLog, t.dealerDraws);
         renderCardChips(tableHitsLog, t.tableHits);
 
@@ -2611,7 +2890,26 @@
         });
     }
 
+    if (btnToggleInitDeal) {
+        btnToggleInitDeal.addEventListener('click', () => {
+            initDealCollapsed = !initDealCollapsed;
+            localStorage.setItem('bj_initdeal_collapsed', String(initDealCollapsed));
+            syncInitDealCollapsed();
+        });
+    }
+
+    if (cardLog) {
+        cardLog.addEventListener('wheel', (e) => {
+            if (cardLog.scrollWidth <= cardLog.clientWidth) return;
+            if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+                e.preventDefault();
+                cardLog.scrollLeft += e.deltaY;
+            }
+        }, { passive: false });
+    }
+
     setWorkflow(workflow);
+    syncInitDealCollapsed();
     renderAutoFlowBtn();
     renderGridModeBtn();
     renderSeatButtons();

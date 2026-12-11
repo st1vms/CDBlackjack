@@ -2581,6 +2581,126 @@ int main() {
         }
     }
 
+    // -----------------------------------------------------------------------
+    // 27. Unlimited Dealt-Cards History in Telemetry (No 20-Card Cap)
+    // -----------------------------------------------------------------------
+    {
+        CdEngine histEng(Rules::infinitePreset());
+        const Rank pattern[5] = {R_2, R_7, R_10, R_ACE, R_5};
+        for (int i = 0; i < 35; ++i) {
+            histEng.recordCard(pattern[i % 5], (i == 0) ? SuitObs::Spades : SuitObs::Unknown);
+        }
+        auto tAll = histEng.telemetry({}, R_NONE, 0.25);
+        check(tAll.recentCards.size() == 35,
+              "Telemetry recentCards has no 20-card cap and includes all 35 dealt cards");
+        check(!tAll.recentCards.empty() && tAll.recentCards.front() == "2\xE2\x99\xA0" &&
+              tAll.recentCards.back() == "5",
+              "Telemetry recentCards preserves full chronological order and suit glyphs");
+        histEng.undoCard();
+        auto tUndo = histEng.telemetry({}, R_NONE, 0.25);
+        check(tUndo.recentCards.size() == 34,
+              "Undo updates unlimited recentCards count to 34");
+        histEng.resetDeck();
+        auto tReset = histEng.telemetry({}, R_NONE, 0.25);
+        check(tReset.recentCards.empty(),
+              "Reset shoe clears recentCards history");
+    }
+
+    // -----------------------------------------------------------------------
+    // 28. Initial Deal Estimator (Infinite, Power BJ, Free Bet & Edge Cases)
+    // -----------------------------------------------------------------------
+    {
+        // A. Fresh 8D Infinite shoe (416 cards)
+        CdEngine inf(Rules::infinitePreset());
+        auto fInf = inf.initialDealForecast();
+        check(fInf.applicable && fInf.valid && fInf.hasTwoCard && fInf.uniform &&
+              fInf.hottest.empty() && fInf.coldest.empty() && fInf.ranks.size() == 13,
+              "Fresh Infinite 8D initialDealForecast is applicable, valid, uniform with 13 ranks");
+        checkNear(fInf.drawLow.prob + fInf.drawMid.prob + fInf.drawHigh.prob, 1.0, 1e-12,
+                  "Fresh Infinite Hi-Lo next-card draw probabilities sum to 1.0");
+        checkNear(fInf.dealerWeak2_6.prob + fInf.dealerMid7_9.prob + fInf.dealerTen.prob + fInf.dealerAce.prob,
+                  1.0, 1e-12, "Fresh Infinite Dealer up-card partition sums to 1.0");
+        const double pSumInf = fInf.playerBj.prob + fInf.playerHard20.prob + fInf.playerPat17_19.prob +
+                               fInf.playerDouble9_11.prob + fInf.playerStiff12_16.prob +
+                               fInf.playerLow4_8.prob + fInf.playerSoft12_20.prob;
+        checkNear(pSumInf, 1.0, 1e-12, "Fresh Infinite Player 2-card disjoint partition sums to 1.0");
+        checkNear(fInf.playerBj.prob, (2.0 * 32.0 * 128.0) / (416.0 * 415.0), 1e-12,
+                  "Fresh Infinite exact Player Natural BJ probability matches 2*32*128 / (416*415)");
+        checkNear(fInf.dealerBj.prob, fInf.playerBj.prob, 1e-12,
+                  "Fresh Infinite exact Dealer 2-card BJ probability matches Player BJ");
+        checkNear(fInf.playerHard20.prob, (128.0 * 127.0) / (416.0 * 415.0), 1e-12,
+                  "Fresh Infinite exact Hard 20 probability matches 128*127 / (416*415)");
+        checkNear(fInf.playerRankPair.prob, (13.0 * 32.0 * 31.0) / (416.0 * 415.0), 1e-12,
+                  "Fresh Infinite exact Rank Pair probability matches 13*32*31 / (416*415)");
+
+        // B. Depleted Infinite shoe (remove low cards + extra 5s -> high-card rich)
+        for (int k = 0; k < 20; ++k) inf.recordCard(R_5);
+        for (int k = 0; k < 12; ++k) { inf.recordCard(R_2); inf.recordCard(R_3); inf.recordCard(R_4); inf.recordCard(R_6); }
+        auto fHot = inf.initialDealForecast();
+        check(!fHot.uniform && !fHot.hottest.empty() && !fHot.coldest.empty() &&
+              fHot.coldest.front().rank == R_5,
+              "Depleted Infinite identifies rank 5 as coldest rank");
+        check(fHot.playerBj.delta > 0.0 && fHot.playerHard20.delta > 0.0 &&
+              fHot.dealerStrong10A.delta > 0.0 && fHot.dealerWeak2_6.delta < 0.0 &&
+              fHot.drawHigh.delta > 0.0 && fHot.drawLow.delta < 0.0,
+              "Depleted Infinite reflects exact positive high-card / BJ / strong-upcard shifts");
+        const double pSumHot = fHot.playerBj.prob + fHot.playerHard20.prob + fHot.playerPat17_19.prob +
+                               fHot.playerDouble9_11.prob + fHot.playerStiff12_16.prob +
+                               fHot.playerLow4_8.prob + fHot.playerSoft12_20.prob;
+        checkNear(pSumHot, 1.0, 1e-12, "Depleted Infinite Player 2-card partition still sums to 1.0");
+
+        // C. Power BJ 8D (44-card decks: no 9s & 10s, 8 is Hi-Lo -1)
+        CdEngine pwr(Rules::powerPreset());
+        auto fPwr = pwr.initialDealForecast();
+        check(fPwr.applicable && fPwr.valid && fPwr.uniform,
+              "Fresh Power BJ 8D forecast is applicable and uniform against 44-card baseline");
+        check(!fPwr.ranks[8].enabled && !fPwr.ranks[9].enabled && fPwr.ranks[7].hiLo == -1,
+              "Power BJ disables 9 & 10 ranks and tags 8 as Hi-Lo -1");
+        checkNear(fPwr.drawLow.prob, 5.0 / 11.0, 1e-12, "Power BJ fresh Hi-Lo +1 draw = 5/11");
+        checkNear(fPwr.drawMid.prob, 1.0 / 11.0, 1e-12, "Power BJ fresh Hi-Lo 0 draw = 1/11 (7 only)");
+        checkNear(fPwr.drawHigh.prob, 5.0 / 11.0, 1e-12, "Power BJ fresh Hi-Lo -1 draw = 5/11 (8,J,Q,K,A)");
+        checkNear(fPwr.playerBj.prob, (2.0 * 32.0 * 96.0) / (352.0 * 351.0), 1e-12,
+                  "Power BJ fresh Player BJ probability matches 2*32*96 / (352*351)");
+        for (int k = 0; k < 10; ++k) pwr.recordCard(R_2);
+        auto fPwrDep = pwr.initialDealForecast();
+        bool disabledInCold = false;
+        for (const auto& rf : fPwrDep.coldest) {
+            if (rf.rank == R_9 || rf.rank == R_10) disabledInCold = true;
+        }
+        check(!disabledInCold && !fPwrDep.coldest.empty() && fPwrDep.coldest.front().rank == R_2,
+              "Power BJ excludes disabled 9 & 10 from coldest ranks");
+
+        // D. Free Bet BJ 8D & Classic 8D applicability
+        CdEngine fb(Rules::freeBetPreset(true));
+        auto fFb = fb.initialDealForecast();
+        check(fFb.applicable, "Free Bet 8D forecast is applicable");
+        checkNear(fFb.playerFreeSplitPair.prob, (9.0 * 32.0 * 31.0) / (416.0 * 415.0), 1e-12,
+                  "Free Bet exact Free-Split (A..9 pairs) probability matches 9*32*31 / (416*415)");
+        CdEngine cls(Rules::classicPreset(false, 1));
+        check(!cls.initialDealForecast().applicable,
+              "Classic 8D marks initialDealForecast applicable=false");
+
+        // E. Edge cases: 1 card left and 0 cards left (no NaN)
+        Rules r1 = Rules::infinitePreset();
+        r1.decks = 1;
+        CdEngine edgeEng(r1);
+        for (int r = R_ACE; r < R_COUNT; ++r) {
+            int toRemove = (r == R_ACE) ? 3 : 4;
+            for (int k = 0; k < toRemove; ++k) edgeEng.recordCard(static_cast<Rank>(r));
+        }
+        auto fOne = edgeEng.initialDealForecast();
+        check(fOne.valid && !fOne.hasTwoCard && fOne.totalRemaining == 1,
+              "1-card-remaining shoe reports valid=true, hasTwoCard=false");
+        checkNear(fOne.ranks[0].prob, 1.0, 1e-12, "Last remaining Ace has 100% 1-card draw probability");
+        check(std::isfinite(fOne.playerBj.prob) && fOne.playerBj.prob == 0.0,
+              "1-card-remaining shoe returns finite 0.0 for 2-card buckets");
+        edgeEng.recordCard(R_ACE);
+        auto fZero = edgeEng.initialDealForecast();
+        check(!fZero.valid && !fZero.hasTwoCard && fZero.totalRemaining == 0 &&
+              std::isfinite(fZero.drawHigh.prob),
+              "0-card-remaining shoe reports valid=false with finite 0.0 values");
+    }
+
     std::cout << "All " << g_passed << " verification checks passed!\n";
     return 0;
 }

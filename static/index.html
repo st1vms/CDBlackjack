@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Blackjack CD Advantage Engine</title>
-    <link rel="stylesheet" href="style.css?v=39">
+    <link rel="stylesheet" href="style.css?v=40">
 </head>
 <body class="wf-stream preset-infinite">
     <div class="app">
@@ -17,6 +17,7 @@
                     <button class="preset-btn active" data-preset="infinite" title="Evolution Infinite Blackjack: 8D, S17, NDAS, 1 Split, 6-Card Charlie, Peek, 50% Pen (Any Pair + Bust It + Hot 3 + 21+3)">Infinite (Evo 8D)</button>
                     <button class="preset-btn" data-preset="power" title="Evolution Power Blackjack: 8D (No 9s &amp; 10s, 352 cards), S17, 2×/3×/4× Double/Triple/Quadruple incl. after split, 1 Split, Peek, 50% Pen (Any Pair + Bust It + Hot 3 + 21+3)">Power BJ (Evo 8D)</button>
                     <button class="preset-btn" data-preset="freebet" title="Evolution Free Bet Blackjack: 8D, S17, Dealer 22 Push, Free Double Hard 9–11, Free Split non-10 Pairs, 6-Card Charlie, Peek, 50% Pen (Any Pair + Bust It + Hot 3 + 21+3)">Free Bet (Evo 8D)</button>
+                    <button class="preset-btn" data-preset="funfun21" title="Evolution Infinite Fun Fun 21 Blackjack: 8D (No 10s, 48 cards/deck = 384 cards), H17, DAS, Double on ANY number of cards, Player 21/BJ always beats Dealer 21/BJ, Bonus 21 (5c 2:1, 6c 3:1, 7c+ 4:1, 6-7-8, 7-7-7 &amp; 50:1 Super Bonus vs 7), Peek, 50% Pen (Match + Bust It + Hot 3 + 21+3)">Fun Fun 21 (Evo 8D)</button>
                     <button class="preset-btn" data-preset="classic" title="Classic 8D 50% Pen Live Blackjack (Evolution/Sisal): 8D, S17, DAS, 1 Split, Peek, 50% Pen (Perfect Pairs + 21+3)">Classic (8D 50%)</button>
                 </div>
                 <div class="preset-bar" id="workflowBar">
@@ -257,8 +258,39 @@
                         <div class="id-dealer-list" id="idDealerList"></div>
                         <div class="id-dealer-foot" id="idDealerFooter"></div>
                     </div>
+
+                    <!-- Column 4: Dealer Hidden Card (D2 / Hole) -->
+                    <div class="id-col id-col-hole">
+                        <div class="id-col-hdr">
+                            <span class="id-col-title">Dealer Hidden Card (D2 / Hole)</span>
+                            <span class="id-hole-peek" id="idHolePeekBadge">Any D1</span>
+                        </div>
+                        <div class="id-hole-upbar" id="idHoleUpBar" aria-label="Condition Dealer Hidden Card on Dealer Up-Card"></div>
+                        <div class="id-hole-list" id="idHoleList"></div>
+                        <div class="id-hole-outcomes" id="idHoleOutcomes"></div>
+                        <div class="id-hole-foot" id="idHoleFooter"></div>
+                    </div>
                 </div>
                 <div class="id-rank-strip" id="idRankStrip" aria-label="Next-card probability by rank"></div>
+            </div>
+        </section>
+
+        <!-- Dealer Hidden Card Predictor (Classic Stream mode compact panel) -->
+        <section class="panel initial-deal-panel seated-only stream-only" id="classicHolePanel">
+            <div class="id-header">
+                <div class="id-header-left">
+                    <span class="seat-bar-label id-title">Dealer Hidden Card (D2 / Hole)</span>
+                    <span class="id-hole-peek" id="classicHolePeekBadge">Any D1</span>
+                    <span class="id-summary" id="classicHoleSummary">Uniform shoe</span>
+                </div>
+                <div class="id-hole-upbar" id="classicHoleUpBar" aria-label="Condition Dealer Hidden Card on Dealer Up-Card"></div>
+            </div>
+            <div class="classic-hole-grid">
+                <div class="id-hole-list classic-hole-buckets" id="classicHoleList"></div>
+                <div class="classic-hole-meta">
+                    <div class="id-hole-outcomes" id="classicHoleOutcomes"></div>
+                    <div class="id-hole-foot" id="classicHoleFooter"></div>
+                </div>
             </div>
         </section>
 
@@ -303,6 +335,10 @@
                         <div id="freeHandGridBlock" class="charlie-grid-block" style="display:none;">
                             <div class="grid-block-title">Post-Free-Split Free Hand (0 Risk — Live CD)</div>
                             <table class="strat-table" id="tblFreeHand"></table>
+                        </div>
+                        <div id="bonus21GridBlock" class="charlie-grid-block" style="display:none;">
+                            <div class="grid-block-title">Fun Fun 21 · Bonus 21 &amp; Multi-Card Double (Live CD)</div>
+                            <table class="strat-table" id="tblBonus21"></table>
                         </div>
                     </div>
                     <div class="grid-stack">
@@ -353,6 +389,7 @@
 
                 <div class="alert-banner" id="deviationBanner" style="display:none;"></div>
                 <div class="alert-banner" id="insuranceBanner" style="display:none;"></div>
+                <div class="alert-banner bonus21" id="bonus21Banner" style="display:none;"></div>
                 <div class="charlie-banner" id="charlieBanner">6-Card Charlie! Auto-Win 1:1</div>
 
                 <h3>Expected Value (per unit bet)</h3>
@@ -371,6 +408,7 @@
                     </tbody>
                 </table>
                 <div class="basic-ref" id="basicRef">Basic Strategy: —</div>
+                <div class="exact-hole-box" id="exactHoleBox" style="display:none;"></div>
             </section>
 
             <!-- Right: Side Bets & Betting / Micro-BR Ramp -->
@@ -535,6 +573,19 @@
                         </div>
                     </div>
 
+                    <div class="sidebet" id="sb-matchDealer">
+                        <div>
+                            <div class="sidebet-name">Match <span class="sb-pay" id="payMatchDealer">(24/15/12/6/3)</span></div>
+                            <div class="sidebet-sub" id="metaMatchDealer">Win: — · Need: —</div>
+                            <div class="sidebet-sub sb-detail" id="detailMatchDealer">Suited — · Non-S — · Dbl —</div>
+                        </div>
+                        <div class="sidebet-right">
+                            <span class="sb-signal-pill" id="sigMatchDealer">SKIP</span>
+                            <div class="sidebet-ev" id="evMatchDealer">—</div>
+                            <div class="light" id="lightMatchDealer"></div>
+                        </div>
+                    </div>
+
                     <div class="sidebet" id="sb-bustIt">
                         <div>
                             <div class="sidebet-name">Bust It <span class="sb-pay" id="payBustIt">(1:1..250:1 · BJ Push)</span></div>
@@ -688,8 +739,9 @@
                     <label class="setting">
                         <span>Deck Variant</span>
                         <select id="setNo910">
-                            <option value="false" selected>Standard 52-Card</option>
-                            <option value="true">Power No 9s &amp; 10s (44c)</option>
+                            <option value="standard" selected>Standard 52-Card</option>
+                            <option value="no10">Fun Fun 21 No 10s (48c)</option>
+                            <option value="no910">Power No 9s &amp; 10s (44c)</option>
                         </select>
                     </label>
                     <label class="setting">
@@ -720,6 +772,27 @@
                             <option value="off" selected>Off</option>
                             <option value="evo">A–9 Free Only (Evo)</option>
                             <option value="vegas">A–9 Free + Paid 10s</option>
+                        </select>
+                    </label>
+                    <label class="setting">
+                        <span>Player 21 Rule</span>
+                        <select id="setP21Wins">
+                            <option value="false" selected>Standard (Push 21)</option>
+                            <option value="true">21 Always Wins (Fun Fun 21)</option>
+                        </select>
+                    </label>
+                    <label class="setting">
+                        <span>Double Down Cards</span>
+                        <select id="setDblAny">
+                            <option value="false" selected>2 Cards Only</option>
+                            <option value="true">Any Number of Cards (Fun Fun)</option>
+                        </select>
+                    </label>
+                    <label class="setting">
+                        <span>Bonus 21 Payouts</span>
+                        <select id="setFunBonuses">
+                            <option value="false" selected>Off</option>
+                            <option value="true">Fun Fun 21 (5c/6c/7c/678/777)</option>
                         </select>
                     </label>
                     <div class="setting btn-wrap">
@@ -907,6 +980,6 @@
     <script src="scanner_model.js?v=85"></script>
     <script src="scanner_onnx_client.js?v=2"></script>
     <script src="scanner.js?v=81"></script>
-    <script src="app.js?v=80"></script>
+    <script src="app.js?v=81"></script>
 </body>
 </html>

@@ -76,8 +76,10 @@
     const optimalMoveEl = $('optimalMove');
     const deviationBanner = $('deviationBanner');
     const insuranceBanner = $('insuranceBanner');
+    const bonus21Banner = $('bonus21Banner');
     const charlieBanner = $('charlieBanner');
     const basicRef = $('basicRef');
+    const exactHoleBox = $('exactHoleBox');
 
     const evHit = $('evHit');
     const evStand = $('evStand');
@@ -143,8 +145,22 @@
     const idPairFooter = $('idPairFooter');
     const idDealerList = $('idDealerList');
     const idDealerFooter = $('idDealerFooter');
+    const idHolePeekBadge = $('idHolePeekBadge');
+    const idHoleUpBar = $('idHoleUpBar');
+    const idHoleList = $('idHoleList');
+    const idHoleOutcomes = $('idHoleOutcomes');
+    const idHoleFooter = $('idHoleFooter');
+    const classicHolePeekBadge = $('classicHolePeekBadge');
+    const classicHoleSummary = $('classicHoleSummary');
+    const classicHoleUpBar = $('classicHoleUpBar');
+    const classicHoleList = $('classicHoleList');
+    const classicHoleOutcomes = $('classicHoleOutcomes');
+    const classicHoleFooter = $('classicHoleFooter');
     const idRankStrip = $('idRankStrip');
     let initDealCollapsed = localStorage.getItem('bj_initdeal_collapsed') === 'true';
+    let holeManualCol = undefined;  // undefined = auto (dealerUp -> pinnedCol -> Any), -1 = Any, 0..9 = 2..A
+    let lastDealerHoleData = null;
+    let lastRulesData = null;
     const dealerDrawsLog = $('dealerDrawsLog');
     const tableHitsLog = $('tableHitsLog');
     let lastRecentCardsKey = null;
@@ -169,6 +185,8 @@
     const tblCharlie = $('tblCharlie');
     const freeHandGridBlock = $('freeHandGridBlock');
     const tblFreeHand = $('tblFreeHand');
+    const bonus21GridBlock = $('bonus21GridBlock');
+    const tblBonus21 = $('tblBonus21');
     const lgChipPower = $('lgChipPower');
     const lgChipFree = $('lgChipFree');
 
@@ -183,6 +201,7 @@
     let deckRankExact = null;  // 13 x bool
     let deckDecksCount = 8;
     let deckNo910 = false;
+    let deckNo10 = false;
     let powerMultActive = false;
     let lastDeckSuitsInfo = null;
     let scannerBarOpen = localStorage.getItem('bj_scanner_open') === 'true';
@@ -299,7 +318,7 @@
                 }
             } else {
                 const isLow = (i >= 1 && i <= 5);
-                const isHigh = (i === 0 || i >= 9 || (deckNo910 && i === 7));
+                const isHigh = (i === 0 || (i >= 10) || (!deckNo10 && i === 9) || (deckNo910 && i === 7));
                 ctx.fillStyle = isLow
                     ? 'rgba(0, 230, 118, 0.55)'
                     : (isHigh ? 'rgba(255, 71, 87, 0.55)' : 'rgba(56, 189, 248, 0.55)');
@@ -325,7 +344,7 @@
             deckSuitBadge.style.display = enriched ? '' : 'none';
             if (enriched) {
                 const tracked = (lastDeckSuitsInfo && lastDeckSuitsInfo.scannedCount) || 0;
-                const cpd = deckNo910 ? 44 : 52;
+                const cpd = deckNo910 ? 44 : (deckNo10 ? 48 : 52);
                 deckSuitBadge.textContent = tracked > 0
                     ? `${cpd}-Card Suit View · ${tracked} tracked`
                     : `${cpd}-Card Suit View`;
@@ -343,11 +362,13 @@
                 const rSuits = getEffectiveRankSuits();
                 const maxPerSuit = Math.max(1, deckDecksCount || 8);
                 const totalRem = deckData.reduce((a, b) => a + (b || 0), 0);
-                const dealtAny = totalRem < maxPerSuit * (deckNo910 ? 44 : 52);
+                const cpd = deckNo910 ? 44 : (deckNo10 ? 48 : 52);
+                const dealtAny = totalRem < maxPerSuit * cpd;
 
                 let html = '<thead><tr><th class="ds-suit-hdr">Suit</th>';
                 for (let i = 0; i < LABELS.length; i++) {
-                    const cls = (i >= 1 && i <= 5) ? 'ds-lo' : ((i === 0 || i >= 9 || (deckNo910 && i === 7)) ? 'ds-hi' : 'ds-mid');
+                    const isHi = (i === 0 || i >= 10 || (!deckNo10 && i === 9) || (deckNo910 && i === 7));
+                    const cls = (i >= 1 && i <= 5) ? 'ds-lo' : (isHi ? 'ds-hi' : 'ds-mid');
                     html += `<th class="${cls}">${LABELS[i]}</th>`;
                 }
                 html += '<th class="ds-tot-col">Tot</th></tr></thead><tbody>';
@@ -358,7 +379,7 @@
                     let rowAllExact = true;
                     html += `<tr><td class="ds-suit-hdr ${sm.cls}" title="${sm.name}">${sm.sym}</td>`;
                     for (let r = 0; r < LABELS.length; r++) {
-                        const rankMax = (deckNo910 && (r === 8 || r === 9)) ? 0 : maxPerSuit;
+                        const rankMax = ((deckNo910 && (r === 8 || r === 9)) || (deckNo10 && r === 9)) ? 0 : maxPerSuit;
                         const val = (rSuits[r] && isFinite(rSuits[r][s])) ? rSuits[r][s] : 0;
                         const isEx = !Array.isArray(deckRankExact) || deckRankExact[r] !== false;
                         if (!isEx) rowAllExact = false;
@@ -380,7 +401,7 @@
 
                 html += '<tr class="ds-tot-row"><td class="ds-suit-hdr">TOT</td>';
                 for (let r = 0; r < LABELS.length; r++) {
-                    const rankMax = (deckNo910 && (r === 8 || r === 9)) ? 0 : maxPerSuit;
+                    const rankMax = ((deckNo910 && (r === 8 || r === 9)) || (deckNo10 && r === 9)) ? 0 : maxPerSuit;
                     html += `<td title="All ${LABELS[r]} remaining: ${deckData[r]} / ${rankMax * 4}">${deckData[r]}</td>`;
                 }
                 html += `<td class="ds-tot-col" title="Total cards remaining in shoe">${totalRem}</td></tr></tbody>`;
@@ -530,7 +551,8 @@
             }
             const savedPreset = localStorage.getItem('bj_preset');
             if (savedPreset === 'infinite' || savedPreset === 'classic' ||
-                savedPreset === 'power' || savedPreset === 'freebet') {
+                savedPreset === 'power' || savedPreset === 'freebet' ||
+                savedPreset === 'funfun21') {
                 send({ type: 'preset', name: savedPreset });
             }
             send({ type: 'grid_mode', preDeal: gridPreDeal });
@@ -654,13 +676,15 @@
         if (!initialDealPanel || !f || !f.applicable) return;
         const rl = rules || {};
         const isNo910 = !!rl.noNinesAndTens;
+        const isNo10 = !!rl.noTens;
         const isFreeDbl = !!rl.freeDouble;
         const isFreeSplit = !!rl.freeSplit;
 
         if (idModePill) {
             idModePill.textContent = rl.preset === 'power'
                 ? 'Power 44c · Shared Hand'
-                : (rl.preset === 'freebet' ? 'Free Bet · Shared Hand' : 'Infinite · Shared Hand');
+                : (rl.preset === 'freebet' ? 'Free Bet · Shared Hand'
+                : (rl.preset === 'funfun21' ? 'Fun Fun 21 · 48c' : 'Infinite · Shared Hand'));
         }
 
         if (!f.valid) {
@@ -707,7 +731,7 @@
             } else {
                 const renderRankPills = (arr, deltaCls) => arr.map(r => {
                     const hlCls = rankHiLoClass(r.hl);
-                    const hlTxt = r.hl > 0 ? '+1' : (r.hl < 0 ? '-1' : '0');
+                    const hlTxt = r.hl > 0 ? `+${r.hl}` : String(r.hl);
                     const tip = `${r.l}: ${r.rem}/${r.fresh} left · ${(r.p * 100).toFixed(2)}% (${fmtDeltaPlain(r.d, 2)} vs fresh ${(r.f * 100).toFixed(2)}%) · Hi-Lo ${hlTxt}`;
                     return `<span class="id-rank-pill ${hlCls}" title="${escHtml(tip)}">${escHtml(r.l)} <span class="id-rp-pct">${(r.p * 100).toFixed(1)}%</span> <span class="id-rp-delta id-delta ${deltaCls}">${fmtDeltaPlain(r.d, 1)}</span></span>`;
                 }).join('');
@@ -728,7 +752,8 @@
             const pMid = Math.max(0, f.drawMid.p * 100);
             const pHi = Math.max(0, f.drawHigh.p * 100);
             const midLbl = isNo910 ? '0 (7)' : '0 (7–9)';
-            const hiLbl = isNo910 ? '−1 (8/J–A)' : '−1 (10–A)';
+            const hiLbl = isNo910 ? '−1 (8/J–A)' : (isNo10 ? '−1/−2 (J–A)' : '−1 (10–A)');
+            const hiTipLbl = isNo910 ? '8,J,Q,K,A' : (isNo10 ? 'J,Q,K=-1, A=-2' : '10,J,Q,K,A');
             idHiLoDrawBox.innerHTML =
                 `<div class="id-hilo-bar" title="Next-card Hi-Lo draw mix: Low ${pLo.toFixed(1)}% · Mid ${pMid.toFixed(1)}% · High ${pHi.toFixed(1)}%">` +
                     `<div class="id-seg-low" style="width:${pLo.toFixed(2)}%"></div>` +
@@ -738,7 +763,7 @@
                 `<div class="id-hilo-legend">` +
                     `<span class="id-hilo-item hl-low" title="Next card Hi-Lo +1 (2–6): fresh ${(f.drawLow.f * 100).toFixed(2)}%"><b>+1</b> ${pLo.toFixed(1)}% ${fmtDeltaSpan(f.drawLow.d, 1)}</span>` +
                     `<span class="id-hilo-item hl-mid" title="Next card Hi-Lo 0 (${isNo910 ? '7' : '7–9'}): fresh ${(f.drawMid.f * 100).toFixed(2)}%"><b>${midLbl}</b> ${pMid.toFixed(1)}% ${fmtDeltaSpan(f.drawMid.d, 1)}</span>` +
-                    `<span class="id-hilo-item hl-high" title="Next card Hi-Lo -1 (${isNo910 ? '8,J,Q,K,A' : '10,J,Q,K,A'}): fresh ${(f.drawHigh.f * 100).toFixed(2)}%"><b>${hiLbl}</b> ${pHi.toFixed(1)}% ${fmtDeltaSpan(f.drawHigh.d, 1)}</span>` +
+                    `<span class="id-hilo-item hl-high" title="Next card Hi-Lo high (${hiTipLbl}): fresh ${(f.drawHigh.f * 100).toFixed(2)}%"><b>${hiLbl}</b> ${pHi.toFixed(1)}% ${fmtDeltaSpan(f.drawHigh.d, 1)}</span>` +
                 `</div>`;
         }
 
@@ -818,7 +843,7 @@
             idDealerList.innerHTML = [
                 renderMetricRow('Weak (2–6)', f.dealerWeak2_6, 'bf-good', 0.50, 1, true, 'Dealer bust-prone up-cards'),
                 renderMetricRow(isNo910 ? 'Mid (7–8)' : 'Mid (7–9)', f.dealerMid7_9, 'bf-mid', 0.50, 1, true, 'Dealer pat-building up-cards'),
-                renderMetricRow(isNo910 ? 'Ten (J–K)' : 'Ten (10–K)', f.dealerTen, 'bf-bad', 0.50, 1, true, 'Dealer 10-value up-card'),
+                renderMetricRow((isNo910 || isNo10) ? 'Ten (J–K)' : 'Ten (10–K)', f.dealerTen, 'bf-bad', 0.50, 1, true, 'Dealer 10-value up-card'),
                 renderMetricRow('Ace (A)', f.dealerAce, 'bf-warn', 0.50, 2, true, 'Dealer Ace up-card (Insurance trigger)')
             ].join('');
         }
@@ -837,7 +862,7 @@
         if (idRankStrip) {
             idRankStrip.innerHTML = enabledRanks.map(r => {
                 const hlCls = rankHiLoClass(r.hl);
-                const hlTxt = r.hl > 0 ? '+1' : (r.hl < 0 ? '-1' : '0');
+                const hlTxt = r.hl > 0 ? `+${r.hl}` : String(r.hl);
                 let stateCls = '';
                 if (r.rem <= 0) stateCls = ' is-empty';
                 else if (r.d >= 0.004) stateCls = ' is-hot';
@@ -850,6 +875,203 @@
                     `</div>`;
             }).join('');
         }
+    }
+
+    function resolveHoleCol(dh) {
+        if (!dh) return -1;
+        if (holeManualCol !== undefined) {
+            if (holeManualCol >= 0 && holeManualCol < 10 &&
+                Array.isArray(dh.byUpCard) && dh.byUpCard[holeManualCol] && !dh.byUpCard[holeManualCol].en) {
+                return -1;
+            }
+            return holeManualCol;
+        }
+        if (typeof dh.activeUpCol === 'number' && dh.activeUpCol >= 0 && dh.activeUpCol < 10) {
+            return dh.activeUpCol;
+        }
+        if (pinnedCol !== null && pinnedCol >= 0 && pinnedCol < 10) {
+            if (!Array.isArray(dh.byUpCard) || !dh.byUpCard[pinnedCol] || dh.byUpCard[pinnedCol].en) {
+                return pinnedCol;
+            }
+        }
+        return -1;
+    }
+
+    function renderHoleMetricRow(name, bucket, barCls, scaleMax, digits, enabled, extraTip) {
+        const pctStr = (enabled && bucket) ? `${(bucket.p * 100).toFixed(digits)}%` : '—';
+        const deltaHtml = (enabled && bucket) ? fmtDeltaSpan(bucket.d, digits) : '<span class="id-delta flat">—</span>';
+        const widthPct = (enabled && bucket) ? Math.min(100, Math.max(0, (bucket.p / scaleMax) * 100)) : 0;
+        const tip = (enabled && bucket)
+            ? `${name}: ${(bucket.p * 100).toFixed(2)}% (fresh ${(bucket.f * 100).toFixed(2)}%, Δ ${fmtDeltaPlain(bucket.d, 2)})${extraTip ? ' — ' + extraTip : ''}`
+            : `${name}: unavailable`;
+        return `<div class="id-metric" title="${escHtml(tip)}">` +
+            `<div class="id-metric-top"><span class="id-m-name">${escHtml(name)}</span>` +
+            `<span class="id-m-vals"><span class="id-m-pct">${pctStr}</span>${deltaHtml}</span></div>` +
+            `<div class="id-bar-track"><div class="id-bar-fill ${barCls}" style="width:${widthPct.toFixed(1)}%"></div></div>` +
+            `</div>`;
+    }
+
+    function renderDealerHoleTarget(dh, rules, els) {
+        if (!els || !els.listEl || !dh) return;
+        const rl = rules || {};
+        const isNo910 = !!rl.noNinesAndTens;
+        const isNo10 = !!rl.noTens;
+        const col = resolveHoleCol(dh);
+        const isAuto = (holeManualCol === undefined);
+        const v = (col >= 0 && col < 10 && Array.isArray(dh.byUpCard) && dh.byUpCard[col])
+            ? dh.byUpCard[col]
+            : dh.unconditional;
+
+        // Render interactive up-card selector strip (Any | 2..10, A)
+        if (els.upBarEl) {
+            const pills = [{ col: -1, lbl: 'Any', en: true }];
+            for (let c = 0; c < 10; c++) {
+                const en = !(Array.isArray(dh.byUpCard) && dh.byUpCard[c] && !dh.byUpCard[c].en);
+                pills.push({ col: c, lbl: DEALER_COLS[c], en });
+            }
+            els.upBarEl.innerHTML = pills.map(p => {
+                const activeCls = (col === p.col) ? ' active' : '';
+                const autoCls = (isAuto && col === p.col && p.col >= 0) ? ' is-auto' : '';
+                const tip = p.col === -1
+                    ? 'Unconditional Dealer Hidden Card odds across all possible up-cards'
+                    : (p.en ? `Condition Dealer Hidden Card (D2) on Dealer Up-Card ${p.lbl}` : `${p.lbl} disabled in 44-card Power shoe`);
+                return `<button type="button" class="id-hole-pill${activeCls}${autoCls}" data-hcol="${p.col}"${p.en ? '' : ' disabled'} title="${escHtml(tip)}">${p.lbl}</button>`;
+            }).join('');
+            els.upBarEl.querySelectorAll('.id-hole-pill').forEach(btn => {
+                btn.addEventListener('click', () => {
+                    const c = parseInt(btn.dataset.hcol, 10);
+                    holeManualCol = (holeManualCol === c) ? undefined : c;
+                    if (lastDealerHoleData) renderDealerHoleForecast(lastDealerHoleData, lastRulesData);
+                });
+            });
+        }
+
+        if (!v || !v.valid) {
+            if (els.peekEl) { els.peekEl.className = 'id-hole-peek'; els.peekEl.textContent = 'Empty'; }
+            if (els.summaryEl) els.summaryEl.textContent = 'Shoe empty';
+            els.listEl.innerHTML = '<div class="id-uniform-note">No cards remaining for hidden-card forecast.</div>';
+            if (els.outcomesEl) els.outcomesEl.innerHTML = '';
+            if (els.footerEl) els.footerEl.innerHTML = '';
+            return;
+        }
+
+        if (els.peekEl) {
+            if (v.peek) {
+                const excl = v.up === 'A' ? 'No 10s' : 'No As';
+                els.peekEl.className = 'id-hole-peek peek-on';
+                els.peekEl.textContent = `Peek (${excl}) · BJ ${(v.bjRisk.p * 100).toFixed(1)}%`;
+                els.peekEl.title = `American Peek active vs ${v.up}: pre-peek Dealer BJ risk ${(v.bjRisk.p * 100).toFixed(2)}% (${fmtDeltaPlain(v.bjRisk.d, 2)} vs fresh). Remaining hidden-card odds conditioned on no Dealer BJ (${v.validDenom}/${v.unseen} valid cards).`;
+            } else if (!dh.americanPeek && (v.up === 'A' || v.up === '10')) {
+                els.peekEl.className = 'id-hole-peek peek-enhc';
+                els.peekEl.textContent = `ENHC · BJ ${(v.bjRisk.p * 100).toFixed(1)}%`;
+                els.peekEl.title = `ENHC (No Peek) vs ${v.up}: Dealer BJ ${(v.bjRisk.p * 100).toFixed(2)}% (${fmtDeltaPlain(v.bjRisk.d, 2)} vs fresh).`;
+            } else if (v.up === 'Any') {
+                els.peekEl.className = 'id-hole-peek';
+                els.peekEl.textContent = `Any D1 · ${dh.h17 ? 'H17' : 'S17'}${dh.dealerPush22 ? ' · P22' : ''}`;
+                els.peekEl.title = `Marginal Dealer Hidden Card (D2) odds before Dealer Up-Card is revealed (${dh.preDeal ? 'Pre-Deal' : 'Post-Deal'}).`;
+            } else {
+                els.peekEl.className = 'id-hole-peek';
+                els.peekEl.textContent = `vs ${v.up} · ${dh.preDeal ? 'Pre-Deal' : 'Post-Deal'}`;
+                els.peekEl.title = `Conditioned on Dealer Up-Card ${v.up} (${v.validDenom} valid unseen hole cards).`;
+            }
+        }
+
+        const tenLbl = (v.peek && v.up === 'A')
+            ? 'Hole Ten (Peek: 0%)'
+            : ((isNo910 || isNo10) ? 'Hole Ten (J–K)' : 'Hole Ten (10–K)');
+        const midLbl = isNo910 ? 'Hole Mid (7–8)' : 'Hole Mid (7–9)';
+        const aceLbl = (v.peek && v.up === '10') ? 'Hole Ace (Peek: 0%)' : 'Hole Ace (A)';
+
+        els.listEl.innerHTML = [
+            renderHoleMetricRow(tenLbl, v.ten, 'bf-bad', 0.50, 1, true, 'Dealer hidden 10-value card'),
+            renderHoleMetricRow(midLbl, v.mid, 'bf-mid', 0.50, 1, true, 'Dealer hidden 7–9 card'),
+            renderHoleMetricRow('Hole Low (2–6)', v.low, 'bf-good', 0.50, 1, true, 'Dealer hidden 2–6 card'),
+            renderHoleMetricRow(aceLbl, v.ace, 'bf-warn', 0.35, 1, true, 'Dealer hidden Ace')
+        ].join('');
+
+        if (els.outcomesEl) {
+            const topTag = v.topLbl ? ` · Top <strong>${escHtml(v.topLbl)}</strong> (${(v.topP * 100).toFixed(0)}%)` : '';
+            const p22Tag = dh.dealerPush22 && v.bust22
+                ? ` · P22 <strong>${(v.bust22.p * 100).toFixed(1)}%</strong>`
+                : '';
+            els.outcomesEl.innerHTML =
+                `<div>Start: Pat <strong>${(v.pat.p * 100).toFixed(1)}%</strong> ${fmtDeltaSpan(v.pat.d, 1)} · Stiff <strong>${(v.stiff.p * 100).toFixed(1)}%</strong>${topTag}</div>` +
+                `<div>Final: Bust <strong>${(v.bust.p * 100).toFixed(1)}%</strong> ${fmtDeltaSpan(v.bust.d, 1)}${p22Tag} · 20–21 <strong>${(v.f20_21.p * 100).toFixed(1)}%</strong></div>`;
+        }
+
+        if (els.footerEl) {
+            const hotArr = Array.isArray(v.hot) ? v.hot : [];
+            if (!v.uniform && hotArr.length > 0) {
+                const hotTxt = hotArr.slice(0, 2)
+                    .map(r => `<strong class="${rankHiLoClass(r.hl)}">${escHtml(r.l)}</strong> ${(r.p * 100).toFixed(1)}% ${fmtDeltaSpan(r.d, 1)}`)
+                    .join(' · ');
+                els.footerEl.innerHTML = `<span>Hot D2: ${hotTxt}</span><span>E[D2] <strong>${fmt(v.expVal, 2)}</strong></span>`;
+            } else {
+                els.footerEl.innerHTML = `<span>Uniform hole odds</span><span>E[D2] <strong>${fmt(v.expVal, 2)}</strong></span>`;
+            }
+        }
+
+        if (els.summaryEl) {
+            els.summaryEl.innerHTML =
+                `vs <strong>${escHtml(v.up)}</strong> · Ten <strong>${(v.ten.p * 100).toFixed(1)}%</strong> · Pat <strong>${(v.pat.p * 100).toFixed(1)}%</strong> · Bust <strong>${(v.bust.p * 100).toFixed(1)}%</strong>`;
+        }
+    }
+
+    function renderDealerHoleForecast(dh, rules) {
+        if (!dh) return;
+        lastDealerHoleData = dh;
+        lastRulesData = rules || lastRulesData;
+        renderDealerHoleTarget(dh, rules, {
+            peekEl: idHolePeekBadge,
+            upBarEl: idHoleUpBar,
+            listEl: idHoleList,
+            outcomesEl: idHoleOutcomes,
+            footerEl: idHoleFooter
+        });
+        renderDealerHoleTarget(dh, rules, {
+            peekEl: classicHolePeekBadge,
+            summaryEl: classicHoleSummary,
+            upBarEl: classicHoleUpBar,
+            listEl: classicHoleList,
+            outcomesEl: classicHoleOutcomes,
+            footerEl: classicHoleFooter
+        });
+    }
+
+    function renderExactHoleBox(t) {
+        if (!exactHoleBox) return;
+        const dh = t.dealerHole;
+        const ev = t.ev || {};
+        if (!dh || !dh.valid) {
+            exactHoleBox.style.display = 'none';
+            exactHoleBox.innerHTML = '';
+            return;
+        }
+        const col = (typeof dh.activeUpCol === 'number' && dh.activeUpCol >= 0 && dh.activeUpCol < 10)
+            ? dh.activeUpCol : -1;
+        const v = (col >= 0 && Array.isArray(dh.byUpCard) && dh.byUpCard[col]) ? dh.byUpCard[col] : dh.unconditional;
+        if (!v || !v.valid) {
+            exactHoleBox.style.display = 'none';
+            exactHoleBox.innerHTML = '';
+            return;
+        }
+        const hasHand = !!(t.playerHand && t.dealerUp);
+        const peekTxt = v.peek
+            ? `Peek (No ${v.up === 'A' ? '10s' : 'As'} · BJ ${(v.bjRisk.p * 100).toFixed(1)}%)`
+            : (v.up === 'Any' ? 'Unconditional' : `vs ${v.up}`);
+        const p22Txt = dh.dealerPush22 && v.bust22 ? ` · P22 <strong>${(v.bust22.p * 100).toFixed(1)}%</strong>` : '';
+        const hotTxt = (!v.uniform && Array.isArray(v.hot) && v.hot.length > 0)
+            ? ' · Hot D2: ' + v.hot.slice(0, 2).map(r => `<strong>${escHtml(r.l)}</strong> ${(r.p * 100).toFixed(1)}%`).join(', ')
+            : '';
+        const nextRow = hasHand
+            ? `<div class="eh-row"><span>Your Next Draw: Bust <strong>${((ev.nextBustProb || 0) * 100).toFixed(1)}%</strong> ${fmtDeltaSpan(ev.nextBustDelta || 0, 1)}</span><span>Make 17–21: <strong>${((ev.nextPatProb || 0) * 100).toFixed(1)}%</strong> ${fmtDeltaSpan(ev.nextPatDelta || 0, 1)}</span></div>`
+            : '';
+        exactHoleBox.style.display = 'flex';
+        exactHoleBox.innerHTML =
+            `<div class="eh-hdr"><span>Next Card &amp; Dealer Hidden Card (D2)</span><span>${escHtml(peekTxt)}</span></div>` +
+            nextRow +
+            `<div class="eh-row"><span>D2 Hole: Ten <strong>${(v.ten.p * 100).toFixed(1)}%</strong> ${fmtDeltaSpan(v.ten.d, 1)} · Mid <strong>${(v.mid.p * 100).toFixed(1)}%</strong> · Low <strong>${(v.low.p * 100).toFixed(1)}%</strong> · A <strong>${(v.ace.p * 100).toFixed(1)}%</strong></span></div>` +
+            `<div class="eh-row"><span>Dlr Start: Pat <strong>${(v.pat.p * 100).toFixed(1)}%</strong> · Stiff <strong>${(v.stiff.p * 100).toFixed(1)}%</strong> · Final Bust <strong>${(v.bust.p * 100).toFixed(1)}%</strong>${p22Txt}${hotTxt}</span></div>`;
     }
 
     function renderCardChips(el, list, opts) {
@@ -871,6 +1093,9 @@
             if (['2', '3', '4', '5', '6'].includes(rankPart)) {
                 cls = 'tag-low';
                 hiLoTxt = '+1';
+            } else if (deckNo10 && rankPart === 'A') {
+                cls = 'tag-high';
+                hiLoTxt = '-2';
             } else if (['10', 'J', 'Q', 'K', 'A'].includes(rankPart) || (deckNo910 && rankPart === '8')) {
                 cls = 'tag-high';
                 hiLoTxt = '-1';
@@ -1152,7 +1377,9 @@
 
     function setPinnedCol(col) {
         pinnedCol = col;
+        holeManualCol = undefined;
         if (lastGridData) renderGrid(lastGridData);
+        if (lastDealerHoleData) renderDealerHoleForecast(lastDealerHoleData, lastRulesData);
         if (pinnedCol === null) {
             gridCellInfo.textContent = 'Click dealer column (2–A) to highlight';
         } else {
@@ -1182,9 +1409,19 @@
                     : '';
                 const gainStr = (!isNa && cell.d) ? ` | Basic: ${cell.b} (+${(cell.g * 100).toFixed(2)}% ${cell.ra ? 'CE' : 'EV'})` : '';
                 const noteStr = cell.n ? ` — ${cell.n}` : '';
+                const ncParts = [];
+                if (!isNa && isFinite(cell.nb) && isFinite(cell.np) && (cell.nb > 0 || cell.np > 0)) {
+                    ncParts.push(`Next: Bust ${(cell.nb * 100).toFixed(1)}% (${fmtDeltaPlain(cell.nbd || 0, 1)}), Pat ${(cell.np * 100).toFixed(1)}% (${fmtDeltaPlain(cell.npd || 0, 1)})`);
+                }
+                if (!isNa && isFinite(cell.dhp) && isFinite(cell.db) && (cell.dhp > 0 || cell.db > 0)) {
+                    const p22S = (lastRulesData && lastRulesData.dealerPush22 && isFinite(cell.dp22))
+                        ? `, P22 ${(cell.dp22 * 100).toFixed(1)}%` : '';
+                    ncParts.push(`D2 Pat ${(cell.dhp * 100).toFixed(1)}%, Dlr Bust ${(cell.db * 100).toFixed(1)}%${p22S}`);
+                }
+                const ncStr = ncParts.length ? ` | ${ncParts.join(' · ')}` : '';
                 const tip = isNa
                     ? `${row.l} vs ${DEALER_COLS[c]} — Not present in 44-card shoe (no 9s/10s)`
-                    : `${row.l} vs ${DEALER_COLS[c]} → ${cell.a} (EV ${cell.ev.toFixed(4)}${hsStr}${gainStr})${noteStr}`;
+                    : `${row.l} vs ${DEALER_COLS[c]} → ${cell.a} (EV ${cell.ev.toFixed(4)}${hsStr}${gainStr})${noteStr}${ncStr}`;
                 html += `<td class="cell ${gcCls}${devCls}${pinCls}" data-col="${c}" data-tip="${escHtml(tip)}" title="${escHtml(tip)}">${label}</td>`;
             }
             html += '</tr>';
@@ -1225,11 +1462,23 @@
                 cls = 'dev-chip dev-charlie';
             } else if (cat === 'free_hand') {
                 cls = 'dev-chip dev-free';
+            } else if (cat === 'bonus21') {
+                cls = 'dev-chip dev-bonus21';
             } else if (cat === 'cd_split') {
                 cls = 'dev-chip dev-cd';
             }
             const gainTxt = `+${(d.gain * 100).toFixed(2)}%`;
-            const tip = d.note || `${d.hand} vs ${d.dealer}: ${d.basic} → ${d.cd}`;
+            const baseTip = d.note || `${d.hand} vs ${d.dealer}: ${d.basic} → ${d.cd}`;
+            const drv = [];
+            if (isFinite(d.nb) && isFinite(d.np) && (d.nb > 0 || d.np > 0)) {
+                drv.push(`Next Bust ${(d.nb * 100).toFixed(1)}% (${fmtDeltaPlain(d.nbd || 0, 1)}), Pat ${(d.np * 100).toFixed(1)}% (${fmtDeltaPlain(d.npd || 0, 1)})`);
+            }
+            if (isFinite(d.dhp) && isFinite(d.db) && (d.dhp > 0 || d.db > 0)) {
+                const p22S = (lastRulesData && lastRulesData.dealerPush22 && isFinite(d.dp22))
+                    ? `, P22 ${(d.dp22 * 100).toFixed(1)}%` : '';
+                drv.push(`D2 Pat ${(d.dhp * 100).toFixed(1)}%, Dlr Bust ${(d.db * 100).toFixed(1)}%${p22S}`);
+            }
+            const tip = drv.length ? `${baseTip} | ${drv.join(' · ')}` : baseTip;
             return `<span class="${cls}" title="${escHtml(tip)}"><strong>${escHtml(d.hand)}v${escHtml(d.dealer)}</strong> ${escHtml(d.basic)}→<b>${escHtml(d.cd)}</b> <em>${gainTxt}</em></span>`;
         }).join('');
         let toggleHtml = '';
@@ -1312,6 +1561,15 @@
                 tblFreeHand.innerHTML = '';
             }
         }
+        if (bonus21GridBlock && tblBonus21) {
+            if (Array.isArray(grid.bonus21) && grid.bonus21.length > 0) {
+                bonus21GridBlock.style.display = 'block';
+                renderGridTable(tblBonus21, grid.bonus21);
+            } else {
+                bonus21GridBlock.style.display = 'none';
+                tblBonus21.innerHTML = '';
+            }
+        }
     }
 
     // --- Main render ---
@@ -1381,7 +1639,9 @@
 
         // Sync 7-Seat state before building per-seat Round Bet rows so labels match live green seats
         const isInfNow = !!(t.rules && t.rules.preset !== 'classic');
+        lastRulesData = t.rules || lastRulesData;
         deckNo910 = !!(t.rules && t.rules.noNinesAndTens);
+        deckNo10 = !!(t.rules && t.rules.noTens);
         powerMultActive = !!(t.rules && t.rules.tripleQuadruple);
         if (Array.isArray(t.seats) && t.seats.length === 7) {
             seats = t.seats.map(v => (v === 1 ? 1 : (v === 2 ? 2 : 0)));
@@ -1590,6 +1850,17 @@
         }
 
         charlieBanner.classList.toggle('show', !!t.charlie);
+        if (bonus21Banner) {
+            if (evObj.bonus21Active && t.playerHand && t.dealerUp && t.handTotal <= 21) {
+                bonus21Banner.style.display = 'block';
+                const superLive = (t.dealerUp === '7' && !sp.active && t.playerHand === '7+7');
+                bonus21Banner.textContent = superLive
+                    ? '★ SUPER BONUS 21 LIVE: Draw 7 for 50:1 (Undoubled & Unsplit!)'
+                    : '★ BONUS 21 ACTIVE: 5c 2:1 · 6c 3:1 · 7c+ 4:1 · 6-7-8 / 7-7-7 (Doubling voids Bonus 21)';
+            } else {
+                bonus21Banner.style.display = 'none';
+            }
+        }
 
         // EV table
         const showMultRows = powerMultActive || isFinite(evObj.triple) || isFinite(evObj.quadruple);
@@ -1618,6 +1889,7 @@
         };
         if (bestMap[t.best]) bestMap[t.best].classList.add('best-row');
         basicRef.textContent = `Exact Fresh-Shoe Basic Strategy: ${t.basicStrategy || '—'}`;
+        renderExactHoleBox(t);
 
         // Deck chart & 52-card suit composition matrix
         if (Array.isArray(t.deck)) {
@@ -1827,7 +2099,7 @@
             }
         }
 
-        const allSbItems = [sb.anyPair, sb.perfectPairs, sb.bustIt, sb.hot3, sb.twentyOnePlus3]
+        const allSbItems = [sb.anyPair, sb.perfectPairs, sb.matchDealer, sb.bustIt, sb.hot3, sb.twentyOnePlus3]
             .filter(m => m && m.applicable);
         const recItems = allSbItems.filter(m => isFinite(m.recommendedBet) && m.recommendedBet > 0);
         const recListStr = recItems.map(m => `${m.name} ${fmtStakeEur(m.recommendedBet)}`).join(' + ');
@@ -1947,9 +2219,23 @@
 
         renderSideBet('sb-anyPair', 'evAnyPair', 'metaAnyPair', 'lightAnyPair', 'sigAnyPair', sb.anyPair);
         renderSideBet('sb-perfectPairs', 'evPerfectPairs', 'metaPerfectPairs', 'lightPerfectPairs', 'sigPerfectPairs', sb.perfectPairs);
+        renderSideBet('sb-matchDealer', 'evMatchDealer', 'metaMatchDealer', 'lightMatchDealer', 'sigMatchDealer', sb.matchDealer);
         renderSideBet('sb-bustIt', 'evBustIt', 'metaBustIt', 'lightBustIt', 'sigBustIt', sb.bustIt);
         renderSideBet('sb-hot3', 'evHot3', 'metaHot3', 'lightHot3', 'sigHot3', sb.hot3);
         renderSideBet('sb-twentyOnePlus3', 'ev21Plus3', 'meta21Plus3', 'light21Plus3', 'sig21Plus3', sb.twentyOnePlus3);
+
+        const detailMatchEl = $('detailMatchDealer');
+        if (detailMatchEl && sb.matchDealer && sb.matchDealer.applicable) {
+            const pDs = (sb.matchProbDblSuited || 0) * 100;
+            const pSn = (sb.matchProbSuitedNon || 0) * 100;
+            const pSu = (sb.matchProbSuited || 0) * 100;
+            const pDn = (sb.matchProbDblNon || 0) * 100;
+            const pNs = (sb.matchProbNonSuited || 0) * 100;
+            detailMatchEl.textContent = `Suited ${(pSu + pSn).toFixed(2)}% · Non-S ${pNs.toFixed(1)}% · Dbl ${(pDs + pDn).toFixed(2)}%`;
+            detailMatchEl.className = 'sidebet-sub sb-detail' +
+                (sb.matchDealer.profitable ? ' sb-detail-hot' : (sb.matchDealer.ev > SIDEBET_WARM_THRESH ? ' sb-detail-warm' : ''));
+            detailMatchEl.title = `Match the Dealer tiers: Double Suited (24:1) ${pDs.toFixed(3)}%, Suited+Non (15:1) ${pSn.toFixed(3)}%, Single Suited (12:1) ${pSu.toFixed(2)}%, Double Non-Suited (6:1) ${pDn.toFixed(2)}%, Single Non-Suited (3:1) ${pNs.toFixed(2)}%.`;
+        }
 
         const detailBustEl = $('detailBustIt');
         if (detailBustEl && sb.bustIt && sb.bustIt.applicable) {
@@ -1962,7 +2248,7 @@
             detailBustEl.textContent = `3c ${p3.toFixed(1)}% · 4c ${p4.toFixed(1)}% · 5c ${p5.toFixed(2)}% · 6c+ ${p6p.toFixed(2)}% · 2/3/A ${dLowStr}`;
             detailBustEl.className = 'sidebet-sub sb-detail' +
                 (sb.bustIt.profitable ? ' sb-detail-hot' : (sb.bustIt.ev > SIDEBET_WARM_THRESH ? ' sb-detail-warm' : ''));
-            const bPay5 = deckNo910 ? '8:1' : '9:1';
+            const bPay5 = deckNo910 ? '8:1' : (deckNo10 ? '6:1' : '9:1');
             const bPay6 = deckNo910 ? '25–250:1' : '50–250:1';
             detailBustEl.title = `Pre-deal dealer bust odds: 3-card (1:1) ${p3.toFixed(2)}%, 4-card (2:1) ${p4.toFixed(2)}%, 5-card (${bPay5}) ${p5.toFixed(2)}%, 6+ cards (${bPay6}) ${p6p.toFixed(2)}%. Surplus of 2/3/A (${dLowStr} vs fresh) drives multi-card busts.`;
         }
@@ -2008,9 +2294,12 @@
             liveBustEl.style.display = 'none';
         }
 
-        // Next-Round Initial Deal Estimator (Infinite, Power BJ, Free Bet)
+        // Next-Round Initial Deal Estimator & Dealer Hidden Card (D2 / Hole)
         if (t.initialDeal) {
             renderInitialDealForecast(t.initialDeal, t.rules, suitsInfo);
+        }
+        if (t.dealerHole) {
+            renderDealerHoleForecast(t.dealerHole, t.rules);
         }
 
         // Card logs
@@ -2018,7 +2307,7 @@
         if (recentCardsCount) {
             recentCardsCount.textContent = String(recentList.length);
         }
-        const recentKey = `${deckNo910 ? '1' : '0'}|${recentList.join(',')}`;
+        const recentKey = `${deckNo910 ? '1' : '0'}|${deckNo10 ? '1' : '0'}|${recentList.join(',')}`;
         if (recentKey !== lastRecentCardsKey) {
             lastRecentCardsKey = recentKey;
             renderCardChips(cardLog, recentList, { autoScroll: true });
@@ -2045,7 +2334,9 @@
             else if (rl.hitSplitAces) saVal = 'hit';
             else if (rl.resplitAces) saVal = 'rsa';
             $('setSplitAces').value = saVal;
-            if ($('setNo910')) $('setNo910').value = rl.noNinesAndTens ? 'true' : 'false';
+            if ($('setNo910')) {
+                $('setNo910').value = rl.noNinesAndTens ? 'no910' : (rl.noTens ? 'no10' : 'standard');
+            }
             if ($('setTripleQuad')) $('setTripleQuad').value = rl.tripleQuadruple ? 'true' : 'false';
             if ($('setPush22')) $('setPush22').value = rl.dealerPush22 ? 'true' : 'false';
             if ($('setFreeDouble')) {
@@ -2054,11 +2345,14 @@
             if ($('setFreeSplit')) {
                 $('setFreeSplit').value = rl.freeSplit ? (rl.restrictSplitTens ? 'evo' : 'vegas') : 'off';
             }
+            if ($('setP21Wins')) $('setP21Wins').value = rl.player21AlwaysWins ? 'true' : 'false';
+            if ($('setDblAny')) $('setDblAny').value = rl.doubleOnAnyCards ? 'true' : 'false';
+            if ($('setFunBonuses')) $('setFunBonuses').value = rl.funFunBonuses ? 'true' : 'false';
             if (lgChipPower) lgChipPower.style.display = rl.tripleQuadruple ? '' : 'none';
             if (lgChipFree) lgChipFree.style.display = (rl.freeDouble || rl.freeSplit) ? '' : 'none';
             document.querySelectorAll('.card-btn').forEach(btn => {
                 const c = btn.dataset.card;
-                const dis = !!(rl.noNinesAndTens && (c === '9' || c === '10'));
+                const dis = !!((rl.noNinesAndTens && (c === '9' || c === '10')) || (rl.noTens && c === '10'));
                 btn.classList.toggle('card-disabled', dis);
                 btn.disabled = dis;
             });
@@ -2069,7 +2363,9 @@
                 $('payAnyPair').textContent = rl.noNinesAndTens ? '(20:1 / 7:1)' : '(25:1 / 8:1)';
             }
             if ($('payBustIt')) {
-                $('payBustIt').textContent = rl.noNinesAndTens ? '(1/2/8/25/100/250 · BJ Push)' : '(1:1..250:1 · BJ Push)';
+                $('payBustIt').textContent = rl.noNinesAndTens
+                    ? '(1/2/8/25/100/250 · BJ Push)'
+                    : (rl.noTens ? '(1/2/6/50/100/250 · BJ Push)' : '(1:1..250:1 · BJ Push)');
             }
             if ($('pay21Plus3')) {
                 $('pay21Plus3').textContent = rl.noNinesAndTens ? '(100/35/25/8/5)' : '(100/40/30/10/5)';
@@ -2115,7 +2411,7 @@
     let lastSeenActionSeq = 0;
 
     function sendManualCard(rankVal) {
-        if (deckNo910 && (rankVal === '9' || rankVal === '10')) return;
+        if ((deckNo910 && (rankVal === '9' || rankVal === '10')) || (deckNo10 && rankVal === '10')) return;
         const targetMode = (workflow === 'stream') ? 'STREAM' : activeMode;
         const suit = (window.BJScanner && window.BJScanner.consumeSuitForManualCard)
             ? window.BJScanner.consumeSuitForManualCard(rankVal, targetMode)
@@ -2605,6 +2901,7 @@
         const charlie = $('setCharlie').value === 'true';
         const fdMode = $('setFreeDouble') ? $('setFreeDouble').value : 'off';
         const fsMode = $('setFreeSplit') ? $('setFreeSplit').value : 'off';
+        const deckVar = $('setNo910') ? $('setNo910').value : 'standard';
         send({
             type: 'settings',
             decks: parseInt($('setDecks').value, 10),
@@ -2617,19 +2914,24 @@
             lateSurrender: $('setSurrender').value === 'true',
             sixCardCharlie: charlie,
             blackjackPayout: parseFloat($('setBjPayout').value),
-            noNinesAndTens: $('setNo910') ? ($('setNo910').value === 'true') : false,
+            noNinesAndTens: deckVar === 'no910',
+            noTens: deckVar === 'no10',
             tripleQuadruple: $('setTripleQuad') ? ($('setTripleQuad').value === 'true') : false,
             dealerPush22: $('setPush22') ? ($('setPush22').value === 'true') : false,
             freeDouble: fdMode !== 'off',
             restrictPaidDouble: fdMode === 'evo',
             freeSplit: fsMode !== 'off',
-            restrictSplitTens: fsMode === 'evo'
+            restrictSplitTens: fsMode === 'evo',
+            player21AlwaysWins: $('setP21Wins') ? ($('setP21Wins').value === 'true') : false,
+            doubleOnAnyCards: $('setDblAny') ? ($('setDblAny').value === 'true') : false,
+            funFunBonuses: $('setFunBonuses') ? ($('setFunBonuses').value === 'true') : false
         });
     }
 
     ['setDecks', 'setSoft17', 'setDas', 'setEnhc', 'setMaxSplits',
      'setSplitAces', 'setSurrender', 'setCharlie', 'setBjPayout',
-     'setNo910', 'setTripleQuad', 'setPush22', 'setFreeDouble', 'setFreeSplit'].forEach(id => {
+     'setNo910', 'setTripleQuad', 'setPush22', 'setFreeDouble', 'setFreeSplit',
+     'setP21Wins', 'setDblAny', 'setFunBonuses'].forEach(id => {
         const el = $(id);
         if (el) el.addEventListener('change', sendSettings);
     });

@@ -2701,6 +2701,397 @@ int main() {
               "0-card-remaining shoe reports valid=false with finite 0.0 values");
     }
 
+    // -----------------------------------------------------------------------
+    // 29. Dealer Hidden Card (D2 / Hole) Predictions Across All 5 Modes
+    // -----------------------------------------------------------------------
+    std::cout << "\n[29] Dealer Hidden Card (D2 / Hole) Predictions\n";
+    {
+        // A. Fresh 8D Infinite Post-Deal & Pre-Deal
+        CdEngine inf(Rules::infinitePreset());
+        auto dhPost = inf.dealerHoleForecast(R_ACE, false);
+        auto dhPre = inf.dealerHoleForecast(R_ACE, true);
+        check(dhPost.valid && !dhPost.preDealMode && dhPost.americanPeek && !dhPost.h17 && !dhPost.dealerPush22 &&
+              dhPost.activeUpCol == 9,
+              "Fresh Infinite Dealer Hole Forecast sets metadata and activeUpCol=9 for Ace");
+        check(dhPre.valid && dhPre.preDealMode && dhPre.activeUpCol == 9,
+              "Pre-Deal Dealer Hole Forecast sets preDealMode=true");
+
+        // Unconditional ("Any")
+        const auto& u = dhPost.unconditional;
+        check(u.valid && u.uniform && u.hottest.empty() && u.coldest.empty(),
+              "Fresh unconditional hole view is valid and uniform");
+        checkNear(u.holeLow2_6.prob + u.holeMid7_9.prob + u.holeTen.prob + u.holeAce.prob, 1.0, 1e-12,
+                  "Unconditional hidden-card value buckets sum to 1.0");
+        checkNear(u.bjRisk.prob + u.startPat17_20.prob + u.startStiff12_16.prob + u.startLowDraw.prob, 1.0, 1e-12,
+                  "Unconditional 2-card dealer starting states (+BJ) sum to 1.0");
+        checkNear(u.finalBust.prob + u.final17_19.prob + u.final20_21.prob, 1.0, 1e-12,
+                  "Unconditional dealer final outcomes sum to 1.0");
+
+        // American Peek vs Ace (col 9): Post-Deal vs Pre-Deal
+        const auto& acePost = dhPost.byUpCard[9];
+        const auto& acePre = dhPre.byUpCard[9];
+        check(acePost.valid && acePost.peekActive && acePost.unseenDenom == 416 && acePost.validHoleDenom == 288,
+              "Post-Deal vs Ace under American Peek excludes 128 Tens (288 valid of 416)");
+        checkNear(acePost.holeTen.prob, 0.0, 1e-12, "Post-Peek vs Ace has 0.0% hidden Ten probability");
+        checkNear(acePost.bjRisk.prob, 128.0 / 416.0, 1e-12, "Post-Deal pre-peek BJ risk vs Ace = 128/416");
+        checkNear(acePost.holeLow2_6.prob, 160.0 / 288.0, 1e-12, "Post-Peek vs Ace renormalizes Low(2-6) to 160/288");
+        checkNear(acePost.holeMid7_9.prob, 96.0 / 288.0, 1e-12, "Post-Peek vs Ace renormalizes Mid(7-9) to 96/288");
+        checkNear(acePost.holeAce.prob, 32.0 / 288.0, 1e-12, "Post-Peek vs Ace renormalizes Ace to 32/288");
+        checkNear(acePost.startPat17_20.prob + acePost.startStiff12_16.prob + acePost.startLowDraw.prob, 1.0, 1e-12,
+                  "Post-Peek vs Ace 2-card starting states sum to 1.0");
+        checkNear(acePost.finalBust.prob + acePost.final17_19.prob + acePost.final20_21.prob, 1.0, 1e-12,
+                  "Post-Peek vs Ace final outcomes sum to 1.0");
+
+        auto gridPre = inf.strategyGrid(false, 0.01, true);
+        check(acePre.unseenDenom == 415 && acePre.validHoleDenom == 287,
+              "Pre-Deal vs Ace removes Dealer Ace first (415 unseen, 287 valid post-peek)");
+        checkNear(acePre.bjRisk.prob, gridPre.dealerBjProb, 1e-12,
+                  "Pre-Deal Dealer Hole BJ risk vs Ace matches StrategyGrid Insurance dealerBjProb exactly");
+        checkNear(acePre.holeLow2_6.prob, 160.0 / 287.0, 1e-12, "Pre-Deal Post-Peek vs Ace Low(2-6) = 160/287");
+
+        // American Peek vs Ten (col 8): excludes Aces
+        const auto& tenPost = dhPost.byUpCard[8];
+        const auto& tenPre = dhPre.byUpCard[8];
+        check(tenPost.peekActive && tenPost.validHoleDenom == 384 && tenPre.validHoleDenom == 383,
+              "American Peek vs Ten excludes 32 Aces (384 Post-Deal, 383 Pre-Deal)");
+        checkNear(tenPost.holeAce.prob, 0.0, 1e-12, "Post-Peek vs Ten has 0.0% hidden Ace probability");
+        checkNear(tenPost.bjRisk.prob, 32.0 / 416.0, 1e-12, "Post-Deal pre-peek BJ risk vs Ten = 32/416");
+        checkNear(tenPre.holeTen.prob, 127.0 / 383.0, 1e-12, "Pre-Deal Post-Peek vs Ten hidden Ten = 127/383");
+        checkNear(tenPost.finalBust.prob + tenPost.final17_19.prob + tenPost.final20_21.prob, 1.0, 1e-12,
+                  "Post-Peek vs Ten final outcomes sum to 1.0");
+
+        // B. ENHC vs Ace (no peek exclusion!)
+        CdEngine enhcEng(Rules::classicPreset(true, 1));
+        auto dhEnhc = enhcEng.dealerHoleForecast(R_ACE, false);
+        const auto& aceEnhc = dhEnhc.byUpCard[9];
+        check(!dhEnhc.americanPeek && !aceEnhc.peekActive && aceEnhc.validHoleDenom == 416,
+              "ENHC vs Ace keeps all 416 hole cards valid (no peek exclusion)");
+        checkNear(aceEnhc.holeTen.prob, 128.0 / 416.0, 1e-12, "ENHC vs Ace hidden Ten remains 128/416");
+        checkNear(aceEnhc.bjRisk.prob + aceEnhc.startPat17_20.prob + aceEnhc.startStiff12_16.prob + aceEnhc.startLowDraw.prob,
+                  1.0, 1e-12, "ENHC vs Ace 2-card starting states + BJ sum to 1.0");
+        checkNear(aceEnhc.finalBust.prob + aceEnhc.final17_19.prob + aceEnhc.final20_21.prob, 1.0, 1e-12,
+                  "ENHC vs Ace final outcomes (incl. Dealer BJ) sum to 1.0");
+
+        // C. S17 vs H17 check on A+6 (Soft 17)
+        Rules rH17 = Rules::classicPreset(false, 1);
+        rH17.dealerHitsSoft17 = true;
+        CdEngine h17Eng(rH17);
+        auto dhS17 = inf.dealerHoleForecast(R_ACE, false);
+        auto dhH17 = h17Eng.dealerHoleForecast(R_ACE, false);
+        checkNear(dhS17.byUpCard[9].startPat17_20.prob - dhH17.byUpCard[9].startPat17_20.prob,
+                  32.0 / 288.0, 1e-12, "H17 shifts A+6 (32/288) from 2-card Pat 17-20 into Draw vs S17");
+        checkNear(dhH17.byUpCard[9].startLowDraw.prob - dhS17.byUpCard[9].startLowDraw.prob,
+                  32.0 / 288.0, 1e-12, "H17 increases 2-card Low/Soft Draw vs Ace by exact P(hole=6)=32/288");
+
+        // D. Free Bet Push 22 split
+        CdEngine fb(Rules::freeBetPreset(true));
+        auto dhFb = fb.dealerHoleForecast(R_6, false);
+        check(dhFb.dealerPush22 && dhFb.byUpCard[4].finalBust22.prob > 0.05,
+              "Free Bet Dealer Hole Forecast tracks exact Push 22 probability");
+        checkNear(dhFb.byUpCard[4].finalBust22.prob + dhFb.byUpCard[4].finalBust23Plus.prob,
+                  dhFb.byUpCard[4].finalBust.prob, 1e-12,
+                  "Free Bet finalBust22 + finalBust23Plus == finalBust exactly");
+
+        // E. Power BJ disabled Dealer 9 & peek-excluded ranks absent from hottest/coldest
+        CdEngine pwr(Rules::powerPreset());
+        for (int k = 0; k < 20; ++k) pwr.recordCard(R_5);
+        auto dhPwr = pwr.dealerHoleForecast(R_ACE, false);
+        check(!dhPwr.byUpCard[7].enabled, "Power BJ disables Dealer 9 in DealerHoleForecast");
+        bool badRank = false;
+        for (const auto& rf : dhPwr.byUpCard[9].hottest) {
+            if (rf.rank == R_9 || rf.rank == R_10 || cardVal(rf.rank) == 10) badRank = true;
+        }
+        check(!badRank && !dhPwr.byUpCard[9].coldest.empty() && dhPwr.byUpCard[9].coldest.front().rank == R_5,
+              "Power BJ Post-Peek vs Ace excludes 9s and 10-values from hottest and identifies 5 as coldest");
+
+        // F. Depleted Infinite shoe shifts hidden-card odds in exact direction
+        for (int k = 0; k < 24; ++k) { inf.recordCard(R_5); inf.recordCard(R_6); }
+        auto dhDep = inf.dealerHoleForecast(R_6, false);
+        check(dhDep.byUpCard[4].holeTen.delta > 0.02 && dhDep.byUpCard[4].holeLow2_6.delta < -0.02 &&
+              dhDep.byUpCard[4].startStiff12_16.delta > 0.0 && dhDep.byUpCard[4].finalBust.delta > 0.0,
+              "High-card-rich depleted shoe increases Dealer 6 hidden-Ten, stiff-16, and bust probabilities");
+
+        // G. 1-card & 0-card edge cases (finite, no NaN)
+        Rules r1 = Rules::infinitePreset();
+        r1.decks = 1;
+        CdEngine eHole(r1);
+        for (int r = R_ACE; r < R_COUNT; ++r) {
+            int remCnt = (r == R_K) ? 3 : 4;
+            for (int k = 0; k < remCnt; ++k) eHole.recordCard(static_cast<Rank>(r));
+        }
+        auto dh1 = eHole.dealerHoleForecast(R_ACE, false);
+        check(dh1.valid && !dh1.byUpCard[9].valid && dh1.byUpCard[4].valid &&
+              std::isfinite(dh1.byUpCard[9].holeTen.prob) && std::isfinite(dh1.unconditional.finalBust.prob),
+              "1-card King remaining: Post-Peek vs Ace has 0 valid hole cards (finite) while vs 6 is valid");
+        eHole.recordCard(R_K);
+        auto dh0 = eHole.dealerHoleForecast(R_NONE, false);
+        check(!dh0.valid && std::isfinite(dh0.unconditional.holeTen.prob),
+              "0-card remaining shoe produces valid=false with finite hole-card metrics");
+    }
+
+    // -----------------------------------------------------------------------
+    // 30. Next-Card Prediction Sensitivity & Grid/Evaluate Exactness Across ALL 4 Infinite Modes
+    // -----------------------------------------------------------------------
+    std::cout << "\n[30] Next-Card Deviations Across All 4 Infinite Modes (Infinite, Power, FreeBet, FunFun21)\n";
+    {
+        // A. Exact live next-card bust/pat & dealer-hole driver values in evaluate() & strategyGrid()
+        CdEngine eInf(Rules::infinitePreset());
+        // Remove all 32x7, 32x8, 32x9 -> strictly RC = 0, TC = 0.00!
+        // Remaining: 160 low (2..6), 0 mid (7..9), 128 tens, 32 aces = 320 cards.
+        for (int k = 0; k < 32; ++k) {
+            eInf.recordCard(R_7);
+            eInf.recordCard(R_8);
+            eInf.recordCard(R_9);
+        }
+        check(eInf.runningCount() == 0 && std::fabs(eInf.trueCount()) < 1e-12,
+              "Neutral-card removal (7/8/9) produces strictly RC=0, TC=0.00");
+
+        // On Hard 16 vs 10 (Post-Deal, American Peek excludes 32 Aces from Dealer hole):
+        // Remaining 320 cards: 32 A, 128 safe (2..5), 160 bust (6, 10/J/Q/K).
+        // Conditioned on hole != A (288 valid holes):
+        //   P(next busts | hole != A) = (160/288)*(159/319) + (128/288)*(160/319) = 45920/91872.
+        auto ev16 = eInf.evaluate({R_10, R_6}, R_10);
+        const double exactPeekBust16 = (160.0 * 159.0 + 128.0 * 160.0) / (288.0 * 319.0);
+        checkNear(ev16.nextBustProb, exactPeekBust16, 1e-9,
+                  "TC=0 no-7/8/9 shoe computes exact Bayesian peek-conditioned nextBustProb on Hard 16 vs 10");
+        auto ev16v6 = eInf.evaluate({R_10, R_6}, R_6);
+        checkNear(ev16v6.nextBustProb, 160.0 / 320.0, 1e-9,
+                  "TC=0 no-7/8/9 shoe computes exact unpeeked nextBustProb=50.0% on Hard 16 vs 6");
+        check(ev16.nextBustDelta < -0.10 && ev16.nextPatDelta > 0.08,
+              "TC=0 no-7/8/9 shoe shows large negative nextBustDelta and positive nextPatDelta");
+        check(ev16.dealerHolePatProb > 0.40 && ev16.dealerBustProb > 0.0,
+              "evaluate() populates live dealerHolePatProb and dealerBustProb");
+
+        // Verify ALL 4 Infinite modes trigger genuine exact deviations at TC = 0 (proving next-card sensitivity!)
+        // 1) Infinite (TC = 0, no 7/8/9)
+        auto gInfTc0 = eInf.strategyGrid(false, 0.01, false);
+        check(gInfTc0.deviationCount > 0 && !gInfTc0.activeDeviations.empty(),
+              "Infinite mode triggers live exact next-card deviations even at TC = 0.00");
+
+        // 2) Power BJ (TC = 0: remove 24x2 and 24x8 -> +24 - 24 = 0, plus 24x7 -> 0!)
+        CdEngine ePwr(Rules::powerPreset());
+        for (int k = 0; k < 28; ++k) {
+            ePwr.recordCard(R_2);
+            ePwr.recordCard(R_8);
+            ePwr.recordCard(R_7);
+        }
+        check(ePwr.runningCount() == 0, "Power BJ skewed shoe has strictly RC=0, TC=0.00");
+        auto gPwrTc0 = ePwr.strategyGrid(false, 0.01, false);
+        check(gPwrTc0.deviationCount > 0 && !gPwrTc0.activeDeviations.empty(),
+              "Power BJ triggers live exact next-card deviations even at TC = 0.00");
+
+        // 3) Free Bet BJ (TC = 0: remove 32x7, 32x8, 32x9 -> strictly RC = 0!)
+        CdEngine eFb(Rules::freeBetPreset(true));
+        for (int k = 0; k < 32; ++k) {
+            eFb.recordCard(R_7);
+            eFb.recordCard(R_8);
+            eFb.recordCard(R_9);
+        }
+        check(eFb.runningCount() == 0, "Free Bet skewed shoe has strictly RC=0, TC=0.00");
+        auto gFbTc0 = eFb.strategyGrid(false, 0.01, false);
+        check(gFbTc0.deviationCount > 0 && gFbTc0.freeHand.size() >= 14,
+              "Free Bet BJ triggers live exact next-card deviations at TC = 0.00 (incl. Free 18 row)");
+
+        // 4) Fun Fun 21 (TC = 0: remove 32x7, 32x8, 32x9 -> strictly RC = 0!)
+        CdEngine eFf(Rules::funFun21Preset());
+        for (int k = 0; k < 32; ++k) {
+            eFf.recordCard(R_7);
+            eFf.recordCard(R_8);
+            eFf.recordCard(R_9);
+        }
+        check(eFf.runningCount() == 0, "Fun Fun 21 skewed shoe has strictly RC=0, TC=0.00");
+        auto gFfTc0 = eFf.strategyGrid(false, 0.01, false);
+        check(gFfTc0.deviationCount > 0 && !gFfTc0.bonus21.empty(),
+              "Fun Fun 21 triggers live exact next-card deviations even at TC = 0.00");
+
+        // Verify ActiveDeviations carry non-trivial live next-card / dealer-hole drivers
+        bool hasDriver = false;
+        for (const auto& d : gInfTc0.activeDeviations) {
+            if (d.dealerBustProb > 0.0 && (d.nextBustProb > 0.0 || d.nextPatProb > 0.0)) hasDriver = true;
+        }
+        check(hasDriver, "ActiveDeviations expose live next-card & dealer-hole probability drivers");
+
+        // B. 100% Exact Grid vs evaluate() Agreement Audit Across ALL 4 Infinite Modes on a Depleted Shoe!
+        auto verifyGridMatchesEvaluate = [&](const char* modeName, const Rules& r) {
+            CdEngine eng(r);
+            // Skew shoe: remove 20x5, 20x6, 16x7, 10x3 (deep rich/skewed shoe)
+            for (int k = 0; k < 20; ++k) { eng.recordCard(R_5); eng.recordCard(R_6); }
+            for (int k = 0; k < 16; ++k) eng.recordCard(R_7);
+            for (int k = 0; k < 10; ++k) eng.recordCard(R_3);
+
+            auto g = eng.strategyGrid(false, 0.01, false);
+            static const std::array<Rank, 10> kUp = {R_2, R_3, R_4, R_5, R_6, R_7, R_8, R_9, R_10, R_ACE};
+            static const std::array<Hand, 12> kHardHands = {{
+                {R_3, R_4}, {R_3, R_5}, {R_4, R_5}, {R_4, R_6}, {R_5, R_6}, {R_10, R_2},
+                {R_10, R_3}, {R_10, R_4}, {R_10, R_5}, {R_10, R_6}, {R_10, R_7}, {R_10, R_8}
+            }};
+            static const std::array<Hand, 8> kSoftHands = {{
+                {R_ACE, R_2}, {R_ACE, R_3}, {R_ACE, R_4}, {R_ACE, R_5},
+                {R_ACE, R_6}, {R_ACE, R_7}, {R_ACE, R_8}, {R_ACE, R_9}
+            }};
+            static const std::array<Hand, 10> kPairHands = {{
+                {R_2, R_2}, {R_3, R_3}, {R_4, R_4}, {R_5, R_5}, {R_6, R_6},
+                {R_7, R_7}, {R_8, R_8}, {R_9, R_9}, {R_10, R_10}, {R_ACE, R_ACE}
+            }};
+
+            int mismatches = 0;
+            auto checkRows = [&](const std::vector<GridRow>& rows, const auto& hands, const HandOptions& opts) {
+                for (size_t i = 0; i < hands.size() && i < rows.size(); ++i) {
+                    for (size_t col = 0; col < 10; ++col) {
+                        if (rows[i].cells[col].code == "—") continue;
+                        auto ev = eng.evaluate(hands[i], kUp[col], opts);
+                        if (rows[i].cells[col].best != ev.best &&
+                            std::fabs(rows[i].cells[col].bestEv - ev.bestEv) > 1e-4) {
+                            ++mismatches;
+                            std::cerr << "  [MISMATCH " << modeName << "] " << rows[i].label
+                                      << " vs " << rankLabel(kUp[col]) << ": grid=" << actionName(rows[i].cells[col].best)
+                                      << " eval=" << actionName(ev.best) << "\n";
+                        }
+                    }
+                }
+            };
+            HandOptions defOpts{};
+            checkRows(g.hard, kHardHands, defOpts);
+            checkRows(g.soft, kSoftHands, defOpts);
+            checkRows(g.pairs, kPairHands, defOpts);
+
+            check(mismatches == 0, std::string(modeName) + " StrategyGrid matches exact evaluate() across all valid Hard/Soft/Pair cells");
+        };
+
+        verifyGridMatchesEvaluate("Infinite", Rules::infinitePreset());
+        verifyGridMatchesEvaluate("PowerBJ", Rules::powerPreset());
+        verifyGridMatchesEvaluate("FreeBet", Rules::freeBetPreset(true));
+        verifyGridMatchesEvaluate("FunFun21", Rules::funFun21Preset());
+    }
+
+    // -----------------------------------------------------------------------
+    // 31. Evolution Infinite Fun Fun 21 Blackjack (48c, Bonus 21, Super Bonus, Match, Grid)
+    // -----------------------------------------------------------------------
+    std::cout << "\n[31] Evolution Infinite Fun Fun 21 Blackjack (8D 48-Card, Bonus 21 & Match)\n";
+    {
+        Rules rFf = Rules::funFun21Preset();
+        CdEngine ff(rFf);
+
+        // A. 48-card deck structure & Walker balanced Hi-Lo (A = -2)
+        check(ff.deck().totalRemaining() == 384 && ff.deck().remaining[R_10] == 0 &&
+              ff.deck().remaining[R_9] == 32 && ff.deck().remaining[R_J] == 32 &&
+              ff.rules().cardsPerDeck() == 48 && ff.rules().ranksPerSuit() == 12,
+              "Fun Fun 21 initializes 8D x 48-card shoe (384 cards, 0 tens, 32 nines, 96 face cards)");
+        check(!ff.recordCard(R_10), "Fun Fun 21 rejects R_10 card input");
+        check(hiLoTag(R_ACE, false, true) == -2 && hiLoTag(R_K, false, true) == -1 &&
+              hiLoTag(R_9, false, true) == 0 && hiLoTag(R_5, false, true) == +1 &&
+              hiLoTag(R_10, false, true) == 0,
+              "Fun Fun 21 uses Walker balanced 48-card Hi-Lo tags (A=-2, J/Q/K=-1, 7-9=0, 2-6=+1)");
+        {
+            CdEngine bal(rFf);
+            for (int r = R_ACE; r < R_COUNT; ++r) {
+                if (r == R_10) continue;
+                for (int s = 0; s < 4; ++s) bal.recordCard(static_cast<Rank>(r));
+            }
+            check(bal.runningCount() == 0, "Removing one full 48-card Fun Fun 21 deck yields strictly RC=0");
+        }
+
+        // B. Fresh 8D Main Game RTP & ALL 4 Side Bet exact RTPs
+        auto prFf = ff.preRoundMetrics(0.25);
+        std::cout << "  [Sec31] Fun Fun 21 Fresh 8D Main Edge: " << std::fixed << std::setprecision(4)
+                  << (prFf.edge * 100.0) << "% (RTP " << ((1.0 + prFf.edge) * 100.0) << "%)\n";
+        check(prFf.edge > -0.0075 && prFf.edge < -0.0050,
+              "Fun Fun 21 fresh 8D Main Game RTP matches published ~99.37% (within [-0.75%, -0.50%] edge)");
+
+        auto sbFf = ff.sideBets(R_NONE, 0.25);
+        std::cout << "  [Sec31] Fun Fun 21 Side Bets RTP: Match=" << ((1.0 + sbFf.matchDealer.ev) * 100.0)
+                  << "% | BustIt=" << ((1.0 + sbFf.bustIt.ev) * 100.0)
+                  << "% | 21+3=" << ((1.0 + sbFf.twentyOnePlus3.ev) * 100.0)
+                  << "% | Hot3=" << ((1.0 + sbFf.hot3.ev) * 100.0) << "%\n";
+        check(sbFf.matchDealer.applicable && !sbFf.anyPair.applicable && !sbFf.perfectPairs.applicable &&
+              sbFf.bustIt.applicable && sbFf.twentyOnePlus3.applicable && sbFf.hot3.applicable,
+              "Fun Fun 21 enables Match, Bust It, 21+3, Hot 3 and disables Any Pair & Perfect Pairs");
+        checkNear(1.0 + sbFf.matchDealer.ev, 0.970145, 0.0005, "Fun Fun 21 Match RTP matches exact 97.01%");
+        checkNear(1.0 + sbFf.bustIt.ev, 0.9815, 0.0010, "Fun Fun 21 Bust It (H17 1/2/6/50/100/250) RTP matches 98.15%");
+        checkNear(1.0 + sbFf.twentyOnePlus3.ev, 0.975339, 0.0005, "Fun Fun 21 21+3 (48c) RTP matches exact 97.53%");
+        checkNear(1.0 + sbFf.hot3.ev, 0.971358, 0.0005, "Fun Fun 21 Hot 3 (48c) RTP matches exact 97.14%");
+        check(!sbFf.anySideBetProfitable, "Zero Fun Fun 21 side bets are +EV on a fresh shoe");
+        checkNear(sbFf.matchProbDblSuited + sbFf.matchProbSuitedNon + sbFf.matchProbSuited +
+                  sbFf.matchProbDblNon + sbFf.matchProbNonSuited, sbFf.matchDealer.winProb, 1e-12,
+                  "Match the Dealer 5-tier probabilities sum exactly to matchDealer.winProb");
+
+        // C. Player 21 / Natural BJ always beats Dealer 21 / BJ (no Even Money needed!)
+        auto evNatBj = ff.evaluate({R_ACE, R_K}, R_ACE);
+        checkNear(evNatBj.stand, 1.5, 1e-9, "Fun Fun 21 Player Natural BJ vs Dealer Ace pays full +1.50 (beats Dealer BJ!)");
+        check(!evNatBj.evenMoneyAvailable && !evNatBj.takeEvenMoney,
+              "Fun Fun 21 suppresses Even Money because Player BJ already beats Dealer BJ");
+        auto ev3c21 = ff.evaluate({R_7, R_5, R_9}, R_ACE);
+        checkNear(ev3c21.stand, 1.0, 1e-9, "Fun Fun 21 Player 3-card 21 vs Dealer Ace pays full +1.00 (beats Dealer 21)");
+
+        // D. Double Down on ANY number of cards (>= 2) including post-split (DAS)
+        auto ev3c11 = ff.evaluate({R_3, R_4, R_4}, R_6);
+        check(std::isfinite(ev3c11.dbl) && ev3c11.best == Action::Double,
+              "Fun Fun 21 allows and selects Double Down on 3-card Hard 11 vs 6");
+        HandOptions splitOpt{};
+        splitOpt.isSplitHand = true;
+        splitOpt.splitsUsed = 1;
+        auto ev3c11Split = ff.evaluate({R_3, R_4, R_4}, R_6, splitOpt);
+        check(std::isfinite(ev3c11Split.dbl) && ev3c11Split.best == Action::Double,
+              "Fun Fun 21 allows post-split 3-card Double Down (DAS)");
+
+        // E. Exact Bonus 21 & 50:1 Super Bonus 21 payouts
+        auto ev5c21 = ff.evaluate({R_2, R_3, R_4, R_5, R_7}, R_K);
+        checkNear(ev5c21.stand, 2.0, 1e-9, "Fun Fun 21 5-card 21 pays exact 2:1 (+2.0)");
+        auto ev6c21 = ff.evaluate({R_2, R_2, R_3, R_4, R_5, R_5}, R_K);
+        checkNear(ev6c21.stand, 3.0, 1e-9, "Fun Fun 21 6-card 21 pays exact 3:1 (+3.0)");
+        auto ev7c21 = ff.evaluate({R_2, R_2, R_2, R_3, R_3, R_4, R_5}, R_K);
+        checkNear(ev7c21.stand, 4.0, 1e-9, "Fun Fun 21 7-card 21 pays exact 4:1 (+4.0)");
+        auto ev678 = ff.evaluate({R_6, R_7, R_8}, R_K);
+        checkNear(ev678.stand, 133.0 / 64.0, 1e-9,
+                  "Fun Fun 21 6-7-8 pays exact mixed/suited/spades Bonus (133/64 = 2.078125:1)");
+        auto ev777 = ff.evaluate({R_7, R_7, R_7}, R_K);
+        checkNear(ev777.stand, 15160.0 / 4960.0, 1e-9,
+                  "Fun Fun 21 7-7-7 vs non-7 pays exact mixed/suited/spades Bonus (15160/4960 = 3.05645:1)");
+        auto evSuper = ff.evaluate({R_7, R_7, R_7}, R_7);
+        checkNear(evSuper.stand, 50.0, 1e-9,
+                  "Fun Fun 21 unsplit 7-7-7 vs Dealer 7 pays exact 50:1 Super Bonus!");
+        auto evSuperSplit = ff.evaluate({R_7, R_7, R_7}, R_7, splitOpt);
+        checkNear(evSuperSplit.stand, 15160.0 / 4960.0, 1e-9,
+                  "Fun Fun 21 split 7-7-7 vs Dealer 7 voids 50:1 Super Bonus and pays regular Bonus (3.05645:1)");
+        auto ev77vs7 = ff.evaluate({R_7, R_7}, R_7);
+        check(ev77vs7.best == Action::Hit && ev77vs7.hit > ev77vs7.split + 2.0 &&
+              ev77vs7.hit > ev77vs7.dbl + 2.0 && ev77vs7.bonus21Active,
+              "Fun Fun 21 7,7 vs 7 hits to chase 50:1 Super Bonus (beating both Split and Bonus-voiding Double!)");
+
+        // F. Fresh Strategy Grid (including Bonus 21 grid & zero false deviations)
+        auto gFfFresh = ff.strategyGrid(false, 0.01, true);
+        check(!gFfFresh.bonus21.empty() && gFfFresh.charlie.empty() && gFfFresh.freeHand.empty(),
+              "Fun Fun 21 StrategyGrid includes live Bonus 21 / Multi-Card Double table");
+        check(gFfFresh.bonus21DeviationCount == 0,
+              "Fun Fun 21 fresh Pre-Deal Bonus 21 grid has 0 false deviations");
+        check(gFfFresh.pairs[5].cells[5].best == Action::Hit && gFfFresh.pairs[5].cells[5].code == "H",
+              "Fun Fun 21 Pairs grid plays 7,7 vs 7 as Hit (H) for 50:1 Super Bonus");
+
+        // G. Depleted Fun Fun 21 shoe: positive count & Match the Dealer +EV detection
+        CdEngine ffHot(rFf);
+        for (int k = 0; k < 28; ++k) {
+            ffHot.recordCard(R_2);
+            ffHot.recordCard(R_3);
+            ffHot.recordCard(R_4);
+            ffHot.recordCard(R_5);
+            ffHot.recordCard(R_6);
+        }
+        auto prHot = ffHot.preRoundMetrics(0.25);
+        auto gFfHot = ffHot.strategyGrid(false, 0.01, false);
+        check(ffHot.runningCount() == 140 && prHot.edge > 0.01 && gFfHot.deviationCount > 0,
+              "Fun Fun 21 high-card-rich shoe reaches strong +EV edge and triggers live CD deviations");
+
+        // Concentrate remaining cards into 4 ranks (remove 8 of 12 active ranks) -> Match goes strongly +EV!
+        CdEngine ffMatch(rFf);
+        const std::array<Rank, 8> rmMatch = {R_2, R_3, R_4, R_5, R_6, R_7, R_8, R_9};
+        for (Rank rr : rmMatch) {
+            for (int k = 0; k < 30; ++k) ffMatch.recordCard(rr);
+        }
+        auto sbMatchHot = ffMatch.sideBets(R_NONE, 0.25);
+        check(sbMatchHot.matchDealer.ev > 0.20 && sbMatchHot.matchDealer.profitable,
+              "Rank-concentrated Fun Fun 21 shoe turns Match the Dealer strongly +EV");
+    }
+
     std::cout << "All " << g_passed << " verification checks passed!\n";
     return 0;
 }

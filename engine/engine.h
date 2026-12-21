@@ -66,13 +66,26 @@ inline std::string rankLabel(Rank r) {
     }
 }
 
-// Hi-Lo tag for a rank (standard 52-card shoe; in 44-card Power BJ without 9s/10s,
-// R_8 is tagged -1 so each 44-card deck remains strictly 0-sum balanced: +20 vs -20).
-inline int hiLoTag(Rank r, bool noNinesAndTens = false) {
-    if (r >= R_2 && r <= R_6) return +1;
-    if (noNinesAndTens && r == R_8) return -1;
-    if (r >= R_7 && r <= R_9) return 0;
+// Hi-Lo tag for a rank:
+//   - Standard 52-card shoe: 2..6 = +1, 7..9 = 0, 10/J/Q/K/A = -1 (+20 vs -20)
+//   - Power BJ 44-card shoe (no 9s/10s): 8 = -1 so each deck is 0-sum (+20 vs -20)
+//   - Fun Fun 21 / Spanish 21 48-card shoe (no 10s): Walker balanced Hi-Lo (A = -2,
+//     J/Q/K = -1, 7..9 = 0, 2..6 = +1 -> strictly 0-sum balanced +20 vs -20).
+inline int hiLoTag(Rank r, bool noNinesAndTens = false, bool noTens = false) {
     if (r == R_NONE) return 0;
+    if (r >= R_2 && r <= R_6) return +1;
+    if (noNinesAndTens) {
+        if (r == R_8) return -1;
+        if (r == R_7 || r == R_9 || r == R_10) return 0;
+        return -1;  // J, Q, K, A
+    }
+    if (noTens) {
+        if (r == R_ACE) return -2;
+        if (r == R_10) return 0;
+        if (r >= R_7 && r <= R_9) return 0;
+        return -1;  // J, Q, K
+    }
+    if (r >= R_7 && r <= R_9) return 0;
     return -1;  // 10, J, Q, K, A
 }
 
@@ -161,13 +174,14 @@ struct SuitTelemetry {
 };
 
 // ---------------------------------------------------------------------------
-// Table presets & configurable rules (8D 50% Pen focus: Infinite, Classic, Power, Free Bet)
+// Table presets & configurable rules (8D 50% Pen focus: Infinite, Classic, Power, Free Bet, Fun Fun 21)
 // ---------------------------------------------------------------------------
 enum class TablePreset : int {
     Infinite = 0, // Evolution Infinite Blackjack (8D, S17, NDAS, 1 split, 6CC, Peek, 50% pen)
     Classic  = 1, // Classic 8D Live Blackjack (Evolution/Sisal: 8D, S17, DAS, 1 split, Peek, 50% pen)
     Power    = 2, // Evolution Power Blackjack (8D no 9s/10s, S17, 2x/3x/4x incl. DAS, 1 split, Peek)
-    FreeBet  = 3  // Evolution Free Bet Blackjack (8D, S17, Push 22, Free Dbl 9-11, Free Split non-10, 6CC)
+    FreeBet  = 3, // Evolution Free Bet Blackjack (8D, S17, Push 22, Free Dbl 9-11, Free Split non-10, 6CC)
+    FunFun21 = 4  // Evolution Infinite Fun Fun 21 (8D no 10s, H17, DAS, Dbl any cards, 21 always wins, Bonus 21)
 };
 
 inline const char* presetName(TablePreset p) {
@@ -176,6 +190,7 @@ inline const char* presetName(TablePreset p) {
         case TablePreset::Classic:  return "classic";
         case TablePreset::Power:    return "power";
         case TablePreset::FreeBet:  return "freebet";
+        case TablePreset::FunFun21: return "funfun21";
         default:                    return "infinite";
     }
 }
@@ -201,20 +216,25 @@ struct Rules {
     bool hitSplitAces = false;        // Can hit (and double if DAS) split Aces?
     bool resplitAces = false;         // Can re-split Aces (RSA)?
 
-    // Power Blackjack & Free Bet Blackjack variant rules
+    // Power Blackjack, Free Bet Blackjack & Infinite Fun Fun 21 variant rules
     bool noNinesAndTens = false;          // Power BJ: 9s (R_9) and 10s (R_10) removed; J/Q/K remain (44 cards/deck)
+    bool noTens = false;                  // Fun Fun 21: 10-spot cards (R_10) removed; 9s & J/Q/K remain (48 cards/deck)
     bool tripleQuadruple = false;         // Power BJ: allow 2x (Double), 3x (Triple), 4x (Quadruple) on 2 cards
     bool dealerPush22 = false;            // Free Bet BJ: dealer 22 pushes all surviving non-BJ non-Charlie hands
     bool freeDouble9_10_11 = false;       // Free Bet BJ: house-funded Free Double on 2-card Hard 9, 10, 11
     bool freeBetRestrictPaidDbl = false;  // Evolution Free Bet BJ: doubling only offered on Free-Double hands
     bool freeSplitNoTens = false;         // Free Bet BJ: house-funded Free Split on all pairs except 10-value
     bool freeBetRestrictSplitTens = false;// Evolution Free Bet BJ: 10-value pairs cannot be split
+    bool player21AlwaysWins = false;      // Fun Fun 21: player 21 (incl. natural BJ) always beats dealer 21/BJ
+    bool doubleOnAnyCards = false;        // Fun Fun 21: double down allowed on any number of cards (>= 2)
+    bool funFunBonuses = false;           // Fun Fun 21: Bonus 21 (5c 2:1, 6c 3:1, 7c+ 4:1, 678 2/3/4:1, 777 3/4/5:1, Super 50:1)
 
-    int cardsPerDeck() const { return noNinesAndTens ? 44 : 52; }
-    int ranksPerSuit() const { return noNinesAndTens ? 11 : 13; }
+    int cardsPerDeck() const { return noNinesAndTens ? 44 : (noTens ? 48 : 52); }
+    int ranksPerSuit() const { return noNinesAndTens ? 11 : (noTens ? 12 : 13); }
     int maxPerRank(Rank r) const {
         if (r < R_ACE || r >= R_COUNT) return 0;
         if (noNinesAndTens && (r == R_9 || r == R_10)) return 0;
+        if (noTens && r == R_10) return 0;
         return 4 * std::max(1, decks);
     }
 
@@ -286,6 +306,26 @@ struct Rules {
         r.freeBetRestrictPaidDbl = evoStrict;
         r.freeSplitNoTens = true;
         r.freeBetRestrictSplitTens = evoStrict;
+        return r;
+    }
+
+    static Rules funFun21Preset() {
+        Rules r;
+        r.preset = TablePreset::FunFun21;
+        r.decks = 8;
+        r.dealerHitsSoft17 = true;       // Evolution Infinite Fun Fun 21 = H17
+        r.doubleAfterSplit = true;       // DAS allowed
+        r.europeanNoHoleCard = false;    // American Peek
+        r.lateSurrender = false;         // No Surrender
+        r.blackjackPayout = 1.5;         // 3:2 (and beats Dealer BJ!)
+        r.sixCardCharlie = false;        // Replaced by 5c/6c/7c+ Bonus 21
+        r.maxSplits = 1;                 // 1 Split (2 hands max)
+        r.hitSplitAces = false;          // 1 card per split Ace
+        r.resplitAces = false;
+        r.noTens = true;                 // 48-card decks (no 10s; J/Q/K remain)
+        r.player21AlwaysWins = true;     // Player 21/BJ always beats Dealer 21/BJ
+        r.doubleOnAnyCards = true;       // Double down on any number of cards (>= 2)
+        r.funFunBonuses = true;          // Bonus 21 + 50:1 Super Bonus (7-7-7 vs 7)
         return r;
     }
 };
@@ -371,9 +411,10 @@ struct DeckState {
         return t;
     }
 
-    void reset(int numDecks, bool noNinesAndTens = false) {
+    void reset(int numDecks, bool noNinesAndTens = false, bool noTens = false) {
         for (int r = R_ACE; r < R_COUNT; ++r) {
-            remaining[r] = (noNinesAndTens && (r == R_9 || r == R_10)) ? 0 : (4 * numDecks);
+            bool disabled = (noNinesAndTens && (r == R_9 || r == R_10)) || (noTens && r == R_10);
+            remaining[r] = disabled ? 0 : (4 * numDecks);
         }
     }
 
@@ -502,6 +543,16 @@ struct EvResult {
     bool insuranceEvPositive = false;
     bool evenMoneyAvailable = false;
     bool takeEvenMoney = false;
+
+    // Live Next-Card & Dealer-Hidden-Card impact metrics (conditioned on Peek/ENHC)
+    double nextBustProb = 0.0;      // Exact P(next drawn card busts hand)
+    double nextBustDelta = 0.0;     // Live shift vs fresh-shoe baseline
+    double nextPatProb = 0.0;       // Exact P(next drawn card makes 17..21)
+    double nextPatDelta = 0.0;      // Live shift vs fresh-shoe baseline
+    double dealerHolePatProb = 0.0; // Exact P(dealer 2-card Pat 17..20 | dealerUp, peek)
+    double dealerBustProb = 0.0;    // Exact P(dealer finishes Bust | dealerUp, peek)
+    double dealerPush22Prob = 0.0;  // Exact P(dealer finishes 22 | dealerUp, peek)
+    bool bonus21Active = false;     // Fun Fun 21: hand is eligible for Bonus 21 / Super Bonus
 };
 
 // ---------------------------------------------------------------------------
@@ -533,11 +584,12 @@ struct SideBetMetrics {
 };
 
 struct SideBetResults {
-    SideBetMetrics anyPair;          // Infinite BJ: 25:1 suited / 8:1 unsuited
+    SideBetMetrics anyPair;          // Infinite/Power/FreeBet BJ: 25:1/8:1 (Power 20:1/7:1)
     SideBetMetrics perfectPairs;     // Classic BJ: 25:1 / 12:1 / 6:1
-    SideBetMetrics bustIt;           // Infinite BJ: 3c 1:1..8+ 250:1 (+ Player BJ push!)
-    SideBetMetrics hot3;             // Infinite BJ: 777 100:1, 21s 20:1, 21u 4:1, 20 2:1, 19 1:1
-    SideBetMetrics twentyOnePlus3;   // Both: ST 100:1, SF 40:1, Trips 30:1, Str 10:1, Flush 5:1
+    SideBetMetrics matchDealer;      // Fun Fun 21: Match the Dealer (24/15/12/6/3 -> 97.01% RTP)
+    SideBetMetrics bustIt;           // Infinite-family BJ: 3c 1:1..8+ 250:1 (+ Player BJ push!)
+    SideBetMetrics hot3;             // Infinite-family BJ: 777 100:1, 21s 20:1, 21u 4:1, 20 2:1, 19 1:1
+    SideBetMetrics twentyOnePlus3;   // All modes: ST 100:1, SF 40:1, Trips 30:1, Str 10:1, Flush 5:1
 
     // Live informational dealer bust probability once dealer up-card is known
     double liveDealerBustProb = 0.0;
@@ -568,6 +620,13 @@ struct SideBetResults {
     double pairProbSuited = 0.0;       // Same rank + same suit (25:1)
     double pairProbColored = 0.0;      // Same rank + same color diff suit (12:1 PP / 8:1 AP)
     double pairProbMixed = 0.0;        // Same rank + diff color (6:1 PP / 8:1 AP)
+
+    // Exact pre-deal Match the Dealer tier breakdown (Fun Fun 21, sums to matchDealer.winProb)
+    double matchProbDblSuited = 0.0;   // Double Suited Match (24:1)
+    double matchProbSuitedNon = 0.0;   // Suited + Non-Suited Match (15:1)
+    double matchProbSuited = 0.0;      // Single Suited Match (12:1)
+    double matchProbDblNon = 0.0;      // Double Non-Suited Match (6:1)
+    double matchProbNonSuited = 0.0;   // Single Non-Suited Match (3:1)
 
     // Exact pre-deal 21+3 tier breakdown (sums to twentyOnePlus3.winProb)
     double p21Flush = 0.0;             // Flush (5:1)
@@ -692,7 +751,16 @@ struct GridCell {
     bool isRiskAverseDev = false;
     double evGain = 0.0;       // EV gained over Basic Strategy
     Action basic = Action::None;
-    std::string note;          // Named deviation label (I18, Fab 4, Soft, Pair, 6CC, RA...)
+    std::string note;          // Named deviation label (I18, Fab 4, Soft, Pair, 6CC, Bonus21, RA...)
+
+    // Live Next-Card & Dealer-Hidden-Card probabilities driving this cell
+    double nextBustProb = 0.0;
+    double nextBustDelta = 0.0;
+    double nextPatProb = 0.0;
+    double nextPatDelta = 0.0;
+    double dealerHolePatProb = 0.0;
+    double dealerBustProb = 0.0;
+    double dealerPush22Prob = 0.0;
 };
 
 struct GridRow {
@@ -708,7 +776,16 @@ struct ActiveDeviation {
     double evGain = 0.0;
     std::string note;
     bool isRiskAverse = false;
-    std::string category;          // "ins", "hard", "soft", "pair", "fallback", "charlie", "cd_split", "ra"
+    std::string category;          // "ins", "hard", "soft", "pair", "fallback", "charlie", "free_hand", "bonus21", "cd_split", "ra"
+
+    // Live Next-Card & Dealer-Hidden-Card drivers for this deviation
+    double nextBustProb = 0.0;
+    double nextBustDelta = 0.0;
+    double nextPatProb = 0.0;
+    double nextPatDelta = 0.0;
+    double dealerHolePatProb = 0.0;
+    double dealerBustProb = 0.0;
+    double dealerPush22Prob = 0.0;
 };
 
 struct StrategyGrid {
@@ -717,6 +794,7 @@ struct StrategyGrid {
     std::vector<GridRow> pairs;    // 2,2 .. A,A
     std::vector<GridRow> charlie;  // Live 6-Card Charlie multi-card rows (4c & 5c, Infinite/6CC only)
     std::vector<GridRow> freeHand; // Live Post-Free-Split Free-Hand rows (Free Bet BJ only)
+    std::vector<GridRow> bonus21;  // Live Bonus 21 & 3c/4c/5c Double-Anytime rows (Fun Fun 21 only)
     std::vector<ActiveDeviation> activeDeviations;
     double insuranceEv = 0.0;      // live EV per unit of Insurance vs Ace
     double dealerBjProb = 0.0;     // exact P(hole == 10 | dealer up == A)
@@ -734,6 +812,7 @@ struct StrategyGrid {
     int deviationCount = 0;
     int charlieDeviationCount = 0;
     int freeHandDeviationCount = 0;
+    int bonus21DeviationCount = 0;
     int cdSplitDeviationCount = 0;
 };
 
@@ -802,6 +881,63 @@ struct InitialDealForecast {
 };
 
 // ---------------------------------------------------------------------------
+// Exact Dealer Hidden Card (Hole Card / D2) Prediction
+// Models exact live without-replacement probabilities conditioned on Dealer Up-Card,
+// American Peek (excluding BJ hole cards post-peek) vs ENHC, S17 vs H17, and Push 22.
+// ---------------------------------------------------------------------------
+struct DealerHoleCardView {
+    Rank upRank = R_NONE;               // R_NONE = unconditional ("Any"), else R_2..R_10, R_ACE
+    std::string upLabel;                // "Any", "2", ..., "10", "A"
+    bool valid = false;
+    bool enabled = true;                // false for Dealer 9 in Power BJ
+    bool peekActive = false;            // true iff !ENHC && (upVal == 1 || upVal == 10)
+    int unseenDenom = 0;                // Unseen cards before peek exclusion
+    int validHoleDenom = 0;             // Valid hole cards after peek exclusion
+    bool uniform = true;
+
+    // Pre-peek Dealer BJ risk (P(hole=10|A), P(hole=A|10), or overall 2-card Dealer BJ for "Any")
+    InitialDealBucket bjRisk{};
+
+    // Hidden Card (D2) value buckets (exact disjoint partition over valid hole cards, summing to 1.0)
+    InitialDealBucket holeLow2_6{};     // 2..6
+    InitialDealBucket holeMid7_9{};     // 7..9 (7..8 in Power BJ)
+    InitialDealBucket holeTen{};        // 10/J/Q/K (0.0 post-peek when D1=A)
+    InitialDealBucket holeAce{};        // A (0.0 post-peek when D1=10)
+
+    // Resulting Dealer 2-Card Starting Hand (D1 + D2), respecting S17/H17 & Peek/ENHC
+    InitialDealBucket startPat17_20{};  // Stands immediately on 2 cards (incl. S17 if !H17)
+    InitialDealBucket startStiff12_16{};// Hard 12..16 (must hit into bust zone)
+    InitialDealBucket startLowDraw{};   // Safe draw (<=11, soft <=16, or S17 if H17)
+
+    // Resulting Dealer Final Outcome (exactDealerDist given D1 + hidden card + dealer draws)
+    InitialDealBucket finalBust{};      // Total dealer bust (22+)
+    InitialDealBucket finalBust22{};    // Exact dealer 22 (Free Bet Push 22)
+    InitialDealBucket finalBust23Plus{};// Dealer 23+ bust (wins even under Push 22)
+    InitialDealBucket final17_19{};     // Dealer finishes 17, 18, or 19
+    InitialDealBucket final20_21{};     // Dealer finishes 20 or 21 (non-BJ post-peek)
+
+    double expectedHoleVal = 0.0;       // Mean point value of valid hidden card
+    double freshExpectedHoleVal = 0.0;
+    std::string topStartLabel;          // Most likely 2-card total (e.g. "20", "16", "S18")
+    double topStartProb = 0.0;
+
+    // Top enriched / depleted valid hidden card ranks (excludes peek-excluded & disabled ranks)
+    std::vector<InitialRankForecast> hottest;
+    std::vector<InitialRankForecast> coldest;
+};
+
+struct DealerHoleForecast {
+    bool valid = false;
+    bool preDealMode = false;           // false = Post-Deal (D1 already removed), true = Pre-Deal (removes D1)
+    bool americanPeek = true;           // !rules_.europeanNoHoleCard
+    bool dealerPush22 = false;          // rules_.dealerPush22
+    bool h17 = false;                   // rules_.dealerHitsSoft17
+    int activeUpCol = -1;               // 0..9 when dealerUp != R_NONE, else -1
+    DealerHoleCardView unconditional{}; // Unconditional ("Any" up-card)
+    std::array<DealerHoleCardView, 10> byUpCard{}; // Indexed 0..9 -> Dealer 2..10, A
+};
+
+// ---------------------------------------------------------------------------
 // Full telemetry snapshot pushed to the UI
 // ---------------------------------------------------------------------------
 struct Telemetry {
@@ -821,6 +957,7 @@ struct Telemetry {
     SideBetResults sideBets{};
     SuitTelemetry suits{};
     InitialDealForecast initialDeal{};
+    DealerHoleForecast dealerHole{};
 
     BettingConfig betting{};
     double kellyFraction = 0.25;
@@ -891,16 +1028,21 @@ public:
     StrategyGrid strategyGrid(bool riskAverse = false, double riskBetFraction = 0.01,
                               bool preDeal = false, double insRiskFraction = -1.0) const;
 
-    // Exact next-round initial-card probability estimator (Infinite, Power BJ, Free Bet).
+    // Exact next-round initial-card probability estimator (Infinite, Power BJ, Free Bet, Fun Fun 21).
     InitialDealForecast initialDealForecast() const;
+
+    // Exact Dealer Hidden Card (Hole Card / D2) prediction across all up-cards (2..10, A) + unconditional.
+    DealerHoleForecast dealerHoleForecast(Rank activeDealerUp = R_NONE, bool preDeal = false) const;
 
     // Build full telemetry snapshot.
     Telemetry telemetry(const Hand& playerHand, Rank dealerUp,
                         double kellyFraction = 0.25,
-                        const HandOptions& opts = {}) const;
+                        const HandOptions& opts = {},
+                        bool preDeal = false) const;
     Telemetry telemetry(const Hand& playerHand, Rank dealerUp,
                         const BettingConfig& betting,
-                        const HandOptions& opts = {}) const;
+                        const HandOptions& opts = {},
+                        bool preDeal = false) const;
 
     static double kellyFraction(double edge, double variance, double fraction);
 
@@ -950,6 +1092,23 @@ private:
         std::array<std::array<Action, 10>, 22> freeSoftNoDbl{};
         std::array<std::array<std::string, 10>, 22> freeSoftCode{};
         std::array<std::array<Action, 10>, 11> freePairResplit{};
+
+        // Fun Fun 21 Bonus-21 & Multi-Card Double-Anytime Basic Strategy tables
+        std::array<std::array<Action, 10>, 22> hard3cDbl{};
+        std::array<std::array<Action, 10>, 22> hard4cDbl{};
+        std::array<std::array<Action, 10>, 22> hard5cDbl{};
+        std::array<std::array<Action, 10>, 22> soft3cDbl{};
+        std::array<std::array<Action, 10>, 22> soft4cDbl{};
+        std::array<std::array<Action, 10>, 22> soft5cDbl{};
+        std::array<std::array<std::string, 10>, 22> hard3cCode{};
+        std::array<std::array<std::string, 10>, 22> hard4cCode{};
+        std::array<std::array<std::string, 10>, 22> hard5cCode{};
+        std::array<std::array<std::string, 10>, 22> soft3cCode{};
+        std::array<std::array<std::string, 10>, 22> soft4cCode{};
+        std::array<std::array<std::string, 10>, 22> soft5cCode{};
+        // Bonus-21 2-card specific chase tables: [0]=6+7, [1]=6+8, [2]=7+8, [3]=7+7 (no split/vs 7 Super Bonus)
+        std::array<std::array<Action, 10>, 4> bonus2cAct{};
+        std::array<std::array<std::string, 10>, 4> bonus2cCode{};
     };
 
     struct CardRecord {
@@ -1028,6 +1187,10 @@ private:
     mutable double cachedGridInsRiskFrac_ = -1.0;
     mutable bool cachedGridPreDeal_ = false;
     mutable StrategyGrid cachedGrid_{};
+
+    mutable uint64_t cachedHoleVersion_ = 0;
+    mutable bool cachedHolePreDeal_ = false;
+    mutable DealerHoleForecast cachedHole_{};
 
     // Cached Markov PlayAllProfile (depends only on rulesVersion_ + static BettingConfig fields)
     struct ProfileCacheKey {
